@@ -5,6 +5,10 @@ import type { Entry, Type, Value } from "./value"
 
 export const OPAQUE = (what: string): Value => ({ is: "opaque", what })
 
+/** The parts of a node that are of one type. */
+export const of = (n: Node | null, type: string) =>
+  kids(n).filter((c) => c.type === type)
+
 export const member = (of: Value, name: string): Value => ({
   is: "member",
   of,

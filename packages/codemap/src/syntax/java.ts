@@ -3,6 +3,7 @@ import {
   cut,
   literal,
   member,
+  of,
   operator,
   pieces,
   typeOf,
@@ -108,7 +109,17 @@ function shape(n: Node, scope: Scope, r: Reader): Shape {
   return {
     name: child(n, "name")?.text ?? "",
     line: lineOf(child(n, "name") ?? n),
-    bases: kids(child(n, "superclass")).map((b) => r.read(b, scope)),
+    bases: [
+      ...kids(child(n, "superclass")),
+      // What an interface is built on; a class only promises to be like one.
+      ...of(n, "extends_interfaces").flatMap(kids).flatMap(kids),
+    ].map((b) => ({
+      is: "call",
+      callee: r.read(b, scope),
+      args: [],
+      types: typesOf(b).map((t) => r.read(t, scope)),
+      line: lineOf(b),
+    })),
     marks: marks(n, scope, r),
     members,
     ...(kind && { kind }),

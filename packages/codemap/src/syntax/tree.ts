@@ -28,7 +28,12 @@ export type { Node }
  * what a call hands to the function it was given (`table(t => t.text())`).
  */
 export type Given =
-  { value: Node } | { made: Node } | { from: Node; made?: Node } | null
+  | { value: Node }
+  | { made: Node }
+  /** One of these, each in turn. */
+  | { each: Node }
+  | { from: Node; made?: Node }
+  | null
 /** The names of surrounding functions, and what each was given there. */
 export type Names = ReadonlyMap<string, Given>
 export type Scope = readonly Names[]
@@ -64,6 +69,8 @@ export type Grammar = {
   file: (root: Node, r: Reader) => void
   /** `os.environ["KEY"]` → KEY */
   env: (v: Value) => string | null
+  /** The same code without what the parser is too old for. */
+  older?: (text: string) => string
   /** Modules that make web requests. */
   requests: RegExp
 }
@@ -99,6 +106,17 @@ export function loadParser(name: string): Promise<void> {
   return now
 }
 
+const ABOUT_TYPES =
+  /^(type_argument(s|_list)|base_list|typeof_expression|class_literal|generic_(name|type)|nullable_type|array_type)$/
+/**
+ * A type is written here, so a variable of that name is not what is meant:
+ * `DbSet<Order> Order` has both.
+ */
+const isType = (n: Node) =>
+  n.type === "type_identifier" ||
+  ABOUT_TYPES.test(n.parent?.type ?? "") ||
+  child(n.parent, "type")?.id === n.id
+
 /** `a.b.c` → root a, path [b, c]; null when it does not start at a name. */
 function chain(
   v: Value
@@ -118,7 +136,15 @@ export function readTree(g: Grammar, path: string, text: string): FileFacts {
       `The ${g.parser} parser is not loaded. Call loadLanguages() in syntax/index.ts before scan().`
     )
   }
-  const tree = parser.parse(text)!
+  let tree = parser.parse(text)!
+  if (tree.rootNode.hasError && g.older) {
+    const again = parser.parse(g.older(text))!
+    const [worse, better] = again.rootNode.hasError
+      ? [again, tree]
+      : [tree, again]
+    worse.delete()
+    tree = better
+  }
   const facts = emptyFacts(path, tree.rootNode.hasError)
   const known = new Map<number, Value>()
   /** What names are being followed to right now. */
@@ -142,9 +168,10 @@ export function readTree(g: Grammar, path: string, text: string): FileFacts {
         (n.namedChildCount === 0 || n.type === "variable_name")
           ? n.text
           : null
+      const type = name !== null && scope.length > 0 && isType(n)
       for (let i = scope.length - 1; name !== null && i >= 0; i--) {
         const was = scope[i].get(name)
-        if (was === undefined) continue
+        if (was === undefined || (was && type)) continue
         const v: Value = { is: "name", name, local: true }
         const to = was && ("from" in was ? was.from : Object.values(was)[0])
         // `key = key.strip()`: inside, it is what it was before. Values never
@@ -159,7 +186,10 @@ export function readTree(g: Grammar, path: string, text: string): FileFacts {
           const options = [by, type].filter((x) => x?.is === "call")
           if (options.length) v.means = { is: "either", options }
         } else if ("made" in was) v.means = made(was.made, around)
-        else v.means = r.read(was.value, around)
+        else if ("each" in was) {
+          const all = r.read(was.each, around)
+          if (all.is === "list") v.means = { is: "either", options: all.items }
+        } else v.means = r.read(was.value, around)
         open.delete(to.id)
         known.set(n.id, v)
         return v
@@ -196,7 +226,7 @@ export function readTree(g: Grammar, path: string, text: string): FileFacts {
           : v.is === "joined"
             ? v.parts.map((p) => (p.is === "text" ? p.text : " ? ")).join("")
             : ""
-      if (text) noteText(text, line, called, owner, facts)
+      if (text) noteText(text, line, called, owner, facts, by)
     }
     const isCall = g.calls.test(n.type)
     if (isCall || g.names.test(n.type)) {

@@ -4,6 +4,17 @@ export const snake = (name: string) =>
     .replace(/([a-z\d])([A-Z])|([A-Z])([A-Z][a-z])/g, "$1$3_$2$4")
     .toLowerCase()
 
+/** `OrderItem`, `order_items` and `shop.order_item` are one table. */
+export const alike = (name: string) =>
+  name
+    .split(".")
+    .at(-1)!
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]/gu, "")
+    .replace(/ies$/, "y")
+    .replace(/(ss|x|ch|sh)es$/, "$1")
+    .replace(/(?<!s)s$/, "")
+
 const SAME =
   /(equipment|information|rice|money|species|series|fish|sheep|news|data|metadata|feedback)$/
 const ODD: [RegExp, string][] = [

@@ -147,10 +147,21 @@ export class Resolver {
   /** Packages and namespaces; see `withSpaces` in link.ts. */
   addSpaces(spaces: ReadonlySet<string>) {
     this.spaces = spaces
+    this.inSpaces.clear()
   }
 
   private space(spec: string, from: string): string | null {
     if (from.startsWith("space:")) return spec
+    const language = from.slice(from.lastIndexOf("."))
+    let known = this.inSpaces.get(language)
+    if (!known) this.inSpaces.set(language, (known = new Map()))
+    let hit = known.get(spec)
+    if (hit === undefined) known.set(spec, (hit = this.findSpace(spec, from)))
+    return hit
+  }
+  private inSpaces = new Map<string, Map<string, string | null>>()
+
+  private findSpace(spec: string, from: string): string | null {
     let name = spec
     if (from.endsWith(".go") && !this.spaces.has(spacePath(spec, from))) {
       const m = this.goModules.find(

@@ -36,7 +36,7 @@ export type Decl = {
     line: number
     viaDb: boolean
   }[]
-  sql: { text: string; line: number }[]
+  sql: { text: string; line: number; by?: string }[]
   /** `generateText({ model: "anthropic/…" })`: who was called, and with what. */
   models: { fn: string; model: Value; line: number }[]
   /** Every call it makes to something that is not its own local. */
@@ -139,7 +139,7 @@ export const declIn = (facts: FileFacts, name: string, line: number): Decl =>
       })
 
 const SQL =
-  /\bcreate\s+table\b|\bselect\b[\s\S]*\bfrom\b|\binsert\s+into\b|\bupdate\b[\s\S]*\bset\b|\bdelete\s+from\b/i
+  /\b(create|alter|drop|rename)\s+table\b|\bselect\b[\s\S]*\bfrom\b|\binsert\s+into\b|\bupdate\b[\s\S]*\bset\b|\bdelete\s+from\b/i
 
 /** What a text can give away: a file, an address, a query. */
 export function noteText(
@@ -147,7 +147,9 @@ export function noteText(
   line: number,
   called: boolean,
   owner: Decl,
-  facts: FileFacts
+  facts: FileFacts,
+  /** The function it is written in. */
+  by?: string
 ) {
   if (text.length < 300) {
     for (const word of text.split(/\s+/)) {
@@ -158,7 +160,7 @@ export function noteText(
   if (host && /^[a-z0-9.-]+$/i.test(host)) {
     owner.urls.push({ host: host.toLowerCase(), line, called })
   }
-  if (SQL.test(text)) owner.sql.push({ text, line })
+  if (SQL.test(text)) owner.sql.push({ text, line, ...(by && { by }) })
 }
 
 /** `this.db.model()`, or a call on a parameter: no import leads there. */

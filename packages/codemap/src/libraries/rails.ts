@@ -2,7 +2,7 @@ import type { Ledger } from "../ledger"
 import type { Linker, Placed } from "../link"
 import type { Value } from "../syntax/value"
 import { plural, snake } from "../words"
-import { byName, type Library, type Ref } from "./library"
+import { byName, byNumber, type Library, type Ref } from "./library"
 
 const isNo = (v: Value | undefined) => v?.is === "literal" && v.text === "false"
 
@@ -16,9 +16,9 @@ function onTable(
   ledger: Ledger,
   link: Linker
 ) {
-  const texts = call.args
-    .map((a) => link.text(a, file))
-    .filter((x) => x !== null)
+  const names = call.args.filter((a) => a.is !== "record")
+  const texts = names.flatMap((a) => link.texts(a, file))
+  const lost = !texts.length && names.length > 0
   const type = (t: string) => t.replace(/_/g, " ")
   if (method === "timestamps") {
     for (const c of ["created_at", "updated_at"])
@@ -27,12 +27,13 @@ function onTable(
     for (const name of texts)
       reference(table, name, call.args, file, ledger, link)
   } else if (method === "column") {
-    ledger.column(table, texts[0] ?? "", type(texts[1] ?? ""))
+    ledger.column(table, texts[0] ?? null, type(texts[1] ?? ""))
   } else if (method === "remove")
     texts.forEach((c) => ledger.dropColumn(table, c))
   else if (method === "rename") ledger.renameColumn(table, texts[0], texts[1])
   else if (!NO_COLUMN.test(method)) {
     texts.forEach((c) => ledger.column(table, c, type(method)))
+    if (lost) ledger.column(table, null, "")
   }
 }
 
@@ -60,6 +61,11 @@ function apply(at: Placed, ledger: Ledger, link: Linker) {
   const path = origin.path
   const method = path.at(-1) ?? ""
   const text = (i: number) => link.text(call.args[i], file) ?? ""
+  // What an older migration did is taken back.
+  if (call.by === "revert") {
+    if (method === "create_table") ledger.drop(text(0))
+    return
+  }
   const inside = /^(create|change)_(join_)?table\(\)$/.exec(path.at(-2) ?? "")
   if (inside) {
     const table = outer(call, link, file)
@@ -140,9 +146,12 @@ export const rails: Library = {
   history: {
     files: (all) => {
       const now = all.filter((f) => /(^|\/)db\/(\w+_)?schema\.rb$/.test(f))
-      return now.length
-        ? now
-        : all.filter((f) => /(^|\/)db\/(\w+_)?migrate\//.test(f))
+      if (now.length) return now
+      const sql = all.filter((f) => /(^|\/)db\/(\w+_)?structure\.sql$/.test(f))
+      if (sql.length) return sql
+      return byNumber(
+        all.filter((f) => /(^|\/)db\/(\w+_)?migrate\/.*\.rb$/.test(f))
+      )
     },
     apply,
   },
@@ -178,9 +187,22 @@ export const rails: Library = {
         const target = { class: (to ?? camel).split("::").at(-1)! }
         return [{ field: key ?? `${name}_id`, to: target }]
       })
+      const at = parent?.file ?? file
+      const said = (name: string) =>
+        top.members.find((m) => m.name === name)?.value ?? undefined
+      const given = said("table_name")
+      // `"#{table_name_prefix}users"`: nothing, unless the class says so.
+      const around = (v: Value) => {
+        const name = v.is === "name" && /^table_name_(pre|suf)fix$/.exec(v.name)
+        return name
+          ? { is: "text" as const, text: link.text(said(name[0]), at) ?? "" }
+          : v
+      }
       const named = link.text(
-        top.members.find((m) => m.name === "table_name")?.value ?? undefined,
-        file
+        given?.is === "joined"
+          ? { ...given, parts: given.parts.map(around) }
+          : given,
+        at
       )
       return [
         {

@@ -17,6 +17,25 @@ export class Ledger {
   /** Tables that are made here, and whose names nobody can tell. */
   readonly lost: { file: string; line: number }[] = []
 
+  /** Table → the schema it was made in. */
+  readonly schemas = new Map<string, string>()
+  /** Tables with columns whose names nobody can tell. */
+  readonly unsure = new Map<string, { file: string; line: number }>()
+
+  /** As it was first written: SQL does not tell `Users` and `users` apart. */
+  known(name: string): string {
+    if (this.tables.has(name)) return name
+    const low = name.toLowerCase()
+    for (const t of this.tables.keys()) if (t.toLowerCase() === low) return t
+    return name
+  }
+
+  /** What one table has, another gets too. */
+  copy(from: string, to: string) {
+    for (const f of this.tables.get(from)?.fields ?? [])
+      this.column(to, f.name, f.type)
+  }
+
   create(name: string, file: string, line: number): LedgerTable {
     const table = { name, fields: [], refs: [], file, line }
     this.tables.set(name, table)
@@ -38,9 +57,19 @@ export class Ledger {
     }
   }
 
-  column(table: string, name: string, type: string, ref?: string | null) {
+  /** Without a name when that is only known while running. */
+  column(
+    table: string,
+    name: string | null,
+    type: string,
+    ref?: string | null
+  ) {
     const t = this.tables.get(table)
     if (!t) return
+    if (!name) {
+      this.unsure.set(t.name, { file: t.file, line: t.line })
+      return
+    }
     if (!t.fields.some((f) => f.name === name)) t.fields.push({ name, type })
     if (ref) this.ref(table, name, ref)
   }
