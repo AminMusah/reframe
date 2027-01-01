@@ -17,7 +17,14 @@ import {
   type DatabaseInfo,
   type ServiceInfo,
 } from "./catalog"
-import { Gaps, isAsset, languageOf, PROJECT, type Unread } from "./gaps"
+import {
+  ASSET,
+  Gaps,
+  isSettled,
+  languageOf,
+  PROJECT,
+  type Unread,
+} from "./gaps"
 import {
   manifests,
   Resolver,
@@ -28,7 +35,13 @@ import {
 import { LIBRARIES, type Library, type Ref } from "./libraries"
 import { Linker, type Target } from "./link"
 import { parseJson } from "./syntax/json"
-import { extract, MODULE, type Decl, type FileFacts } from "./syntax/javascript"
+import {
+  extract,
+  MODULE,
+  namesFile,
+  type Decl,
+  type FileFacts,
+} from "./syntax/javascript"
 import type { Call } from "./syntax/value"
 import { mentioned, replay, type SqlTable } from "./sql"
 import {
@@ -752,7 +765,7 @@ class Assembly {
 
   /** Prisma's own schema names the database and every table. */
   private findPrisma() {
-    const drawn = new Set<string>()
+    const drawn = new Map<string, string>()
     const declared = [...this.files].filter(
       ([p, text]) => p.endsWith(".prisma") && /^model\s/m.test(text)
     )
@@ -783,11 +796,11 @@ class Assembly {
         }
       }
       if (!users.length) continue
-      drawn.add(path)
       const db = this.database(DATABASES[key], {
         file: path,
         line: this.lineIn(path, /provider\s*=\s*"(?!prisma)/),
       })
+      drawn.set(path, db)
       for (const [p, name, line] of users) {
         this.prove(db, { file: p, line })
         this.use(p, name, db, line)
@@ -821,8 +834,11 @@ class Assembly {
         if (this.nodes.has(b)) this.edge(a, b, "ref", e, field)
       }
     }
+    const [db] = drawn.values()
     for (const [file] of declared) {
-      if (!drawn.has(file)) this.gaps.noDatabase("Prisma", { file, line: 1 })
+      if (drawn.has(file)) continue
+      if (db) this.gaps.otherModels(db, { file, line: 1 })
+      else this.gaps.noDatabase("Prisma", { file, line: 1 })
     }
   }
 
@@ -1140,7 +1156,8 @@ class Assembly {
       else if (language) this.gaps.language(language, path)
     }
     const listed = new Set(this.unread.map((u) => u.path))
-    const installed = new Set(this.packages.flatMap((m) => [...m.deps]))
+    const installed = new Set(this.packages.flatMap((m) => [...m.named]))
+    const ours = new Set(this.packages.map((m) => m.name))
     for (const [p, f] of this.facts) {
       const on = this.unitOf.get(p)?.id ?? PROJECT
       for (const s of f.specs) {
@@ -1151,17 +1168,21 @@ class Assembly {
           : storeOf(s.spec)
         if (store) this.gaps.unreadable(on, store, at)
         else if (isBuiltin(s.spec) || this.known(s.spec)) continue
-        else if (installed.has(packageOf(s.spec))) {
+        else if (
+          !ours.has(packageOf(s.spec)) &&
+          (installed.has(packageOf(s.spec)) || /^[a-z][\w+.-]+:/.test(s.spec))
+        ) {
           this.gaps.unknownLibrary(packageOf(s.spec), at)
         } else if (
-          !isAsset(s.spec, (x) => this.resolver.places(x, p), listed) &&
+          !isSettled(s.spec, (x) => this.resolver.places(x, p), listed) &&
           this.runs(p)
         ) {
           this.gaps.notFollowed(on, s.spec, at)
         }
       }
       if (!this.runs(p)) continue
-      for (const line of f.computed) {
+      for (const { line, ends } of f.computed) {
+        if (ASSET.test(ends)) continue
         this.gaps.notFollowed(
           on,
           "an import that is worked out while running",
@@ -1225,31 +1246,49 @@ class Assembly {
     )
   }
 
-  /** Files that other scripts run, and everything those lead to. */
-  private sideScripts(): Set<string> {
-    const found = new Set<string>()
+  /**
+   * Files that running code or a script mentions by name, and all they lead
+   * to. Whether they run cannot be told, so nothing in them is "not used".
+   */
+  private mentionedFiles(): Set<string> {
+    const words = new Set<string>()
     for (const m of this.packages) {
       for (const script of Object.values(m.scripts)) {
-        for (const word of script.split(/[\s"'=]+/)) {
-          if (!/^[\w./@-]+\.[cm]?[jt]sx?$/.test(word)) continue
-          const hit = toSource(this.files, posix.join(m.dir, word))
-          if (hit) found.add(hit)
-        }
+        for (const w of script.split(/[\s"'=]+/)) if (namesFile(w)) words.add(w)
       }
     }
+    for (const [p, f] of this.facts) {
+      if (!this.runs(p)) continue
+      const imported = new Set(f.specs.map((s) => s.spec))
+      for (const w of f.mentions) if (!imported.has(w)) words.add(w)
+    }
+    const stem = (p: string) => p.replace(/\.[cm]?[jt]sx?$/, "")
+    const ends = new Set(
+      [...words].map((w) => stem(w.replace(/^(\.{0,2}\/)+/, "")))
+    )
+    const started = new Set(
+      this.units.filter((u) => u.kind === "app").flatMap((u) => this.entries(u))
+    )
+    const found = [...this.facts.keys()].filter((p) => {
+      if (started.has(p)) return false
+      const parts = stem(p)
+        .replace(/\/index$/, "")
+        .split("/")
+      return parts.some((_, i) => ends.has(parts.slice(i).join("/")))
+    })
     const next = new Map<string, string[]>()
     for (const e of this.edges.values()) {
       if (e.kind !== "code") continue
       next.set(e.from, [...(next.get(e.from) ?? []), e.to])
     }
-    const ids = new Set([...found].map((p) => `file:${p}`))
+    const ids = new Set(found.map((p) => `file:${p}`))
     for (const id of ids) for (const to of next.get(id) ?? []) ids.add(to)
     return ids
   }
 
   /**
    * "Not used" is a claim about everything that runs, so it has to be earned:
-   * every file read, every import placed, and no other script that gets there.
+   * every file read, every import placed, and nothing that names its file.
    */
   private markUnused() {
     const used = new Set(
@@ -1257,7 +1296,7 @@ class Assembly {
     )
     const closed =
       this.units.some((u) => u.kind === "app") && !this.gaps.leavesDoubt()
-    const aside = closed ? this.sideScripts() : new Set<string>()
+    const aside = closed ? this.mentionedFiles() : new Set<string>()
     for (const n of this.nodes.values()) {
       if ((n.kind === "service" || n.kind === "database") && !used.has(n.id)) {
         if (closed && !aside.has(n.id)) n.unused = true

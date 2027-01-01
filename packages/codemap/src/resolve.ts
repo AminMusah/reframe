@@ -1,3 +1,4 @@
+import { isBuiltin } from "node:module"
 import { posix } from "node:path"
 
 import { parseJson as json } from "./syntax/json"
@@ -9,6 +10,8 @@ export type Manifest = {
   dir: string
   name: string
   deps: Set<string>
+  /** `deps`, and what it expects or can do without. */
+  named: Set<string>
   scripts: Record<string, string>
   main: string[]
   bin: string[]
@@ -41,13 +44,18 @@ export function manifests(files: Files): Manifest[] {
           ? { ".": targets(exp) }
           : {}
     const pnpm = files.get(posix.join(dir, "pnpm-workspace.yaml"))
+    const named = (...keys: string[]) =>
+      new Set(keys.flatMap((k) => Object.keys((p[k] as object) ?? {})))
     out.push({
       dir,
       name: typeof p.name === "string" ? p.name : posix.basename(dir),
-      deps: new Set([
-        ...Object.keys((p.dependencies as object) ?? {}),
-        ...Object.keys((p.devDependencies as object) ?? {}),
-      ]),
+      deps: named("dependencies", "devDependencies"),
+      named: named(
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies"
+      ),
       scripts: (p.scripts as Record<string, string>) ?? {},
       main: [p.module, p.main].filter(
         (x): x is string => typeof x === "string"
@@ -90,10 +98,11 @@ export function toSource(files: Files, path: string): string | null {
 }
 
 type Paths = {
+  /** `baseUrl`, if a config says it: every folder in it can be imported. */
+  root?: string
+  /** What the targets in `paths` are relative to. */
   base: string
   paths: Record<string, string[]>
-  /** `baseUrl` was written down, not assumed. */
-  named: boolean
 }
 
 export class Resolver {
@@ -131,7 +140,7 @@ export class Resolver {
     if (spec.startsWith(".")) return [posix.join(dir, spec)]
     const cfg = this.config(dir)
     if (!cfg) return []
-    const out = cfg.named ? [posix.join(cfg.base, spec)] : []
+    const out = cfg.root === undefined ? [] : [posix.join(cfg.root, spec)]
     for (const [pattern, to] of Object.entries(cfg.paths)) {
       const [pre, post = ""] = pattern.split("*")
       if (!pattern.includes("*") || !spec.startsWith(pre)) continue
@@ -170,8 +179,10 @@ export class Resolver {
         if (hit) return hit
       }
     }
-    // `baseUrl` alone makes every folder under it importable by name.
-    const under = cfg?.named && toSource(this.files, posix.join(cfg.base, spec))
+    if (isBuiltin(spec)) return null
+    const under =
+      cfg?.root !== undefined &&
+      toSource(this.files, posix.join(cfg.root, spec))
     if (under) return under
     for (const p of this.packages) {
       if (spec !== p.name && !spec.startsWith(`${p.name}/`)) continue
@@ -209,7 +220,7 @@ export class Resolver {
       .map((f) => posix.join(dir, f))
       .find((f) => this.files.has(f))
     const found = own
-      ? this.readConfig(own, 0)
+      ? this.readConfig(own)
       : dir === "." || dir === ""
         ? null
         : this.config(posix.dirname(dir))
@@ -217,30 +228,28 @@ export class Resolver {
     return found
   }
 
-  private readConfig(path: string, depth: number): Paths | null {
-    const c = json(this.files.get(path))
-    if (!c || depth > 8) return null
-    const dir = posix.dirname(path)
-    const o = (c.compilerOptions ?? {}) as {
-      baseUrl?: string
-      paths?: Record<string, string[]>
-    }
-    if (o.paths || o.baseUrl) {
-      return {
-        base: posix.join(dir, o.baseUrl ?? "."),
-        paths: o.paths ?? {},
-        named: !!o.baseUrl,
+  /** Each setting is inherited on its own: the nearest file that has it wins. */
+  private readConfig(path: string): Paths {
+    let root: string | undefined
+    let paths: { in: string; to: Record<string, string[]> } | undefined
+    const queue = [path]
+    for (const p of queue) {
+      const c = json(this.files.get(p))
+      if (!c || queue.length > 20) continue
+      const dir = posix.dirname(p)
+      const o = (c.compilerOptions ?? {}) as {
+        baseUrl?: string
+        paths?: Record<string, string[]>
+      }
+      if (o.baseUrl) root ??= posix.join(dir, o.baseUrl)
+      if (o.paths) paths ??= { in: dir, to: o.paths }
+      // Of several parents, the last one wins.
+      for (const e of [c.extends].flat().reverse()) {
+        if (typeof e !== "string" || !e.startsWith(".")) continue
+        const at = posix.join(dir, e)
+        queue.push(this.files.has(at) ? at : `${at}.json`)
       }
     }
-    for (const e of [c.extends].flat()) {
-      if (typeof e !== "string" || !e.startsWith(".")) continue
-      const p = posix.join(dir, e)
-      const hit = this.readConfig(
-        this.files.has(p) ? p : `${p}.json`,
-        depth + 1
-      )
-      if (hit) return hit
-    }
-    return null
+    return { root, base: root ?? paths?.in ?? ".", paths: paths?.to ?? {} }
   }
 }

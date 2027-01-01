@@ -563,6 +563,35 @@ export default mongoose.model("Order", new mongoose.Schema(fields))`,
           }),
         },
       ],
+      [
+        "a path made while running",
+        main(`new Worker(path.join(__dirname, "pay.js"))`),
+      ],
+      ["a path in a template", main("fork(`${__dirname}/pay.js`)")],
+      ["a path from the top folder", main(`fork("./src/pay.ts")`)],
+      ["a glob", main(`import.meta.glob("./p*.ts")`)],
+      [
+        "an MDX page",
+        main(`import Page from "./page.mdx"\nPage()`),
+        ["src/page.mdx"],
+      ],
+      [
+        "a script without an extension",
+        {
+          ...main("listen()"),
+          "package.json": pkg("shop", ["express", "stripe"], {
+            start: "tsx src/main.ts",
+            worker: "node src/pay",
+          }),
+        },
+      ],
+      [
+        "a package of ours without a known entry",
+        {
+          ...main(`import { pay } from "@shop/pay"\npay()`),
+          "pay/package.json": `{ "name": "@shop/pay", "main": "dist/gone.js" }`,
+        },
+      ],
     ])("through %s: unclear", (_, o, unread) => {
       expect(use(o, unread)).toBe("unclear")
     })
@@ -592,8 +621,50 @@ export default mongoose.model("Order", new mongoose.Schema(fields))`,
           "src/go.js": `const { pay } = require("./pay")\nexports["go"] = () => pay()`,
         },
       ],
+      [
+        "export =",
+        {
+          ...main(`import p = require("./go")\np.now()`),
+          "src/go.ts": `import { pay } from "./pay"\nconst go = { now: () => pay }\nexport = go`,
+        },
+      ],
+      [
+        "paths and baseUrl from different configs",
+        {
+          ...main(`import { pay } from "@lib/pay"\npay()`),
+          "tsconfig.base.json": `{ "compilerOptions": { "paths": { "@lib/*": ["src/*"] } } }`,
+          "tsconfig.json": `{ "extends": "./tsconfig.base.json", "compilerOptions": { "baseUrl": "." } }`,
+        },
+      ],
     ])("through %s: used", (_, o) => {
       expect(use(o)).toBe("used")
+    })
+
+    test.each<[string, Record<string, string>]>([
+      ["translations", main("import(`../messages/${locale}.json`)")],
+      ["pictures", main("show(require(`./img/${n}.png`))")],
+      [
+        "something the platform brings",
+        main(`import { env } from "cloudflare:workers"\nlisten(env)`),
+      ],
+      ["an address with the same name", main(`app.get("/pay", listen)`)],
+      [
+        "Node's own module next to a file of that name",
+        {
+          ...main(`import { EventEmitter } from "events"\nnew EventEmitter()`),
+          "src/events.ts": "export const other = 1",
+          "tsconfig.json": `{ "compilerOptions": { "baseUrl": "./src" } }`,
+        },
+      ],
+      [
+        "a helper next to it",
+        {
+          ...main(`import { f } from "./pay"\nf()`),
+          "src/pay.ts": `${pay}\nexport const f = () => 1`,
+        },
+      ],
+    ])("%s: no reason to doubt it", (_, o) => {
+      expect(use(o)).toBe("not used")
     })
   })
 
