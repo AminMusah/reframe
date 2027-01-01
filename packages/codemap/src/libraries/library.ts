@@ -55,6 +55,7 @@ export type Library = {
   configured?: true
   /** Migrations written in code, applied in order. */
   history?: {
+    /** Of all files, SQL included: those it runs, in that order. */
     files: (all: string[]) => string[]
     apply: (at: Placed, ledger: Ledger, link: Linker) => void
   }
@@ -75,12 +76,14 @@ export type Library = {
   /** Functions that declare tables. */
   calls?: {
     declares: (o: Origin) => boolean
-    read: (call: Call, file: string, link: Linker) => Found
+    read: (call: Call, file: string, link: Linker, o: Origin) => Found
   }
   /** Annotations and base classes that make a class a table. */
   classes?: {
     declares: (o: Origin) => boolean
     read: (shape: Shape, file: string, link: Linker, by: Mark) => Found
+    /** Something in the class itself proves it, whatever it is built on. */
+    shows?: (shape: Shape, file: string, link: Linker) => Mark | null
     /** What only a table has. A class with one, built on something nobody
      * knows, is probably a table. */
     column?: (o: Origin) => boolean
@@ -96,6 +99,16 @@ export type Library = {
    * to use is reported, in these words.
    */
   parts?: { is: (o: Origin) => boolean; called: string }[]
+}
+
+/** Migrations run by the number in front of their names, wherever they are. */
+export const byNumber = (files: string[]) => {
+  const name = (f: string) => f.slice(f.lastIndexOf("/") + 1)
+  return files.sort(
+    (a, b) =>
+      name(a).localeCompare(name(b), "en", { numeric: true }) ||
+      (a < b ? -1 : 1)
+  )
 }
 
 /** An argument that is given by its name: `null: false`, `primary_key=True`. */

@@ -5,7 +5,9 @@ import { loadLanguages } from "../src/syntax"
 
 /** What reviews found by trying to break the scanner, each once. */
 
-beforeAll(() => loadLanguages(["a.py", "a.cs", "a.go", "a.php"]))
+beforeAll(() =>
+  loadLanguages(["a.py", "a.cs", "a.go", "a.php", "a.rb", "a.java"])
+)
 
 type Files = Record<string, string>
 const look = (files: Files) => {
@@ -389,4 +391,385 @@ class B : IEntityTypeConfiguration<Old> { public void Configure(EntityTypeBuilde
       "Could not read a table whose name is worked out, so something may be missing."
     )
   })
+})
+
+const sql = (...files: string[]) =>
+  look({
+    "go.mod": "module shop\n\nrequire github.com/lib/pq v1.0.0",
+    "main.go":
+      'package main\nimport ("database/sql"; _ "github.com/lib/pq")\nfunc main() { sql.Open("postgres", x) }',
+    ...Object.fromEntries(files.map((f, i) => [`db/${i + 1}.sql`, f])),
+  })
+
+describe("SQL files", () => {
+  test.each<[string, string, Record<string, string>]>([
+    [
+      "what undoes a migration does not count",
+      "-- +goose Up\nCREATE TABLE a (id int);\n-- +goose Down\nDROP TABLE a;",
+      { a: "id" },
+    ],
+    [
+      "columns named like keywords",
+      "CREATE TABLE a (key text, index int, PRIMARY KEY (key), KEY by_index (index));",
+      { a: "key index" },
+    ],
+    [
+      "SQL Server, where GO ends a statement",
+      "CREATE TABLE [dbo].[a] ([Id] int)\nGO\nCREATE TABLE [dbo].[b] ([Id] int)\nGO",
+      { a: "Id", b: "Id" },
+    ],
+    [
+      "a quote in a text, and rows that are copied in",
+      "CREATE TABLE a (t text DEFAULT 'it\\'s');\nCOPY a (t) FROM stdin;\nit's; CREATE TABLE no (x int);\n\\.\nCREATE TABLE b (id int);",
+      { a: "t", b: "id" },
+    ],
+    [
+      "one spelled in two ways",
+      "CREATE TABLE [Users] (id int); ALTER TABLE users ADD COLUMN name text;",
+      { Users: "id name" },
+    ],
+    [
+      "a copy of a table, and a new name",
+      "CREATE TABLE a (id int, x int); CREATE TABLE b (LIKE a INCLUDING ALL); ALTER TABLE a RENAME TO c;",
+      { b: "id x", c: "id x" },
+    ],
+  ])("%s", (_, source, tables) => expect(sql(source).tables).toEqual(tables))
+})
+
+const ef = (
+  source: string,
+  context = "public DbSet<Order> Orders { get; set; }"
+) =>
+  look({
+    "Shop.csproj": `<Project Sdk="Microsoft.NET.Sdk.Web"><PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" /></Project>`,
+    "Data.cs": `using Microsoft.EntityFrameworkCore;
+namespace Shop;
+public class Ctx : DbContext { ${context} }
+${source}`,
+  })
+const configure = (body: string) =>
+  `public DbSet<Order> Orders { get; set; } protected override void OnModelCreating(ModelBuilder model) { ${body} }`
+
+describe("Entity Framework", () => {
+  test("a field that is ignored does not hide the table", () => {
+    const m = ef(
+      "public class Order { public int Id { get; set; } public int Sum { get; set; } }\npublic class Event { public int Id { get; set; } }",
+      configure(
+        "model.Entity<Order>(o => { o.Ignore(x => x.Sum); }); model.Ignore<Event>();"
+      )
+    )
+    expect(m.tables).toEqual({ Orders: "Id" })
+  })
+
+  test("a field named like its class does not hide the class", () => {
+    const m = ef(
+      "public class Order { public int Id { get; set; } public List<Slot> Slots { get; set; } }\npublic class Slot { public int Id { get; set; } }",
+      "public DbSet<Order> Order { get; set; } protected override void OnModelCreating(ModelBuilder model) { model.Entity<Order>().Property(x => x.Slots).HasConversion(a, b); }"
+    )
+    expect(m.tables).toEqual({ Order: "Id Slots" })
+  })
+
+  test("a list without a setter leads to a table", () => {
+    const m = ef(
+      "public class Order { public int Id { get; set; } private List<Line> _lines; public IReadOnlyCollection<Line> Lines => _lines; }\npublic class Line { public int Id { get; set; } public int Count { get; set; } }"
+    )
+    expect(m.tables).toEqual({ Orders: "Id", Line: "Id Count" })
+  })
+
+  test("two lists of each other are joined by a table", () => {
+    const classes =
+      "public class Order { public int Id { get; set; } public List<Tag> Tags { get; set; } }\npublic class Tag { public int Id { get; set; } public List<Order> Orders { get; set; } }"
+    const plain = ef(classes)
+    expect(Object.keys(plain.tables).sort()).toEqual([
+      "OrderTag",
+      "Orders",
+      "Tag",
+    ])
+    expect(plain.refs).toEqual(["OrderTag → Orders", "OrderTag → Tag"])
+    const named = ef(
+      classes,
+      configure(
+        'model.Entity<Order>().HasMany(x => x.Tags).WithMany(x => x.Orders).UsingEntity(j => j.ToTable("order_tags"));'
+      )
+    )
+    expect(Object.keys(named.tables).sort()).toEqual([
+      "Orders",
+      "Tag",
+      "order_tags",
+    ])
+  })
+
+  test("a class built on an entity is kept in its table", () => {
+    const m = ef(
+      "public class Order { public int Id { get; set; } }\npublic class Gift : Order { public string Note { get; set; } }",
+      "public DbSet<Order> Orders { get; set; } public DbSet<Gift> Gifts { get; set; }"
+    )
+    expect(m.tables).toEqual({ Orders: "Id Note" })
+  })
+
+  test("a context on a base that is not known here", () => {
+    const m = look({
+      "Shop.csproj": `<Project Sdk="Microsoft.NET.Sdk.Web"><PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" /><PackageReference Include="Volo.Abp.EntityFrameworkCore" /></Project>`,
+      "Data.cs":
+        "using Microsoft.EntityFrameworkCore;\nusing Volo.Abp.EntityFrameworkCore;\nnamespace Shop;\npublic class Ctx : AbpDbContext<Ctx> { public DbSet<Order> Orders { get; set; } }\npublic class Order { public int Id { get; set; } }",
+    })
+    expect(m.tables).toEqual({ Orders: "Id" })
+    expect(m.gaps).toContain("what Ctx is built on")
+  })
+
+  test("ASP.NET's own tables, some of them the project's classes", () => {
+    const m = look({
+      "Shop.csproj": `<Project Sdk="Microsoft.NET.Sdk.Web"><PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" /><PackageReference Include="Microsoft.AspNetCore.Identity.EntityFrameworkCore" /></Project>`,
+      "Data.cs":
+        'using Microsoft.AspNetCore.Identity;\nusing Microsoft.AspNetCore.Identity.EntityFrameworkCore;\nusing Microsoft.EntityFrameworkCore;\nnamespace Shop;\npublic class Ctx : IdentityDbContext<User> { protected override void OnModelCreating(ModelBuilder model) { model.Entity<User>().ToTable("people"); model.Entity<IdentityRole>().ToTable("roles"); } }\npublic class User : IdentityUser { public string City { get; set; } }',
+    })
+    expect(Object.keys(m.tables).sort()).toEqual([
+      "AspNetRoleClaims",
+      "AspNetUserClaims",
+      "AspNetUserLogins",
+      "AspNetUserRoles",
+      "AspNetUserTokens",
+      "people",
+      "roles",
+    ])
+    expect(m.tables.people).toMatch(/^Id UserName .* City$/)
+  })
+
+  test("newer C# than the parser knows", () => {
+    const m = ef(
+      "public class Order { public int Id { get; set; } public List<int> Parts { get; set; } = [];\n void F(params ReadOnlySpan<int> all) { int[] a = [1, ..all]; this?.Parts = [1, 2]; }\n public string Note { get; set; } }"
+    )
+    expect(m.tables).toEqual({ Orders: "Id Parts Note" })
+    expect(m.gaps).toBe("")
+  })
+})
+
+const laravel = (up: string, more: Files = {}) =>
+  look({
+    "composer.json": `{ "require": { "laravel/framework": "*", "ext-pgsql": "*" } }`,
+    "database/migrations/2020_1.php": `<?php\nuse Illuminate\\Support\\Facades\\Schema;\nclass A { function up() { ${up} } }`,
+    ...more,
+  })
+
+describe("Laravel", () => {
+  test.each<[string, string, string]>([
+    [
+      "another connection",
+      "Schema::connection('logs')->create('a', function ($t) { $t->id(); });",
+      "id",
+    ],
+    [
+      "columns from a list",
+      "Schema::create('a', function ($t) { foreach (['x', 'y'] as $c) { $t->string($c); } });",
+      "x y",
+    ],
+    [
+      "columns after another one",
+      "Schema::create('a', function ($t) { $t->id(); }); Schema::table('a', function ($t) { $t->after('id', function ($t) { $t->string('x'); }); });",
+      "id x",
+    ],
+    [
+      "columns that are dropped by what they were made with",
+      "Schema::create('a', function ($t) { $t->id(); $t->foreignId('b_id'); $t->morphs('c'); }); Schema::table('a', function ($t) { $t->dropConstrainedForeignId('b_id'); $t->dropMorphs('c'); });",
+      "id",
+    ],
+  ])("%s", (_, up, fields) => expect(laravel(up).tables).toEqual({ a: fields }))
+
+  test("a column whose name is worked out is not left out in silence", () => {
+    const m = laravel(
+      "Schema::create('a', function ($t) { $t->id(); $t->string($names['x']); });"
+    )
+    expect(m.tables).toEqual({ a: "id" })
+    expect(m.gaps).toMatch(/\ba may have more fields than shown/)
+  })
+
+  test("the order is by name, whichever folder", () => {
+    const m = laravel("Schema::create('a', function ($t) { $t->id(); });", {
+      "app/modules/migrations/2021_1.php":
+        "<?php\nuse Illuminate\\Support\\Facades\\Schema;\nclass B { function up() { Schema::table('a', function ($t) { $t->string('x'); }); } }",
+    })
+    expect(m.tables).toEqual({ a: "id x" })
+  })
+})
+
+test("Doctrine: annotations in comments", () => {
+  const m = look({
+    "composer.json": `{ "require": { "doctrine/orm": "*", "ext-pgsql": "*" } }`,
+    "src/Entity/Order.php": `<?php
+namespace App\\Entity;
+use Doctrine\\ORM\\Mapping as ORM;
+/**
+ * An order. Mail info@example.com
+ * @ORM\\Entity(repositoryClass="App\\Orders")
+ * @ORM\\Table(name="orders", indexes={@ORM\\Index(columns={"note"})})
+ */
+class Order {
+  /** @ORM\\Id @ORM\\Column(type="integer") */
+  private $id;
+  /** @ORM\\Column(name="remark", type="string") */
+  private $note;
+  /** @ORM\\ManyToOne(targetEntity="App\\Entity\\Buyer") */
+  private $buyer;
+  private $notStored;
+}`,
+    "src/Entity/Buyer.php":
+      '<?php\nnamespace App\\Entity;\nuse Doctrine\\ORM\\Mapping as ORM;\n/** @ORM\\Entity @ORM\\Table("buyers") */\nclass Buyer { /** @ORM\\Id @ORM\\Column */ private $id; }',
+  })
+  expect(Object.keys(m.tables).sort()).toEqual(["buyers", "orders"])
+  expect(m.tables.orders).toMatch(/^id note buyer/)
+  expect(m.refs).toEqual(["orders → buyers"])
+})
+
+test("JPA: tables for lists, for two sides, and a second one", () => {
+  const m = look({
+    "pom.xml":
+      "<project><dependency><artifactId>spring-boot-starter-data-jpa</artifactId></dependency><dependency><artifactId>postgresql</artifactId></dependency></project>",
+    "src/Order.java": `package shop;
+import jakarta.persistence.*;
+@Entity @Table(name = "\`orders\`") @SecondaryTable(name = "order_notes")
+class Order {
+  @Id Long id;
+  @Column(table = "order_notes") String note;
+  @ElementCollection @CollectionTable(name = "order_codes") Set<String> codes;
+  @ManyToMany Set<Tag> tags;
+}`,
+    "src/Tag.java":
+      'package shop;\nimport jakarta.persistence.*;\n@Entity class Tag { @Id Long id; @ManyToMany(mappedBy = "tags") Set<Order> orders; }',
+  })
+  expect(Object.keys(m.tables).sort()).toEqual([
+    "order_codes",
+    "order_notes",
+    "order_tag",
+    "orders",
+    "tag",
+  ])
+  expect(m.tables.orders).toBe("id")
+  expect(m.tables.order_notes).toBe("id note")
+})
+
+test("Spring: a class that only its repository says is stored", () => {
+  const m = look({
+    "pom.xml":
+      "<project><dependency><artifactId>spring-boot-starter-data-mongodb</artifactId></dependency></project>",
+    "src/Note.java": "package shop;\nclass Note { String id; String text; }",
+    "src/Notes.java":
+      "package shop;\nimport org.springframework.data.mongodb.repository.MongoRepository;\ninterface Notes extends MongoRepository<Note, String> {}",
+  })
+  expect(m.tables).toEqual({ note: "id text" })
+})
+
+const gorm = (source: string) =>
+  look({
+    "go.mod":
+      "module shop\n\nrequire (\n gorm.io/gorm v1.0.0\n gorm.io/driver/postgres v1.0.0\n)",
+    "main.go": `package main\nimport ("gorm.io/gorm"; "gorm.io/gorm/schema"; "gorm.io/driver/postgres")\n${source}`,
+  })
+const opened = (config: string, use: string) =>
+  `func main() { db, _ := gorm.Open(postgres.Open(x), &gorm.Config{${config}}); ${use} }`
+
+describe("GORM", () => {
+  test("a shared base and the shape of an answer are not tables", () => {
+    const m = gorm(
+      'type Base struct { ID uint `gorm:"primaryKey"` }\ntype Order struct { Base; Total int }\ntype Report struct { ID uint `gorm:"column:id"`; Sum int `gorm:"column:sum"` }\n' +
+        opened("", "db.AutoMigrate(&Order{})")
+    )
+    expect(m.tables).toEqual({ orders: "id total" })
+  })
+
+  test("a table that an answer adds to is still a table", () => {
+    const m = gorm(
+      'type UserModel struct { ID uint `gorm:"primaryKey"`; Name string }\ntype Answer struct { UserModel; Token string }\n' +
+        opened("", "")
+    )
+    expect(m.tables).toEqual({ user_models: "id name" })
+  })
+
+  test("names with something in front, and not in the plural", () => {
+    const m = gorm(
+      "type Order struct { ID uint; Total int }\n" +
+        opened(
+          'NamingStrategy: schema.NamingStrategy{TablePrefix: "t_", SingularTable: true}',
+          "db.AutoMigrate(&Order{})"
+        )
+    )
+    expect(m.tables).toEqual({ t_order: "id total" })
+  })
+
+  test("a struct inside another, and one only used in a question", () => {
+    const m = gorm(
+      'type Place struct { City string }\ntype Order struct { ID uint; Ship Place `gorm:"embedded;embeddedPrefix:ship_"` }\n' +
+        opened("", "var all []Order; db.Find(&all)")
+    )
+    expect(m.tables).toEqual({ orders: "id ship_city" })
+  })
+})
+
+const rails = (files: Files) =>
+  look({
+    Gemfile: 'gem "rails"\ngem "pg"',
+    "app/models/application_record.rb":
+      "class ApplicationRecord < ActiveRecord::Base\n  self.abstract_class = true\nend",
+    ...files,
+  })
+
+describe("Rails", () => {
+  test("adding to a library's class does not hide it", () => {
+    const m = rails({
+      "lib/more.rb":
+        "module ActiveRecord\n  class Base\n    def x; end\n  end\nend",
+      "app/models/order.rb": "class Order < ActiveRecord::Base\nend",
+      "db/migrate/1_a.rb":
+        "class A < ActiveRecord::Migration[7.0]\n  def change\n    create_table :orders do |t|\n      t.string :note\n    end\n  end\nend",
+    })
+    expect(m.tables).toEqual({ orders: "id note" })
+    expect(m.gaps).toBe("")
+  })
+
+  test("what runs when a migration is undone, and a model inside one", () => {
+    const m = rails({
+      "db/migrate/1_a.rb":
+        "class A < ActiveRecord::Migration[7.0]\n  class Old < ActiveRecord::Base\n  end\n  def change\n    create_table :orders do |t|\n      t.string :note\n    end\n    reversible do |dir|\n      dir.down { drop_table :orders }\n    end\n  end\nend",
+    })
+    expect(m.tables).toEqual({ orders: "id note" })
+    expect(m.gaps).toBe("")
+  })
+
+  test("a name with what may be put in front of it", () => {
+    const m = rails({
+      "app/models/principal.rb":
+        'class Principal < ActiveRecord::Base\n  self.table_name = "#{table_name_prefix}users#{table_name_suffix}"\nend',
+      "db/migrate/1_a.rb":
+        "class A < ActiveRecord::Migration[7.0]\n  def change\n    create_table :users do |t|\n    end\n  end\nend",
+    })
+    expect(m.tables).toEqual({ users: "id" })
+    expect(m.gaps).toBe("")
+  })
+})
+
+test("Flask: how it splits capitals", () => {
+  const m = look({
+    "requirements.txt": "flask-sqlalchemy\npsycopg2",
+    "main.py":
+      "from flask_sqlalchemy import SQLAlchemy\ndb = SQLAlchemy()\nclass HTTPRequest(db.Model):\n    id = db.Column(db.Integer, primary_key=True)",
+  })
+  expect(m.tables).toEqual({ http_request: "id" })
+})
+
+test("Django: a helper that is handed what a key leads to", () => {
+  const m = django({
+    "users/models.py": `${models}from django.contrib.auth.models import AbstractUser\nclass User(AbstractUser):\n    city = models.TextField()`,
+    "shop/settings.py": 'AUTH_USER_MODEL = "users.User"',
+    "shop/models.py": `${models}from django.conf import settings\ndef key(to):\n    return models.ForeignKey(to, on_delete=models.CASCADE)\nclass Order(models.Model):\n    buyer = key(settings.AUTH_USER_MODEL)`,
+  })
+  expect(m.refs).toEqual(["shop_order → users_user"])
+})
+
+test("Java: a package may be named like a folder that is left out", () => {
+  const m = look({
+    "pom.xml":
+      "<project><dependency><artifactId>spring-boot-starter-data-jpa</artifactId></dependency><dependency><artifactId>postgresql</artifactId></dependency></project>",
+    "src/main/java/shop/adapter/out/Order.java":
+      "package shop.adapter.out;\nimport jakarta.persistence.*;\n@Entity class Order { @Id Long id; }",
+  })
+  expect(Object.keys(m.tables)).toEqual(["order"])
 })

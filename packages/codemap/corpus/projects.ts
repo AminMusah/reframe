@@ -113,7 +113,9 @@ export const PROJECTS: Truth[] = [
     repo: "jasontaylordev/CleanArchitecture",
     commit: "daf46a6d250f85cf27e0489229f05cd3ccdde891",
     sql: "TodoLists TodoItems",
-    also: "ApplicationUser|AspNetUsers",
+    // What `IdentityDbContext<ApplicationUser>` makes, as .NET itself wrote it
+    // down for that class in the migrations of dotnet-architecture/eShopOnWeb.
+    also: "ApplicationUser|AspNetUsers AspNetRoles AspNetUserRoles AspNetUserClaims AspNetUserLogins AspNetUserTokens AspNetRoleClaims",
   },
   {
     name: "flask-sqlalchemy",

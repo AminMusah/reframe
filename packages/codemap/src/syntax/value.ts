@@ -117,9 +117,15 @@ export function show(v: Value): string {
 export const clip = (text: string) =>
   text.length > 60 ? `${text.slice(0, 57)}…` : text
 
+/** Starts at a module, so it means the same in every file. */
+function isOutside(v: Value): boolean {
+  while (v.is === "member") v = v.of
+  return v.is === "module"
+}
+
 /**
- * What a function gives when it is called with these arguments. Only texts and
- * numbers are filled in: anything else has names that belong to another file.
+ * What a function gives when it is called with these arguments. Only texts,
+ * numbers and things from a library are filled in: anything else has names that belong to another file.
  */
 export function called(
   { gives, params = [] }: Value & { is: "function" },
@@ -127,7 +133,8 @@ export function called(
 ): Value | null {
   const given = new Map<string, Value>()
   const keep = (name: string | undefined, v: Value) => {
-    if (name && (v.is === "text" || v.is === "literal")) given.set(name, v)
+    if (name && (/^(text|literal)$/.test(v.is) || isOutside(v)))
+      given.set(name, v)
   }
   args.forEach((a, i) => {
     if (a.is !== "record") keep(params[i], a)

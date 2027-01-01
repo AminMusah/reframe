@@ -42,7 +42,8 @@ import {
   type TableClaim,
   type Unreadable,
 } from "./libraries"
-import { Linker, type Origin, type Target } from "./link"
+import { Linker, type Origin, type Placed, type Target } from "./link"
+import { alike } from "./words"
 import { parseJson } from "./syntax/json"
 import { isCode, JAVASCRIPT, readCode } from "./syntax"
 import {
@@ -89,11 +90,21 @@ const CONFIG = /(^|\/)[^/]+\.config\.[^/]+$/
 const SMALL = /\.min\.[cm]?js$/
 const DTS = /\.d\.[cm]?ts$/
 
+/** What a tool writes from other code: EF's snapshots, designers, generators. */
+const WRITTEN = /\.(designer|g|g\.i)\.cs$|ModelSnapshot\.cs$/i
+/** `src/main/java/shop/adapter/out/`: below it, folders are package names. */
+const PACKAGES =
+  /^(.*?(^|\/)src\/\w+\/(java|kotlin|scala|groovy)\/).*\/([^/]+)$/
+const skipped = (p: string) => {
+  const where = p.replace(PACKAGES, "$1$4")
+  return SKIP.test(where) || TEST.test(where)
+}
+
 /** Files the map is made from. Tests describe the system; they are not it. */
 export const isSource = (p: string) =>
   isCode(p) &&
-  !SKIP.test(p) &&
-  !TEST.test(p) &&
+  !skipped(p) &&
+  !WRITTEN.test(p) &&
   !DOTFILE.test(p) &&
   !SMALL.test(p) &&
   !DTS.test(p)
@@ -101,10 +112,9 @@ export const isSource = (p: string) =>
 /** Everything worth reading, and the only things ever read. Never `.env`. */
 export const isRelevant = (p: string) =>
   isSource(p) ||
-  (!SKIP.test(p) && !DOTFILE.test(p) && !TEST.test(p) && isPackageList(p)) ||
-  (!SKIP.test(p) &&
+  (!skipped(p) && !DOTFILE.test(p) && isPackageList(p)) ||
+  (!skipped(p) &&
     !DOTFILE.test(p) &&
-    !TEST.test(p) &&
     /(^|\/)(package\.json|[tj]sconfig[^/]*\.json|convex\.json|vercel\.json|pnpm-workspace\.yaml|fly\.toml|wrangler\.(toml|jsonc?)|(docker-)?compose[^/]*\.ya?ml|Dockerfile[^/]*|[^/]+\.Dockerfile|Procfile|Makefile|justfile|index\.html|(render|app|serverless|cloudbuild|docker-stack)\.ya?ml|(netlify|railway|nixpacks)\.toml|(ecosystem|app|railway|nodemon)[^/]*\.json)$|\.(sql|prisma|sh|service)$/.test(
       p
     )) ||
@@ -592,8 +602,13 @@ class Assembly {
 
   private findUses() {
     for (const [path, f] of this.facts) {
+      const nothing = new Set<string>()
       for (const [name, d] of Object.entries(f.decls)) {
         for (const r of d.refs) {
+          const key = [r.root, ...r.path].join(".")
+          // Most names are used many times and lead nowhere.
+          if (nothing.has(key)) continue
+          nothing.add(key)
           for (const i of this.outside(f, r.root, r.path)) {
             // `import * as pg` / default: the member says what is used.
             const member =
@@ -625,6 +640,7 @@ class Assembly {
                 ? this.service(info, at)
                 : null
             if (!id) continue
+            nothing.delete(key)
             this.use(path, name, id, r.line)
             break
           }
@@ -1017,7 +1033,7 @@ class Assembly {
     for (const { call, file, decl, library, origin } of this.libraryCalls) {
       if (!library.calls?.declares(origin)) continue
       const at = { file, line: call.line }
-      const found = library.calls.read(call, file, this.link)
+      const found = library.calls.read(call, file, this.link, origin)
       if (found.length) {
         claim(found, this.homeOf(library, origin, at), call, at, decl)
       }
@@ -1029,11 +1045,19 @@ class Assembly {
           const known = on.some((by) =>
             this.libraryOf(by.origin)?.classes?.declares(by.origin)
           )
-          if (!known) this.noteLikely(shape, file)
+          if (!known) {
+            const shown = this.libraries
+              .map((l) => l.classes?.shows?.(shape, file, this.link))
+              .find((x) => x)
+            if (shown) on.splice(0, on.length, shown)
+            else this.noteLikely(shape, file)
+          }
           for (const by of on) {
             const classes = this.libraryOf(by.origin)?.classes
             if (!classes?.declares(by.origin)) continue
             const library = this.libraryOf(by.origin)!
+            // A model inside a migration is only there for that migration.
+            if (library.history && this.replayed.has(file)) break
             const at = { file, line: shape.line }
             const found = classes.read(shape, file, this.link, by)
             claim(found, this.homeOf(library, by.origin, at), shape, at, decl)
@@ -1130,7 +1154,17 @@ class Assembly {
       if ("members" in shape) byClass.set(shape.name, id)
       byDecl.set(`${at.file}\0${decl}`, id)
       this.edge(`file:${at.file}`, id, "code", at)
-      later.push(...claim.refs.map((ref) => ({ id, db, ref, at })))
+      // A key that the table does not have is not its name.
+      const has = (field: string) =>
+        this.nodes.get(id)?.fields?.some((f) => f.name === field)
+      later.push(
+        ...claim.refs.map((ref) => ({
+          id,
+          db,
+          ref: has(ref.field) ? ref : { ...ref, field: "" },
+          at,
+        }))
+      )
     }
   }
   private fromModel = new Set<string>()
@@ -1140,18 +1174,35 @@ class Assembly {
     for (const library of this.libraries) {
       const { history } = library
       if (!history) continue
-      const files = new Set(history.files([...this.facts.keys()]))
-      if (!files.size) continue
+      const sql = [...this.files.keys()].filter((p) => p.endsWith(".sql"))
+      const files = history.files([...this.facts.keys(), ...sql])
+      if (!files.length) continue
       const ledger = new Ledger()
-      const calls = this.link
-        .callsTo(library.modules)
-        .filter((c) => files.has(c.file) && c.call.by !== "down")
-        .map((c, i) => ({ ...c, i }))
-        .sort(
-          (a, b) =>
-            a.file.localeCompare(b.file, "en", { numeric: true }) || a.i - b.i
+      const calls = new Map<string, Placed[]>()
+      for (const c of this.link.callsTo(library.modules)) {
+        if (c.call.by === "down") continue
+        calls.set(c.file, [...(calls.get(c.file) ?? []), c])
+      }
+      for (const file of files) {
+        this.replayed.add(file)
+        if (file.endsWith(".sql")) {
+          replay([{ file, text: this.files.get(file)! }], ledger)
+          continue
+        }
+        // `execute "create table …"` between the library's own calls.
+        const written = Object.values(this.facts.get(file)!.decls)
+          .flatMap((d) => d.sql)
+          .filter((s) => s.by !== "down")
+        for (const c of calls.get(file) ?? []) {
+          while (written[0] && written[0].line < c.call.line)
+            replay([{ file, ...written.shift()! }], ledger)
+          history.apply(c, ledger, this.link)
+        }
+        replay(
+          written.map((s) => ({ file, ...s })),
+          ledger
         )
-      for (const c of calls) history.apply(c, ledger, this.link)
+      }
       const tables = [...ledger.tables.values()]
       const [first] = [...tables, ...ledger.lost]
       if (!first) continue
@@ -1168,7 +1219,11 @@ class Assembly {
     }
   }
 
-  private sayLost(db: string, { lost }: Ledger) {
+  /** SQL files that a library's own history already includes. */
+  private replayed = new Set<string>()
+
+  private sayLost(db: string, { lost, unsure }: Ledger) {
+    for (const [table, at] of unsure) this.gaps.someFields(db, table, at)
     for (const { file, line } of lost) {
       this.gaps.notRead(db, "a table whose name is worked out", { file, line })
     }
@@ -1301,6 +1356,7 @@ class Assembly {
         ])
       )
       for (const m of models) {
+        if (m.table) this.alsoCalled.set(ids.get(m.name)!, [m.table])
         for (const r of m.refs) {
           const to = ids.get(r.to)
           if (to) this.edge(ids.get(m.name)!, to, "ref", m.at, r.field)
@@ -1310,32 +1366,48 @@ class Assembly {
   }
 
   private addSqlTables() {
-    if (this.codeTables) return
     const files = [...this.files]
       .filter(
         ([p]) =>
           p.endsWith(".sql") &&
+          !this.replayed.has(p) &&
           !/(^|[./_-])(down|rollback|seeds?)([./_-]|$)/i.test(p)
       )
       .sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true }))
       .map(([file, text]) => ({ file, text, line: 1 }))
     const inline = [...this.facts].flatMap(([file, f]) =>
-      Object.values(f.decls).flatMap((d) =>
-        d.sql
-          .filter((s) => /\bcreate\s+table\b/i.test(s.text))
-          .map((s) => ({ file, text: s.text, line: s.line }))
-      )
+      this.replayed.has(file) ||
+      (this.codeTables && /(^|\/)migrations?\//i.test(file))
+        ? []
+        : Object.values(f.decls).flatMap((d) =>
+            d.sql
+              .filter((s) => /\bcreate\s+table\b/i.test(s.text))
+              .map((s) => ({ file, text: s.text, line: s.line }))
+          )
     )
     const ledger = replay([...files, ...inline])
-    const tables = [...ledger.tables.values()]
+    // Code is believed first: a table it declares is not drawn again under
+    // the name that SQL has for it.
+    const known = new Set(
+      [...this.nodes.values()].flatMap((n) =>
+        n.kind === "table" && this.codeTables
+          ? [alike(n.name), ...(this.alsoCalled.get(n.id) ?? []).map(alike)]
+          : []
+      )
+    )
+    const tables = [...ledger.tables.values()].filter(
+      (t) => !known.has(alike(t.name))
+    )
     const [first] = [...tables, ...ledger.lost]
     if (!first) return
     const db = this.sqlDatabase() ?? this.undrawnDatabase(first)
     // A migrations folder left behind by a database nobody uses is history.
     if (!db) return
-    this.sayLost(db, ledger)
+    if (!this.codeTables) this.sayLost(db, ledger)
     this.addLedger(db, tables)
   }
+  /** Names that the database has for a table. */
+  private alsoCalled = new Map<string, string[]>()
 
   /** SQL files and nothing that opens a database: a language or a tool that
    * is not read, or a connection that is only in settings. */

@@ -213,8 +213,32 @@ export class Linker {
   }
 
   private given(f: Value & { is: "function" }, call: Call, file: string) {
-    const gives = this.once("given", call, f.gives, () => called(f, call.args))
+    const gives = this.once("given", call, f.gives, () =>
+      called(
+        f,
+        call.args.map((a) => this.anywhere(a, file))
+      )
+    )
     return gives ? this.values(gives, file) : []
+  }
+
+  /** A library's thing, written so that it means the same in any file. */
+  private anywhere(value: Value, file: string): Value {
+    if (value.is === "record")
+      return {
+        ...value,
+        entries: value.entries.map((e) => ({
+          ...e,
+          value: this.anywhere(e.value, file),
+        })),
+      }
+    if (value.is !== "name" && value.is !== "member") return value
+    const o = this.origin(value, file)
+    if (!o || o.path.some((p) => p.endsWith("()"))) return value
+    return o.path.reduce<Value>((of, name) => ({ is: "member", of, name }), {
+      is: "module",
+      spec: o.module,
+    })
   }
 
   /** `const need = createRequire(here); need("x")` is the module x. */
@@ -631,11 +655,24 @@ export class Linker {
 
   /** The project declarations a reference in a file leads to. */
   targets(f: FileFacts, root: string, path: string[]): Target[] {
+    let known = this.led.get(f)
+    if (!known) this.led.set(f, (known = new Map()))
+    const key = [root, ...path].join("\0")
+    const old = known.get(key)
+    if (old) return old
+    const to = this.targetsOf(f, root, path)
+    known.set(key, to)
+    return to
+  }
+  private led = new Map<FileFacts, Map<string, Target[]>>()
+
+  private targetsOf(f: FileFacts, root: string, path: string[]): Target[] {
     if (root === "exports" && path[0]) return this.definition(f.path, path[0])
     if (Object.hasOwn(f.decls, root)) return [{ file: f.path, name: root }]
     const i = this.importOf(f, root)
     if (!i) {
-      for (const [spec, name] of this.opened(f).map((s) => inSpace(s, root))) {
+      for (const open of this.opened(f)) {
+        const [spec, name] = inSpace(open, root)
         const to = this.resolver.resolve(spec, f.path)
         const hit = to ? this.definition(to, name) : []
         if (hit.length) return hit
@@ -781,13 +818,23 @@ export class Linker {
     return [{ file, value: { is: "member", of, name } }]
   }
 
+  private openIn = new Map<FileFacts, string[]>()
   private opened(f: FileFacts): string[] {
     if (!f.opens) return []
-    return [...f.opens, ...(this.forAll.get(languageOf(f.path)) ?? [])]
+    let all = this.openIn.get(f)
+    if (!all) {
+      const everywhere = this.forAll.get(languageOf(f.path)) ?? []
+      all = [...new Set([...f.opens, ...everywhere])]
+      this.openIn.set(f, all)
+    }
+    return all
   }
 
   /** A name nobody imported: from the same package, or one that is open. */
   private fromSpaces(f: FileFacts, name: string): Found[] {
+    // Ruby lets a project add to a library's class; it stays the library's.
+    if (f.loose && name.includes("::") && this.claimed(name))
+      return [{ file: f.path, value: { is: "module", spec: name } }]
     const beyond: string[] = []
     for (const open of this.opened(f)) {
       const [spec, last] = inSpace(open, name)

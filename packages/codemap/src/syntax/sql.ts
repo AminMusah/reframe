@@ -6,58 +6,104 @@ import { Ledger } from "../ledger"
  */
 type Token = { text: string; line: number; quoted?: boolean }
 
-export function tokenize(sql: string, firstLine = 1): Token[] {
+/** Marks between which a file says how to undo it: goose, dbmate, sql-migrate, Play. */
+const DOWN =
+  /^[ \t]*(--|#)[- \t]*(\+(goose|migrate)[ \t]+|migrate:|[!@])(down|undo)/i
+const UP = /^[ \t]*(--|#)[- \t]*(\+(goose|migrate)[ \t]+|migrate:|[!@])up/i
+
+/** What runs, line by line: no undoing, and a ";" where a tool ends a batch. */
+function running(sql: string): string {
+  let down = false
+  return sql
+    .split("\n")
+    .map((line) => {
+      if (DOWN.test(line)) down = true
+      else if (UP.test(line)) down = false
+      // SQL Server's GO, Oracle's /, and commands for psql itself.
+      if (/^\s*(go(\s+\d+)?|\/)\s*;?\s*$/i.test(line)) return ";"
+      return down || /^\\[a-z!]/i.test(line) ? "" : line
+    })
+    .join("\n")
+}
+
+/** Where a text in quotes ends. MySQL also writes a quote as \'. */
+function endOfText(sql: string, from: number, mysql: boolean): number {
+  for (let j = from + 1; j < sql.length; j++) {
+    if (sql[j] === "\\" && mysql) j++
+    else if (sql[j] === "\\" && sql[j + 1] === "'") {
+      // 'C:\', is a whole text; 'it\'s' goes on.
+      if (!/^'\s*([,);]|$)/.test(sql.slice(j + 1, j + 40))) j++
+    } else if (sql[j] === "'") {
+      if (sql[j + 1] !== "'") return j
+      j++
+    }
+  }
+  return -1
+}
+
+export function tokenize(text: string, firstLine = 1): Token[] {
+  const sql = running(text)
+  const mysql = /`\w+`|\bengine\s*=|\bauto_increment\b/i.test(sql)
   const out: Token[] = []
   let line = firstLine
   let i = 0
   const count = (s: string) => {
     for (const c of s) if (c === "\n") line++
   }
+  const skipTo = (end: number) => {
+    const stop = end < 0 ? sql.length : end
+    count(sql.slice(i, stop))
+    i = stop
+  }
   while (i < sql.length) {
     const rest = sql.slice(i, i + 200)
     let m: RegExpExecArray | null
-    if ((m = /^\s+/.exec(rest))) {
-      count(m[0])
-      i += m[0].length
-    } else if (rest.startsWith("--")) {
+    if ((m = /^\s+/.exec(rest))) skipTo(i + m[0].length)
+    else if (rest.startsWith("--") || /^#(?![>-])/.test(rest)) {
       const end = sql.indexOf("\n", i)
       i = end < 0 ? sql.length : end
-    } else if ((m = /^\{\{.*?\}\}|^\$\{\w*\}(?=\w)/.exec(rest))) {
+    } else if ((m = /^(\{\{.*?\}\}|\$\{\w*\})\.?(?=[\w"`])/.exec(rest))) {
       // `{{.prefix}}orders`: a template; the name is what follows.
       i += m[0].length
     } else if (rest.startsWith("/*")) {
       const end = sql.indexOf("*/", i + 2)
-      const stop = end < 0 ? sql.length : end + 2
-      count(sql.slice(i, stop))
-      i = stop
+      skipTo(end < 0 ? end : end + 2)
     } else if ((m = /^\$(\w*)\$/.exec(rest))) {
-      // A function body; whatever it contains has not run yet.
       const end = sql.indexOf(m[0], i + m[0].length)
-      const stop = end < 0 ? sql.length : end + m[0].length
-      out.push({ text: "$$", line })
-      count(sql.slice(i, stop))
-      i = stop
+      // `do $$ … $$` runs at once; any other body has not run yet.
+      const last = out.findLastIndex((t) => t.text === ";")
+      if (out[last + 1]?.text === "do") {
+        const body = sql.slice(i + m[0].length, end < 0 ? undefined : end)
+        out.push({ text: ";", line }, ...tokenize(body, line))
+        out.push({ text: ";", line })
+      } else out.push({ text: "$$", line })
+      skipTo(end < 0 ? end : end + m[0].length)
     } else if (rest[0] === "'") {
-      let j = i + 1
-      while (j < sql.length && (sql[j] !== "'" || sql[j + 1] === "'")) {
-        j += sql[j] === "'" ? 2 : 1
+      const end = endOfText(sql, i, mysql)
+      const inside = end < 0 ? "" : sql.slice(i, end)
+      // A quote that belongs to nobody would swallow the tables after it.
+      if (end < 0 || /;[^;]*\n\s*create\s+table\b/i.test(inside)) i++
+      else {
+        out.push({ text: "''", line })
+        skipTo(end + 1)
       }
-      out.push({ text: "''", line })
-      count(sql.slice(i, j + 1))
-      i = j + 1
     } else if (rest[0] === '"' || rest[0] === "`" || rest[0] === "[") {
       const close = rest[0] === "[" ? "]" : rest[0]
       const end = sql.indexOf(close, i + 1)
-      if (end < 0) break
-      const text = sql.slice(i + 1, end)
-      if (close === "]" && !/^[A-Za-z_]\w*$/.test(text)) {
+      const name = sql.slice(i + 1, end < 0 ? i + 1 : end)
+      if (close === "]" && !/^[\p{L}_][\p{L}\p{N}_ ]*$/u.test(name)) {
         out.push({ text: "[", line }) // an array, not a quoted name
         i++
-      } else {
-        out.push({ text, line, quoted: true })
+      } else if (end < 0 || name.includes("\n")) i++
+      else {
+        out.push({ text: name, line, quoted: true })
         i = end + 1
       }
-    } else if ((m = /^[A-Za-z_][\w$]*/.exec(rest))) {
+    } else if ((m = /^copy\b[^;]*\bfrom\s+stdin\b[^;]*;/i.exec(rest))) {
+      // Rows follow, as they are, up to a line with a dot.
+      const end = sql.indexOf("\n\\.", i)
+      skipTo(end < 0 ? i + m[0].length : end + 3)
+    } else if ((m = /^[\p{L}_][\p{L}\p{N}_$]*/u.exec(rest))) {
       out.push({ text: m[0].toLowerCase(), line })
       i += m[0].length
     } else if ((m = /^\d+(\.\d+)?/.exec(rest))) {
@@ -71,17 +117,20 @@ export function tokenize(sql: string, firstLine = 1): Token[] {
   return out
 }
 
-const NOT_COLUMNS = new Set([
-  "constraint",
-  "primary",
-  "foreign",
-  "unique",
-  "check",
-  "exclude",
-  "like",
-  "index",
-  "key",
-])
+/** `unique (a, b)` is a rule about columns; `key text` is a column called key. */
+function isRule(t: Token[]): boolean {
+  const word = (i: number) => (t[i]?.quoted ? "" : t[i]?.text)
+  const first = word(0) ?? ""
+  if (/^(constraint|primary|foreign|unique|check|exclude)$/.test(first))
+    return true
+  if (first === "period") return word(1) === "for"
+  if (!/^(index|key|fulltext|spatial)$/.test(first)) return false
+  let i = /^(index|key)$/.test(word(1) ?? "") ? 2 : 1
+  if (t[i]?.text !== "(" && t[i]?.text !== "using") i++
+  if (word(i) === "using") return true
+  // `key name (a)`, but `key varchar(20)`.
+  return t[i]?.text === "(" && !/^\d/.test(t[i + 1]?.text ?? "1")
+}
 const TYPE_ENDS = new Set([
   "not",
   "null",
@@ -98,13 +147,12 @@ const TYPE_ENDS = new Set([
 ])
 
 export function replay(
-  files: { file: string; text: string; line?: number }[]
+  files: { file: string; text: string; line?: number }[],
+  ledger = new Ledger()
 ): Ledger {
-  const ledger = new Ledger()
-  const schemas = new Map<string, string>()
   for (const { file, text, line } of files) {
     for (const st of statements(tokenize(text, line))) {
-      apply(st, file, ledger, schemas)
+      apply(st, file, ledger)
     }
   }
   return ledger
@@ -112,21 +160,33 @@ export function replay(
 
 function statements(tokens: Token[]): Token[][] {
   const out: Token[][] = [[]]
-  for (const t of tokens) {
-    if (t.text === ";" && !t.quoted) out.push([])
-    else out[out.length - 1].push(t)
-  }
+  let depth = 0
+  tokens.forEach((t, i) => {
+    const x = t.quoted ? "" : t.text
+    if (x === "(") depth++
+    if (x === ")") depth = Math.max(0, depth - 1)
+    if (x === ";") depth = 0
+    // SQL Server needs no ";": `if … begin create table`.
+    const starts =
+      depth === 0 &&
+      /^(create|alter|drop|rename)$/.test(x) &&
+      onTable(tokens, i)
+    if (x === ";" || starts) out.push([])
+    if (x !== ";") out[out.length - 1].push(t)
+  })
   return out.filter((s) => s.length)
 }
 
-function apply(
-  t: Token[],
-  file: string,
-  ledger: Ledger,
-  /** Table → the schema it was made in. */
-  schemas: Map<string, string>
-) {
-  const { tables } = ledger
+const KINDS =
+  /^(or|replace|temp|temporary|global|local|unlogged|virtual|foreign|external)$/
+function onTable(t: Token[], i: number): boolean {
+  do i++
+  while (t[i] && !t[i].quoted && KINDS.test(t[i].text))
+  return t[i]?.text === "table" && !t[i].quoted
+}
+
+function apply(t: Token[], file: string, ledger: Ledger) {
+  const { tables, schemas } = ledger
   let i = 0
   const at = (...words: string[]) =>
     words.every((w, k) => t[i + k]?.text === w && !t[i + k].quoted)
@@ -141,27 +201,37 @@ function apply(
       n = t[i + 1].text
       i += 2
     }
+    n = ledger.known(n)
+    schema = schema.toLowerCase()
     const taken = schema && schemas.get(n)
     if (schema && !tables.has(n)) schemas.set(n, schema)
-    return taken && taken !== schema && tables.has(n) ? `${schema}.${n}` : n
+    return taken && taken !== schema && tables.has(n)
+      ? ledger.known(`${schema}.${n}`)
+      : n
   }
 
   if (eat("create")) {
     // A temporary table is gone when the session ends.
-    if (at("temp") || at("temporary") || at("global") || at("local")) return
-    eat("unlogged")
+    const from = i
+    while (t[i] && !t[i].quoted && KINDS.test(t[i].text)) i++
+    const kinds = t.slice(from, i).map((x) => x.text)
+    if (kinds.some((k) => /^(temp|global|local)/.test(k))) return
     if (!eat("table")) return
     eat("if", "not", "exists")
     const line = t[0].line
     const exists = t.slice(0, i).some((x) => x.text === "exists")
     const n = name()
     // `create table %s`: the program fills it in.
-    if (!/^[\w.$ -]+$/.test(n)) {
+    if (!/^[\p{L}\p{N}_.$ -]+$/u.test(n) || !/[\p{L}_]/u.test(n)) {
       ledger.lost.push({ file, line })
       return
     }
-    if (!n || (exists && tables.has(n))) return
+    if (exists && tables.has(n)) return
+    // A piece of another table.
+    if (at("partition", "of")) return
     ledger.create(n, file, line)
+    if (eat("like")) return ledger.copy(name(), n)
+    if (eat("using")) i++
     if (t[i]?.text === "(") {
       for (const part of split(t, i + 1)) column(part, n, ledger)
     }
@@ -171,6 +241,13 @@ function apply(
     eat("if", "exists")
     do ledger.drop(name())
     while (eat(","))
+    return
+  }
+  if (eat("rename", "table")) {
+    do {
+      const from = name()
+      if (eat("to")) ledger.rename(from, name())
+    } while (eat(","))
     return
   }
   if (!eat("alter", "table")) return
@@ -191,10 +268,22 @@ function apply(
       const explicit = eat("column")
       eat("if", "not", "exists")
       const rest = part.slice(part.indexOf(t[i]))
-      if (explicit || !NOT_COLUMNS.has(rest[0]?.text)) column(rest, n, ledger)
+      if (explicit || !isRule(rest)) column(rest, n, ledger)
       else foreign(rest, n, ledger)
+    } else if (eat("change") || eat("modify")) {
+      const renames = t[i - 1].text === "change"
+      eat("column")
+      const from = name()
+      const to = renames ? name() : from
+      ledger.renameColumn(n, from, to)
+      ledger.retype(n, to, typeText(part.slice(part.indexOf(t[i]))))
     } else if (eat("drop")) {
-      if (at("constraint")) continue
+      if (
+        /^(constraint|primary|foreign|index|key|check)$/.test(t[i]?.text) &&
+        t[i + 1] &&
+        part.includes(t[i + 1])
+      )
+        continue
       eat("column")
       eat("if", "exists")
       ledger.dropColumn(n, name())
@@ -237,9 +326,10 @@ function typeText(t: Token[]): string {
 
 function column(t: Token[], table: string, ledger: Ledger) {
   if (!t[0]) return
-  if (!t[0].quoted && NOT_COLUMNS.has(t[0].text)) {
-    return foreign(t, table, ledger)
-  }
+  if (isRule(t)) return foreign(t, table, ledger)
+  // `like orders including all`
+  const like = t[0].text === "like" && !t[0].quoted && t[1]?.text
+  if (like && ledger.tables.has(like)) return ledger.copy(like, table)
   ledger.column(table, t[0].text, typeText(t.slice(1)), referenced(t))
 }
 

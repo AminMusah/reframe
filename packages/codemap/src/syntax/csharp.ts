@@ -2,6 +2,7 @@ import { MODULE } from "./facts"
 import {
   literal,
   member,
+  of,
   operator,
   pieces,
   typeOf,
@@ -25,8 +26,6 @@ const TYPE = /^(class|interface|enum|record|struct)_declaration$/
 const FUNCTION =
   /^(method_declaration|constructor_declaration|local_function_statement|lambda_expression|anonymous_method_expression)$/
 
-const of = (n: Node | null, type: string) =>
-  kids(n).filter((c) => c.type === type)
 const has = (n: Node, word: string) =>
   of(n, "modifier").some((m) => m.text === word)
 const marks = (n: Node, scope: Scope, r: Reader) =>
@@ -307,6 +306,42 @@ function file(root: Node, r: Reader) {
   facts.opens = [...new Set([...outer, "", ...opens])]
 }
 
+/** C# 12 to 14 for a parser that stops at 11; lines stay where they are. */
+function older(text: string): string {
+  const out = text
+    .replace(
+      /\bparams\s+(?=(ReadOnly)?Span<|I?(ReadOnly)?(List|Collection|Enumerable)<)/g,
+      ""
+    )
+    .replace(/(\w|\))\?\.(?=[\w.]+\s*=(?![=>]))/g, "$1.")
+  // `= [a, ..b]` → `= new[] {a, b}`
+  const starts = /(?:[=,(?:]|\?\?|=>|\breturn)\s*(\[)/g
+  const open: number[] = []
+  const ends = new Map<number, number>()
+  for (let i = 0; i < out.length; i++) {
+    if (out[i] === "[") open.push(i)
+    else if (out[i] === "]") ends.set(open.pop() ?? -1, i)
+  }
+  const change = new Map<number, string>()
+  for (let m; (m = starts.exec(out));) {
+    const at = m.index + m[0].length - 1
+    starts.lastIndex = at + 1
+    const end = ends.get(at)
+    // `([FromBody] Order o)` is an attribute: a name follows it.
+    if (!end || !/^\s*([,;)\]}.:?!]|$)/.test(out.slice(end + 1, end + 40)))
+      continue
+    change.set(at, "new[] {").set(end, "}")
+    for (const s of out.slice(at, end).matchAll(/[[,]\s*(\.\.)/g)) {
+      const dots = at + s.index + s[0].length - 2
+      change.set(dots, "").set(dots + 1, "")
+    }
+  }
+  return out
+    .split("")
+    .map((c, i) => change.get(i) ?? c)
+    .join("")
+}
+
 export const csharp: Grammar = {
   parser: "c-sharp",
   value,
@@ -321,6 +356,7 @@ export const csharp: Grammar = {
   strings:
     /^(string_literal|raw_string_literal|verbatim_string_literal|interpolated_string_expression)$/,
   skip: /^(comment|using_directive)$/,
+  older,
   requests: /^(System\.Net\.Http|RestSharp|Flurl|Refit)(\.|$)/,
   env: (v) => {
     const a = v.is === "call" ? v.args[0] : undefined

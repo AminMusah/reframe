@@ -5,6 +5,8 @@ export type PrismaFile = {
 }
 export type PrismaModel = {
   name: string
+  /** `@@map("orders")` */
+  table?: string
   line: number
   fields: { name: string; type: string }[]
   /** `author User @relation(fields: [authorId])` */
@@ -28,6 +30,8 @@ export function parsePrisma(text: string): PrismaFile {
       const provider = /^provider\s*=\s*"(\w+)"/.exec(line)?.[1]
       if (provider) out.provider = { name: provider, line: i + 1 }
     } else if (block?.model) {
+      const table = /^@@map\((?:name:\s*)?"([^"]+)"/.exec(line)?.[1]
+      if (table) block.model.table = table
       const field = /^(\w+)\s+([\w[\]?]+)/.exec(line)
       if (!field) return
       block.model.fields.push({ name: field[1], type: field[2] })

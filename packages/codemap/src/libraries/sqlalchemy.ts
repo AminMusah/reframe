@@ -93,7 +93,11 @@ function nameOf({ shape, file }: At, link: Linker, origin: Origin) {
   }
   if (last(origin) === "SQLModel") return { name: shape.name.toLowerCase() }
   return flask(origin)
-    ? { name: shape.name.replace(/(?<=[a-z\d])(?=[A-Z])/g, "_").toLowerCase() }
+    ? {
+        name: shape.name
+          .replace(/(?<=[a-z\d])(?=[A-Z])|(?<=.)(?=[A-Z][a-z])/g, "_")
+          .toLowerCase(),
+      }
     : null
 }
 

@@ -189,8 +189,12 @@ export const ruby: Grammar = {
   value,
   file,
   scope: locals,
-  functionName: (n) =>
-    /method$/.test(n.type) ? (child(n, "name")?.text ?? null) : null,
+  functionName: (n) => {
+    if (/method$/.test(n.type)) return child(n, "name")?.text ?? null
+    // `dir.down { … }` and `revert do … end` inside a migration.
+    const name = child(n.parent, "method")?.text
+    return name === "down" || name === "revert" ? name : null
+  },
   calls: /^call$/,
   names: /^(identifier|constant|scope_resolution|element_reference)$/,
   classes: TYPE,

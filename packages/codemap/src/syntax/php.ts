@@ -19,20 +19,25 @@ import {
   type Reader,
   type Scope,
 } from "./tree"
+import { annotations, GLOBAL, named } from "./annotations"
 import type { Entry, Member, Shape, Value } from "./value"
 
 const TYPE = /^(class|interface|trait|enum)_declaration$|^anonymous_class$/
 const FUNCTION =
   /^(function_definition|method_declaration|anonymous_function(_creation_expression)?|arrow_function)$/
-/** The names PHP itself and a framework's short names live under. */
-const GLOBAL = "\\"
 
 const of = (n: Node | null, type: RegExp) =>
   kids(n).filter((c) => type.test(c.type))
-const marks = (n: Node, scope: Scope, r: Reader) =>
-  kids(child(n, "attributes")).flatMap((g) =>
-    kids(g).map((a) => r.read(a, scope))
-  )
+const marks = (n: Node, scope: Scope, r: Reader) => {
+  const before = n.previousSibling
+  const doc = before?.type === "comment" ? before : null
+  return [
+    ...(doc?.text.startsWith("/**") ? annotations(doc.text, lineOf(doc)) : []),
+    ...kids(child(n, "attributes")).flatMap((g) =>
+      kids(g).map((a) => r.read(a, scope))
+    ),
+  ]
+}
 
 function args(n: Node | null, scope: Scope, r: Reader): Value[] {
   const named = kids(n).filter((a) => child(a, "name"))
@@ -134,6 +139,10 @@ function locals(n: Node): Names | null {
       if (left?.type === "variable_name" && value) {
         names.set(left.text, names.has(left.text) ? null : { value })
       }
+    } else if (s.type === "foreach_statement") {
+      const [all, one] = kids(s)
+      if (one?.type === "variable_name") names.set(one.text, { each: all })
+      kids(child(s, "body")).forEach(look)
     } else if (/_(statement|clause)$/.test(s.type)) kids(s).forEach(look)
   }
   kids(child(n, "body")).forEach(look)
@@ -167,14 +176,7 @@ function value(n: Node, scope: Scope, r: Reader): Value | undefined {
     case "variable_name":
       return { is: "name", name: n.text, local: true }
     case "qualified_name": {
-      const path = n.text.split("\\")
-      // `\App\User` is the whole path; `ORM\Entity` starts at what ORM is here.
-      if (!path[0]) {
-        const [spec, name] = cut(n.text.slice(1), "\\")
-        return member({ is: "module", spec: spec || GLOBAL }, name)
-      }
-      const [first, ...rest] = path
-      return rest.reduce<Value>(member, { is: "name", name: first })
+      return named(n.text)
     }
     case "function_call_expression":
       return call(r.read(child(n, "function"), scope), child(n, "arguments"))
