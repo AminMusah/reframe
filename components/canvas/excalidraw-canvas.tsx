@@ -57,7 +57,8 @@ export default function ExcalidrawCanvas({
   onApi,
 }: CanvasProps) {
   const { resolvedTheme } = useTheme()
-  const { onChange, status, scene, sceneHash, prime } = useAutosave(projectId)
+  const { onChange, status, scene, sceneHash, prime, held } =
+    useAutosave(projectId)
   const apiRef = React.useRef<ExcalidrawImperativeAPI | null>(null)
   const [dialog, setDialog] = React.useState<ChromeDialog>(null)
 
@@ -70,7 +71,7 @@ export default function ExcalidrawCanvas({
   // Read once on mount; later project updates are our own saves echoing back.
   const initialData = React.useMemo(
     () => async () => {
-      const { data, dirty } = await loadScene(projectId, project)
+      const { data, dirty } = await loadScene(projectId, project, held())
       prime(data, dirty)
       // Everything floats: Excalidraw's own sidebar (search, library) too.
       return {

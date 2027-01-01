@@ -29,8 +29,11 @@ export type AutosaveDeps<Snapshot, Scene> = {
     snapshot: Snapshot
   ) => Promise<void>
   mirror: {
-    /** Keep a copy in this browser that the server does not have yet. */
-    keep: (json: string) => void
+    /**
+     * Keep a copy in this browser that the server does not have yet. False
+     * when it could not: storage may be full or switched off.
+     */
+    keep: (json: string) => boolean
     /** The server has exactly this copy; a newer one stays unsaved. */
     confirm: (json: string, sceneHash: string) => void
     clear: () => void
@@ -59,6 +62,8 @@ export function createAutosave<Snapshot, Scene>(
   let uploading = false
   let open = false
   let discarded = false
+  /** The copy in this browser, when it could be written. */
+  let kept: string | null = null
 
   const set = (change: Partial<AutosaveState<Scene>>) => {
     state = { ...state, ...change }
@@ -66,6 +71,10 @@ export function createAutosave<Snapshot, Scene>(
   }
   const unsaved = () =>
     latest !== null && state.status !== "idle" && state.status !== "saved"
+
+  const keep = (json: string) => {
+    kept = deps.mirror.keep(json) ? json : null
+  }
 
   const stopTimers = () => {
     if (idleTimer) clearTimeout(idleTimer)
@@ -101,12 +110,16 @@ export function createAutosave<Snapshot, Scene>(
     set({ status: "saving" })
     try {
       const json = deps.toJson(snapshot)
-      deps.mirror.keep(json)
+      keep(json)
       const sceneHash = await describe(snapshot)
       await deps.upload({ json, sceneHash }, snapshot)
-      if (!discarded) deps.mirror.confirm(json, sceneHash)
       uploading = false
-      if (latest === null || deps.version(latest) === version) {
+      const newest = latest === null || deps.version(latest) === version
+      // Without an edit since, what was written here meanwhile is the same work.
+      if (!discarded)
+        deps.mirror.confirm(newest ? (kept ?? json) : json, sceneHash)
+      if (newest) {
+        stopTimers()
         set({ status: "saved" })
       } else {
         // Edits that arrived meanwhile get a save of their own.
@@ -124,12 +137,13 @@ export function createAutosave<Snapshot, Scene>(
         saveIn(MAX_WAIT_MS)
       }
     }
-    if (!open) deps.onSettled?.()
+    // Work that is nowhere but here is not let go of.
+    if (!open && (!unsaved() || kept !== null)) deps.onSettled?.()
   }
 
   /** Write unsaved work to this browser now; for when there is no time to upload. */
   const persist = () => {
-    if (latest && unsaved() && !discarded) deps.mirror.keep(deps.toJson(latest))
+    if (latest && unsaved() && !discarded) keep(deps.toJson(latest))
   }
 
   return {
@@ -138,6 +152,13 @@ export function createAutosave<Snapshot, Scene>(
       listeners.add(listener)
       return () => void listeners.delete(listener)
     },
+
+    /**
+     * What this owner already has, for a drawing that is opened again while its
+     * last work is still being saved. The server's copy is older than this.
+     */
+    held: () =>
+      latest && { json: deps.toJson(latest), dirty: unsaved() && !discarded },
 
     /**
      * The drawing as it was loaded, so the first real edit is not mistaken for

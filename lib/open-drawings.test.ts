@@ -1,0 +1,99 @@
+import { afterEach, beforeEach, expect, test, vi } from "vitest"
+
+import { loadScene } from "@/components/canvas/load-scene"
+
+import { createAutosave, IDLE_MS } from "./autosave"
+import { discardDrawing, openDrawings } from "./open-drawings"
+import { confirmMirror, readMirror, writeMirror } from "./scene-store"
+
+/** The owner of unsaved work together with the real copy in the browser. */
+
+type Drawing = { version: number; grid?: boolean }
+
+const store = new Map<string, string>()
+beforeEach(() => {
+  vi.useFakeTimers()
+  store.clear()
+  vi.stubGlobal("localStorage", {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => void store.set(k, v),
+    removeItem: (k: string) => void store.delete(k),
+  })
+})
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+  openDrawings.release("a")
+})
+
+const dirty = (json: string) => ({
+  json,
+  sceneHash: "",
+  dirty: true,
+  savedAt: 0,
+})
+
+function open(upload: () => Promise<void>) {
+  const owner = createAutosave<Drawing, Drawing>({
+    version: (d) => d.version,
+    toJson: (d) => JSON.stringify({ elements: [d] }),
+    toScene: (d) => d,
+    hash: async (d) => `hash${d.version}`,
+    upload,
+    mirror: {
+      keep: (json) => writeMirror("a", dirty(json)),
+      confirm: (json, hash) => confirmMirror("a", json, hash),
+      clear: () => {},
+    },
+  })
+  openDrawings.keep("a", owner)
+  owner.resume()
+  owner.prime({ version: 1 }, false)
+  return owner
+}
+
+test("only the copy that the server has is called saved", () => {
+  writeMirror("a", dirty("new"))
+  confirmMirror("a", "old", "hash")
+  expect(readMirror("a")).toMatchObject({ json: "new", dirty: true })
+  confirmMirror("a", "new", "hash")
+  expect(readMirror("a")).toMatchObject({ dirty: false, sceneHash: "hash" })
+})
+
+test("a drawing that is opened again has the same owner until it is let go of", () => {
+  const owner = open(async () => {})
+  const create = vi.fn(() => ({ discard: () => {} }))
+  expect(openDrawings.get("a", create)).toBe(owner)
+  expect(create).not.toHaveBeenCalled()
+  openDrawings.release("a")
+  expect(openDrawings.get("a", create)).not.toBe(owner)
+})
+
+test("what is written here during an upload, without an edit, is saved too", async () => {
+  let done = () => {}
+  const owner = open(() => new Promise((r) => (done = r)))
+  owner.edited({ version: 2 })
+  await vi.advanceTimersByTimeAsync(IDLE_MS)
+  owner.edited({ version: 2, grid: true })
+  owner.persist()
+  done()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(readMirror("a")).toMatchObject({ dirty: false, sceneHash: "hash2" })
+})
+
+test("what the owner holds is loaded before any other copy", async () => {
+  writeMirror("a", dirty(JSON.stringify({ elements: ["old"] })))
+  const held = { json: JSON.stringify({ elements: ["held"] }), dirty: true }
+  const project = { sceneUrl: null }
+  const loaded = async (h: typeof held | null) =>
+    (await loadScene("a", project, h)).data?.elements
+  expect(await loaded(held)).toEqual(["held"])
+  expect(await loaded(null)).toEqual(["old"])
+})
+
+test("a deleted drawing leaves nothing here", () => {
+  open(async () => {})
+  writeMirror("a", dirty("x"))
+  discardDrawing("a")
+  expect(readMirror("a")).toBeNull()
+})

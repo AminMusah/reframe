@@ -5,7 +5,10 @@ import { createAutosave, IDLE_MS, MAX_WAIT_MS } from "./autosave"
 type Drawing = { version: number }
 type Copy = { json: string; dirty: boolean; sceneHash: string }
 
-function setup(upload: (json: string) => Promise<void> = async () => {}) {
+function setup(
+  upload: (json: string) => Promise<void> = async () => {},
+  room = true
+) {
   const uploads: string[] = []
   const browser: { copy: Copy | null } = { copy: null }
   const onSettled = vi.fn()
@@ -19,7 +22,10 @@ function setup(upload: (json: string) => Promise<void> = async () => {}) {
       await upload(json)
     },
     mirror: {
-      keep: (json) => (browser.copy = { json, dirty: true, sceneHash: "" }),
+      keep: (json) => {
+        if (room) browser.copy = { json, dirty: true, sceneHash: "" }
+        return room
+      },
       confirm: (json, sceneHash) => {
         if (browser.copy?.json === json)
           browser.copy = { json, dirty: false, sceneHash }
@@ -180,3 +186,39 @@ test("opened twice in a row (React's development mode), it still saves", async (
   await vi.advanceTimersByTimeAsync(IDLE_MS)
   expect(uploads).toEqual(["v2"])
 })
+
+test("coming back during an upload shows that work, not the server's old copy", async () => {
+  const { waiting, upload } = slow()
+  const { autosave, uploads } = setup(upload, false)
+  autosave.prime({ version: 1 }, false)
+  autosave.edited({ version: 5 })
+  await vi.advanceTimersByTimeAsync(IDLE_MS)
+  autosave.close()
+  autosave.resume()
+  const held = autosave.held()
+  expect(held).toEqual({ json: "v5", dirty: true })
+  autosave.prime({ version: 5 }, held!.dirty)
+  waiting[0].done()
+  await vi.advanceTimersByTimeAsync(MAX_WAIT_MS)
+  expect(uploads).toEqual(["v5"])
+  expect(status(autosave)).toBe("saved")
+})
+
+test.each([
+  ["let go of when this browser has a copy", true, 1],
+  ["held on to when it is nowhere else", false, 0],
+])(
+  "after a failed upload, a closed drawing is %s",
+  async (_, room, settled) => {
+    const { waiting, upload } = slow()
+    const { autosave, onSettled } = setup(upload, room)
+    autosave.prime({ version: 1 }, false)
+    autosave.edited({ version: 2 })
+    autosave.close()
+    await vi.advanceTimersByTimeAsync(0)
+    waiting[0].fail()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(onSettled).toHaveBeenCalledTimes(settled)
+    expect(autosave.held()).toEqual({ json: "v2", dirty: true })
+  }
+)

@@ -41,7 +41,7 @@ const eslintConfig = defineConfig([
         "error",
         {
           selector:
-            "CallExpression[callee.property.name=/^(assign|replace|reload)$/][callee.object.name='location'], CallExpression[callee.property.name=/^(assign|replace|reload)$/][callee.object.property.name='location'], AssignmentExpression[left.property.name='href'][left.object.property.name='location'], AssignmentExpression[left.property.name='location']",
+            "CallExpression[callee.property.name=/^(assign|replace|reload)$/][callee.object.name='location'], CallExpression[callee.property.name=/^(assign|replace|reload)$/][callee.object.property.name='location'], AssignmentExpression[left.object.name='location'], AssignmentExpression[left.object.property.name='location'], AssignmentExpression[left.property.name='location'], AssignmentExpression[left.name='location'], CallExpression[callee.property.name='pushState']",
           message:
             'Leaving the page has one owner: leaveTo() in lib/leave.ts. It keeps the "Leave site?" prompt away and forgets the old session.',
         },

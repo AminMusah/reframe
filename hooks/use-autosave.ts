@@ -120,5 +120,5 @@ export function useAutosave(projectId: Id<"projects">) {
     [autosave]
   )
 
-  return { onChange, status, scene, sceneHash, prime }
+  return { onChange, status, scene, sceneHash, prime, held: autosave.held }
 }

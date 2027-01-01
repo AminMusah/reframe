@@ -21,11 +21,13 @@ export function readMirror(projectId: string): SceneMirror | null {
   }
 }
 
-export function writeMirror(projectId: string, mirror: SceneMirror): void {
+/** False when this browser has no room, or keeps nothing. */
+export function writeMirror(projectId: string, mirror: SceneMirror): boolean {
   try {
     localStorage.setItem(key(projectId), JSON.stringify(mirror))
+    return true
   } catch {
-    // Quota or private mode: the server copy is the fallback.
+    return false
   }
 }
 
