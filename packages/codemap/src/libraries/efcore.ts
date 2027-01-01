@@ -27,20 +27,36 @@ const MANY = /^(\[\]|I?(List|Collection|Set|Enumerable|ReadOnly\w+)|HashSet)$/
 
 type Found = { shape: Shape; file: string }
 
+type Column = { name: string; type: string }
+
 /** What `OnModelCreating` and the like say about one class. */
 function configured(link: Linker) {
-  const tables = new Map<Shape, string>()
+  const tables = new Map<Shape, { name: string; schema: string | null }>()
+  /** Columns that are only named here: of private fields, or of a part. */
+  const columns = new Map<Shape, Map<string, Column>>()
   const ignored = new Set<Shape>()
+  /** Parts that are written out separately, and what they are a part of. */
+  const owners = new Map<Shape, Shape>()
   const named: Found[] = []
   for (const { call, file, origin } of link.callsTo(efcore.modules)) {
     const method = last(origin)
     // `builder.Entity<Order>()`, or a builder that was made for an Order.
+    let part: Found | null = null
+    let inPart = false
     const about = (v: Value): Found | null => {
       for (
         let x = v;
         x.is === "call" || x.is === "member" || x.is === "name";
       ) {
-        if (x.is === "call" && x.types?.[0]) {
+        const by = x.is === "call" && x.callee.is === "member" && x.callee.name
+        if (by && /^(Owns|Complex)/.test(by)) {
+          inPart = true
+          const type = x.is === "call" && x.types?.[0]
+          part ??= type ? link.classOf(type, file) : null
+        }
+        // `Property<UserId>("_user")`: its type, not what this is about.
+        const inside = by && /^(Property|Owns|Complex|Has|With)/.test(by)
+        if (x.is === "call" && x.types?.[0] && !inside) {
           const found = link.classOf(x.types[0], file)
           if (found) return found
         }
@@ -52,16 +68,60 @@ function configured(link: Linker) {
       }
       return null
     }
-    const on = about(call)
-    if (!on) continue
+    const whole = about(call)
+    if (!whole) continue
+    const on: Found = part ?? whole
+    if (part && part !== whole) owners.set(on.shape, whole.shape)
     if (method === "Entity()" || method === "Entity") named.push(on)
     if (method === "ToTable") {
       const name = link.text(call.args[0], file)
-      if (name) tables.set(on.shape, name)
+      const schema = link.text(call.args[1], file)
+      if (name) tables.set(on.shape, { name, schema })
+      // A part with a table of its own is as good as any other.
+      if (name && part) named.push(on)
+    }
+    const of = call.callee.is === "member" ? call.callee.of : null
+    const property = method === "HasColumnName" ? of : call
+    if (
+      property?.is === "call" &&
+      property.callee.is === "member" &&
+      property.callee.name === "Property"
+    ) {
+      const own = link.text(property.args[0], file)
+      const named = method === "HasColumnName" && link.text(call.args[0], file)
+      // What a lambda points at is a field of the class, and already there.
+      if (own || (inPart && named)) {
+        const all = columns.get(on.shape) ?? new Map<string, Column>()
+        const type = property.types?.[0]
+        const key = own ?? (named as string)
+        // The chain is seen twice: with its new name, and up to `Property`.
+        if (named || !all.has(key)) {
+          const name = named || key
+          all.set(key, { name, type: type ? link.word(type, file) : "" })
+        }
+        columns.set(on.shape, all)
+      }
     }
     if (/^(Ignore|Owned|ComplexType)$/.test(method)) ignored.add(on.shape)
   }
-  return { tables, ignored, named }
+  for (const [part, whole] of owners) {
+    if (tables.has(part)) continue
+    const all = columns.get(whole) ?? new Map<string, Column>()
+    columns.get(part)?.forEach((c, key) => all.set(key, c))
+    columns.set(whole, all)
+  }
+  return { tables, columns, ignored, named }
+}
+
+/** With its schema when another schema has a table of the same name. */
+function unique(
+  shape: Shape,
+  tables: ReadonlyMap<Shape, { name: string; schema: string | null }>
+): string | undefined {
+  const own = tables.get(shape)
+  const same = [...tables.values()].filter((t) => t.name === own?.name)
+  const several = new Set(same.map((t) => t.schema)).size > 1
+  return several && own?.schema ? `${own.schema}.${own.name}` : own?.name
 }
 
 export const efcore: Library = {
@@ -85,7 +145,10 @@ export const efcore: Library = {
       if (!link.marks(context.bases, file).some((m) => isContext(m.origin))) {
         return []
       }
-      const { tables, ignored, named } = link.about("efcore", configured)
+      const { tables, columns, ignored, named } = link.about(
+        "efcore",
+        configured
+      )
       const sets = new Map<Shape, Found & { name: string }>()
       const add = (found: Found | null, name?: string) => {
         if (!found || found.shape.kind || ignored.has(found.shape)) return
@@ -133,12 +196,15 @@ export const efcore: Library = {
           }
           return [{ name: m.name, type: showType(m.type as Type) }]
         })
+        columns.get(shape)?.forEach(({ name, type }) => {
+          if (!fields.some((f) => f.name === name)) fields.push({ name, type })
+        })
         const table = link
           .marks(shape.marks, at)
           .find((x) => /^Table(Attribute)?$/.test(last(x.origin)))
         claims.push({
           name:
-            tables.get(shape) ??
+            unique(shape, tables) ??
             link.text(table?.call?.args[0], table?.file ?? at) ??
             name,
           fields:
@@ -147,7 +213,9 @@ export const efcore: Library = {
                   ...USER.split(" ").map((name) => ({ name, type: "" })),
                   ...fields,
                 ]
-              : fields,
+              : fields.length
+                ? fields
+                : null,
           partial: !whole,
           refs,
           of: shape,

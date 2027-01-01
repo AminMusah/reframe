@@ -23,7 +23,7 @@ export type Value =
   | { is: "list"; items: Value[] }
   /** `a || b`, `a ?? b`, `c ? a : b`: it is one of these. */
   | { is: "either"; options: Value[] }
-  | { is: "function"; gives: Value | null }
+  | { is: "function"; gives: Value | null; params?: string[] }
   | { is: "class"; shape: Shape }
   /** Something with no meaning here. It can be named in a gap, never ignored. */
   | { is: "opaque"; what: string }
@@ -116,6 +116,52 @@ export function show(v: Value): string {
 
 export const clip = (text: string) =>
   text.length > 60 ? `${text.slice(0, 57)}…` : text
+
+/**
+ * What a function gives when it is called with these arguments. Only texts and
+ * numbers are filled in: anything else has names that belong to another file.
+ */
+export function called(
+  { gives, params = [] }: Value & { is: "function" },
+  args: Value[]
+): Value | null {
+  const given = new Map<string, Value>()
+  const keep = (name: string | undefined, v: Value) => {
+    if (name && (v.is === "text" || v.is === "literal")) given.set(name, v)
+  }
+  args.forEach((a, i) => {
+    if (a.is !== "record") keep(params[i], a)
+    else
+      for (const e of a.entries)
+        if (params.includes(e.key)) keep(e.key, e.value)
+  })
+  const all = (vs: Value[]) => vs.map(fill)
+  const fill = (v: Value): Value => {
+    switch (v.is) {
+      case "name":
+        return (v.local && !v.means && given.get(v.name)) || v
+      case "member":
+        return { ...v, of: fill(v.of) }
+      case "call":
+        return { ...v, callee: fill(v.callee), args: all(v.args) }
+      case "record":
+        return {
+          ...v,
+          entries: v.entries.map((e) => ({ ...e, value: fill(e.value) })),
+          spreads: all(v.spreads),
+        }
+      case "joined":
+        return { ...v, parts: all(v.parts) }
+      case "list":
+        return { ...v, items: all(v.items) }
+      case "either":
+        return { ...v, options: all(v.options) }
+      default:
+        return v
+    }
+  }
+  return gives && given.size ? fill(gives) : gives
+}
 
 /** Every value inside a value, itself first. */
 export function* within(v: Value): Generator<Value> {

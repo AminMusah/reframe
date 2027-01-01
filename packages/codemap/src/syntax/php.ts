@@ -235,7 +235,7 @@ function value(n: Node, scope: Scope, r: Reader): Value | undefined {
 function file(root: Node, r: Reader) {
   const { facts } = r
   facts.space = ""
-  const use = (path: string, alias: string | undefined, line: number) => {
+  const imports = (path: string, alias: string | undefined, line: number) => {
     const [spec, name] = cut(path.replace(/^\\/, ""), "\\")
     const from = spec || GLOBAL
     facts.imports[alias ?? name] = { spec: from, name, typeOnly: false, line }
@@ -250,7 +250,8 @@ function file(root: Node, r: Reader) {
       const prefix = group ? `${kids(n)[0].text}\\` : ""
       for (const c of kids(group ?? n)) {
         const path = kids(c)[0]
-        if (path) use(prefix + path.text, child(c, "alias")?.text, lineOf(c))
+        if (path)
+          imports(prefix + path.text, child(c, "alias")?.text, lineOf(c))
       }
     } else if (TYPE.test(n.type) || n.type === "function_definition") {
       const name = child(n, "name")?.text ?? ""

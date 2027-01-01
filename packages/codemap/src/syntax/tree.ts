@@ -121,6 +121,8 @@ export function readTree(g: Grammar, path: string, text: string): FileFacts {
   const tree = parser.parse(text)!
   const facts = emptyFacts(path, tree.rootNode.hasError)
   const known = new Map<number, Value>()
+  /** What names are being followed to right now. */
+  const open = new Set<number>()
   /** Something of a type, as if it had just been made. */
   const made = (type: Node, scope: Scope): Value => ({
     is: "call",
@@ -144,18 +146,22 @@ export function readTree(g: Grammar, path: string, text: string): FileFacts {
         const was = scope[i].get(name)
         if (was === undefined) continue
         const v: Value = { is: "name", name, local: true }
-        // Kept first, so that a name that leads to itself ends here.
-        known.set(n.id, v)
+        const to = was && ("from" in was ? was.from : Object.values(was)[0])
+        // `key = key.strip()`: inside, it is what it was before. Values never
+        // contain themselves, so whoever walks through one gets to an end.
+        if (!to || open.has(to.id)) return v
+        open.add(to.id)
         const around = scope.slice(0, i + 1)
-        if (was && "from" in was) {
+        if ("from" in was) {
           const by = g.value(was.from, around, r)
           // Without what it is handed: that is where this name comes from.
           const type = was.made && made(was.made, around)
           const options = [by, type].filter((x) => x?.is === "call")
           if (options.length) v.means = { is: "either", options }
-        } else if (was && "made" in was) v.means = made(was.made, around)
-        else if (was && was.value.id !== n.id)
-          v.means = r.read(was.value, around)
+        } else if ("made" in was) v.means = made(was.made, around)
+        else v.means = r.read(was.value, around)
+        open.delete(to.id)
+        known.set(n.id, v)
         return v
       }
       const v = g.value(n, scope, r) ?? { is: "opaque", what: n.type }

@@ -20,7 +20,11 @@ const column = (name: string) => snake(name)
 const isModel = (o: Origin) =>
   o.module !== "tag:gorm" && o.path.at(-1) === "Model"
 
-function table(shape: Shape, file: string, link: Linker): TableClaim[] {
+function table(
+  shape: Shape,
+  file: string,
+  link: Linker
+): (TableClaim | Unreadable)[] {
   const { members, whole } = link.members(shape, file)
   const refs: Ref[] = []
   const more: TableClaim[] = []
@@ -77,9 +81,13 @@ function table(shape: Shape, file: string, link: Linker): TableClaim[] {
         ...fields,
       ]
     : fields
+  const name = named
+    ? given && link.text(given, file)
+    : plural(snake(shape.name))
+  if (!name) return [{ unreadable: `the name of the table of ${shape.name}` }]
   return [
     {
-      name: (given && link.text(given, file)) ?? plural(snake(shape.name)),
+      name,
       fields: all,
       partial: !whole,
       refs,
@@ -110,17 +118,17 @@ export const gorm: Library = {
         const made = a.is === "call" ? a.callee : a
         const found = link.classOf(made, file)
         return found
-          ? table(found.shape, found.file, link).map((t) => ({
-              at: { file: found.file, line: found.shape.line },
-              ...t,
-            }))
+          ? table(found.shape, found.file, link).map((t) =>
+              "unreadable" in t
+                ? t
+                : { at: { file: found.file, line: found.shape.line }, ...t }
+            )
           : [{ unreadable: "a model given to AutoMigrate" }]
       }),
   },
   classes: {
     declares: (o) => isModel(o) || o.module === "tag:gorm",
     read: (shape, file, link) => {
-      const { members } = link.members(shape, file)
       // `Base { ID; CreatedAt }`: what every table starts with, not a table.
       const bare = (s: Shape) =>
         s.members.every((m) => MODEL.some(([n]) => n === m.name))

@@ -52,6 +52,7 @@ import {
   type Decl,
   type FileFacts,
   type Import,
+  startsLocally,
 } from "./syntax/facts"
 import {
   ecosystemOf,
@@ -59,7 +60,7 @@ import {
   isPackageList,
   type Ecosystem,
 } from "./ecosystems"
-import type { Call, Shape } from "./syntax/value"
+import type { Call, Shape, Value } from "./syntax/value"
 import { Ledger, type LedgerTable } from "./ledger"
 import { mentioned, replay } from "./syntax/sql"
 import { parsePrisma } from "./syntax/prisma"
@@ -84,6 +85,8 @@ const TEST =
 const DOTFILE = /(^|\/)\.[^/]+$/
 /** Settings for a tool, unless the project's own code imports them. */
 const CONFIG = /(^|\/)[^/]+\.config\.[^/]+$/
+/** Somebody else's code, made small; the project only hands it out. */
+const SMALL = /\.min\.[cm]?js$/
 const DTS = /\.d\.[cm]?ts$/
 
 /** Files the map is made from. Tests describe the system; they are not it. */
@@ -92,6 +95,7 @@ export const isSource = (p: string) =>
   !SKIP.test(p) &&
   !TEST.test(p) &&
   !DOTFILE.test(p) &&
+  !SMALL.test(p) &&
   !DTS.test(p)
 
 /** Everything worth reading, and the only things ever read. Never `.env`. */
@@ -101,9 +105,11 @@ export const isRelevant = (p: string) =>
   (!SKIP.test(p) &&
     !DOTFILE.test(p) &&
     !TEST.test(p) &&
-    /(^|\/)(package\.json|[tj]sconfig[^/]*\.json|convex\.json|vercel\.json|pnpm-workspace\.yaml|fly\.toml|wrangler\.(toml|jsonc?)|(docker-)?compose[^/]*\.ya?ml|Dockerfile[^/]*|Procfile|index\.html)$|\.(sql|prisma)$/.test(
+    /(^|\/)(package\.json|[tj]sconfig[^/]*\.json|convex\.json|vercel\.json|pnpm-workspace\.yaml|fly\.toml|wrangler\.(toml|jsonc?)|(docker-)?compose[^/]*\.ya?ml|Dockerfile[^/]*|[^/]+\.Dockerfile|Procfile|Makefile|justfile|index\.html|(render|app|serverless|cloudbuild|docker-stack)\.ya?ml|(netlify|railway|nixpacks)\.toml|(ecosystem|app|railway|nodemon)[^/]*\.json)$|\.(sql|prisma|sh|service)$/.test(
       p
-    ))
+    )) ||
+  // What it starts is used, though not by the program itself.
+  /^\.github\/workflows\/[^/]+\.ya?ml$/.test(p)
 
 /** Parses survive between scans; a file is read again only when it changes. */
 export type Cache = Map<string, { text: string; facts: FileFacts }>
@@ -316,7 +322,7 @@ class Assembly {
             ? (fw?.[2] ?? "Frontend")
             : m.dir
               ? sentence(posix.basename(m.dir))
-              : sentence(m.name.replace(/^@[^/]+\//, "")),
+              : sentence(m.name.replace(/^@[^/]+\//, "")) || "Scripts",
         tech: fw?.[1] ?? (vite ? "React" : eve ? "eve" : undefined),
         manifest: m,
         evidence: [{ file: at, line: this.lineIn(at, /"name"/) }],
@@ -808,6 +814,12 @@ class Assembly {
     return id
   }
 
+  /** What classes add to the table of another one, which may come later. */
+  private added = new Map<string, NonNullable<MapNode["fields"]>>()
+  private addFields(id: string, fields: NonNullable<MapNode["fields"]>) {
+    this.added.set(id, [...(this.added.get(id) ?? []), ...fields])
+  }
+
   private addTables() {
     this.addHistory()
     this.addDeclaredTables()
@@ -837,15 +849,21 @@ class Assembly {
   private connected = new Map<Library, string>()
 
   private libraryOf(o: Origin | null) {
-    return o && this.libraries.find((l) => l.modules.test(o.module))
+    return (
+      o &&
+      this.libraries.find(
+        (l) => l.modules.test(o.module) || l.beyond?.test(o.module)
+      )
+    )
   }
 
   private findLibraryCalls() {
     for (const [file, f] of this.facts) {
       for (const [name, value] of Object.entries(f.values)) {
         for (const l of this.libraries) {
-          const to = l.settings?.(name, value, file, this.link)
-          if (to) this.connect(l, to, file, name, f.decls[name]?.line ?? 1)
+          const line = f.decls[name]?.line ?? 1
+          for (const to of l.settings?.(name, value, file, this.link) ?? [])
+            this.connect(l, to, file, name, line)
         }
       }
     }
@@ -863,11 +881,21 @@ class Assembly {
       )
       for (const { call } of all) {
         const { callee, args } = call
-        if (callee.is !== "member" || callee.of.is !== "name") continue
-        if (!callee.of.local || this.link.origin(callee.of, file)) continue
+        // `model(…)`, where `model` itself was handed over.
+        if (callee.is === "name" && callee.local && !callee.means) {
+          for (const l of used) {
+            const is = l.handed?.(callee.name, args)
+            if (!is) continue
+            const path = [...is.path, callee.name]
+            this.link.suppose(callee, file, { ...is, path })
+          }
+        }
+        if (callee.is !== "member" || !startsLocally(callee)) continue
+        if (callee.of.is !== "name" && callee.of.is !== "member") continue
+        if (this.link.origin(callee.of, file)) continue
         for (const l of used) {
           const is = l.handed?.(callee.name, args)
-          if (is) this.link.suppose(callee.of.name, file, is)
+          if (is) this.link.suppose(callee.of, file, is)
         }
       }
       for (const { call, decl } of all) {
@@ -899,7 +927,8 @@ class Assembly {
       to !== "unknown"
         ? this.database(DATABASES[to], at)
         : (known ?? this.installedDatabase(at))
-    this.connected.set(library, db)
+    // Of several, the first is what the project starts with.
+    if (!known || known === "database:sql") this.connected.set(library, db)
     const all = this.engines.get(library) ?? new Set<string>()
     this.engines.set(library, all.add(db))
     this.use(file, decl, db, line)
@@ -969,9 +998,10 @@ class Assembly {
         if (DATABASES[db.slice("database:".length) as Engine].sql) {
           this.codeTables = true
         }
-        const id = this.addTable(db, t.name, at, t.fields ?? [])
-        if (t.fields && !t.partial) this.fieldsKnown.add(id)
+        const id = this.addTable(db, t.name, at, t.adds ? [] : (t.fields ?? []))
+        if (t.fields && !t.partial && !t.adds) this.fieldsKnown.add(id)
         if (t.partial) this.gaps.someFields(db, t.name, at)
+        if (t.adds) this.addFields(id, t.fields ?? [])
         if (!t.joins) made.set(about, id)
         if (!t.joins && "members" in about) {
           byClass.set(about.name, id)
@@ -996,6 +1026,10 @@ class Assembly {
       for (const [decl, d] of Object.entries(f.decls)) {
         for (const shape of d.classes) {
           const on = this.link.marks([...shape.marks, ...shape.bases], file)
+          const known = on.some((by) =>
+            this.libraryOf(by.origin)?.classes?.declares(by.origin)
+          )
+          if (!known) this.noteLikely(shape, file)
           for (const by of on) {
             const classes = this.libraryOf(by.origin)?.classes
             if (!classes?.declares(by.origin)) continue
@@ -1017,6 +1051,13 @@ class Assembly {
     this.findHandedOver()
     this.addSqlTables()
     this.addModels(made, byClass, byDecl, later)
+    for (const [id, more] of this.added) {
+      const n = this.nodes.get(id)!
+      const byName = new Map(
+        [...(n.fields ?? []), ...more].map((x) => [x.name, x])
+      )
+      n.fields = [...byName.values()]
+    }
     for (const { id, db, ref, at } of later) {
       const to =
         "made" in ref.to
@@ -1033,6 +1074,24 @@ class Assembly {
     }
     if (byDecl.size) this.useTables(byDecl)
     this.useContexts()
+  }
+
+  /** Columns in a class that is built on something nobody here knows. */
+  private noteLikely(shape: Shape, file: string) {
+    if (shape.bases.every((b) => this.link.bringsNothing(b, file))) return
+    if (this.link.parents(shape, file).length) return
+    for (const m of shape.members) {
+      for (const { origin } of m.value
+        ? this.link.marks([m.value], file)
+        : []) {
+        const library = this.libraryOf(origin)
+        if (!library?.classes?.column?.(origin)) continue
+        const at = { file, line: shape.line }
+        const home = this.homeOf(library, origin, at)
+        this.gaps.notRead(home, `the table of ${shape.name}`, at)
+        return
+      }
+    }
   }
 
   /** Classes for tables that migrations make. */
@@ -1094,16 +1153,24 @@ class Assembly {
         )
       for (const c of calls) history.apply(c, ledger, this.link)
       const tables = [...ledger.tables.values()]
-      if (!tables.length) continue
-      const { file, line } = tables[0]
+      const [first] = [...tables, ...ledger.lost]
+      if (!first) continue
+      const { file, line } = first
       const origin = { module: "", path: [] }
       const db = this.homeOf(library, origin, { file, line })
       this.codeTables = true
+      this.sayLost(db, ledger)
       this.addLedger(db, tables)
       for (const t of tables) {
         const id = `table:${db.slice("database:".length)}/${t.name}`
         this.edge(`file:${t.file}`, id, "code", { file: t.file, line: t.line })
       }
+    }
+  }
+
+  private sayLost(db: string, { lost }: Ledger) {
+    for (const { file, line } of lost) {
+      this.gaps.notRead(db, "a table whose name is worked out", { file, line })
     }
   }
 
@@ -1150,8 +1217,12 @@ class Assembly {
   private findHandedOver() {
     for (const [file, f] of this.facts) {
       for (const call of Object.values(f.decls).flatMap((d) => d.calls)) {
-        for (const a of call.args) {
-          if (a.is !== "name" && a.is !== "member") continue
+        const { callee } = call
+        const bound =
+          callee.is === "member" && /^(bind|call|apply)$/.test(callee.name)
+            ? [callee.of]
+            : []
+        for (const a of [...call.args.flatMap(handed), ...bound]) {
           const o = this.link.origin(a, file)
           const library = o && this.libraryOf(o)
           if (!library?.calls?.declares(o!)) continue
@@ -1255,17 +1326,20 @@ class Assembly {
           .map((s) => ({ file, text: s.text, line: s.line }))
       )
     )
-    const tables: LedgerTable[] = replay([...files, ...inline])
-    if (!tables.length) return
-    const db = this.sqlDatabase() ?? this.undrawnDatabase(tables[0])
+    const ledger = replay([...files, ...inline])
+    const tables = [...ledger.tables.values()]
+    const [first] = [...tables, ...ledger.lost]
+    if (!first) return
+    const db = this.sqlDatabase() ?? this.undrawnDatabase(first)
     // A migrations folder left behind by a database nobody uses is history.
     if (!db) return
+    this.sayLost(db, ledger)
     this.addLedger(db, tables)
   }
 
   /** SQL files and nothing that opens a database: a language or a tool that
    * is not read, or a connection that is only in settings. */
-  private undrawnDatabase({ file, line }: LedgerTable): string | null {
+  private undrawnDatabase({ file, line }: Evidence): string | null {
     const at = { file, line }
     const drivers = [...this.installed].some(([e, deps]) =>
       e.drivers.some(([re]) => [...deps].some((d) => re.test(d)))
@@ -1484,11 +1558,11 @@ class Assembly {
           ran.add(t.file)
           push({ file: t.file, name: MODULE })
           for (const b of f.bare) {
-            const file = this.resolver.resolve(b.spec, t.file)
-            if (!file) continue
-            push({ file, name: MODULE })
-            for (const d of this.link.definition(file, "*")) {
-              push(d)
+            const to = this.resolver.resolve(b.spec, t.file)
+            const files = to ? this.link.filesOf(to) : []
+            for (const file of files) {
+              push({ file, name: MODULE })
+              for (const d of this.link.definition(file, "*")) push(d)
             }
           }
         }
@@ -1677,6 +1751,8 @@ class Assembly {
     const top = spec.split(".")[0]
     const other = e.stores.find(([re]) => re.test(top))
     const store = other ? other[1].replace("$&", top) : storeOf(spec)
+    // Its classes are read; this is another part of it.
+    if (this.libraries.some((l) => l.name === store)) return
     if (store) this.gaps.unreadable(on, store, at)
     else if (e.listed) return
     else if (spec.startsWith(".")) this.gaps.notFollowed(on, spec, at)
@@ -1722,14 +1798,32 @@ class Assembly {
       const said = /(^|\/)package\.json$/.test(path)
         ? JSON.stringify({ ...parseJson(text), ...OWN_FILES })
         : text
-      filesIn(said.replaceAll('\\"', '"')).forEach((w) => words.add(w))
+      for (const w of filesIn(said.replaceAll('\\"', '"'))) {
+        words.add(w)
+        // `node dist/worker.js` starts what src/worker.ts is built to.
+        const built = /(?:^|\/)(?:dist|build|out|lib|target)\/(.+)$/.exec(w)
+        if (built) words.add(built[1])
+      }
+      // `"functions": { "src/*.js": … }`
+      if (/(^|\/)vercel\.json$/.test(path)) {
+        for (const [, glob] of text.matchAll(/"([^"\s]*\*[^"\s]*)"\s*:/g)) {
+          const re = new RegExp(
+            `^${glob
+              .split(/\*+\/?/)
+              .map((x) => x.replace(/[.+?^$()[\]{}|\\]/g, "\\$&"))
+              .join(".*")}$`
+          )
+          for (const p of this.facts.keys()) if (re.test(p)) words.add(p)
+        }
+      }
     }
     for (const [p, f] of this.facts) {
       if (!this.runs(p)) continue
       const imported = new Set(f.specs.map((s) => s.spec))
       for (const w of f.mentions) if (!imported.has(w)) words.add(w)
     }
-    const stem = (p: string) => p.replace(/\.[cm]?[jt]sx?$/, "")
+    const stem = (p: string) =>
+      p.replace(/\.([cm]?[jt]sx?|py|rb|php|go|java|cs)$/, "")
     const ends = new Set(
       [...words].map((w) => stem(w.replace(/^(\.{0,2}\/)+/, "")))
     )
@@ -1773,6 +1867,16 @@ class Assembly {
       }
     }
   }
+}
+
+/** The names in an argument that go to other code as they are. */
+function handed(v: Value): Value[] {
+  if (v.is === "record") {
+    return [...v.entries.map((e) => e.value), ...v.spreads].flatMap(handed)
+  }
+  if (v.is === "list") return v.items.flatMap(handed)
+  if (v.is === "either") return v.options.flatMap(handed)
+  return v.is === "name" || v.is === "member" ? [v] : []
 }
 
 const sentence = (slug: string) => {

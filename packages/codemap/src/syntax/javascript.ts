@@ -762,6 +762,8 @@ function given(body: ts.Block): ts.Expression | null {
 
 function valueReader(lineOf: (n: ts.Node) => number): Reader {
   const known = new Map<ts.Node, Value>()
+  /** What names are being followed to right now. */
+  const open = new Set<ts.Node>()
   const read: Reader = (node, local) => {
     const n = ts.isStatement(node) ? node : unwrap(node)
     let v = known.get(n)
@@ -803,14 +805,18 @@ function valueReader(lineOf: (n: ts.Node) => number): Reader {
       ts.isFunctionDeclaration(n)
     ) {
       const inside = [...local, parameters(n)]
+      const params = n.parameters.map((p) =>
+        ts.isIdentifier(p.name) ? p.name.text : ""
+      )
       if (!n.body) return { is: "function", gives: null }
       if (!ts.isBlock(n.body)) {
-        return { is: "function", gives: read(n.body, inside) }
+        return { is: "function", gives: read(n.body, inside), params }
       }
       const gives = given(n.body)
       return {
         is: "function",
         gives: gives && read(gives, [...inside, declared(n.body)]),
+        params,
       }
     }
     if (ts.isStringLiteralLike(n)) return { is: "text", text: n.text }
@@ -819,15 +825,20 @@ function valueReader(lineOf: (n: ts.Node) => number): Reader {
         const was = local[i].get(n.text)
         if (was === undefined) continue
         const v: Value = { is: "name", name: n.text, local: true }
-        // Set after `v` is known, so a name that leads to itself ends here.
+        // `x = x.next()`: inside, it is what it was before. Values never
+        // contain themselves, so whoever walks through one gets to an end.
+        if (!was || open.has(was.from)) return v
+        open.add(was.from)
+        const from = read(was.from, local.slice(0, i + 1))
+        v.means = was.path.reduce(member, from)
+        open.delete(was.from)
         known.set(n, v)
-        if (was) {
-          const from = read(was.from, local.slice(0, i + 1))
-          v.means = was.path.reduce(member, from)
-        }
         return v
       }
       return { is: "name", name: n.text }
+    }
+    if (n.kind === ts.SyntaxKind.ThisKeyword) {
+      return { is: "name", name: "this", local: true }
     }
     if (ts.isPropertyAccessExpression(n)) {
       return { is: "member", of: read(n.expression, local), name: n.name.text }

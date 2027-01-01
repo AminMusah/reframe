@@ -1,6 +1,7 @@
 import { spacePath, type Resolver } from "./resolve"
 import { emptyFacts, MODULE, type FileFacts, type Import } from "./syntax/facts"
 import {
+  called,
   clip,
   show,
   within,
@@ -36,9 +37,11 @@ export type Target = { file: string; name: string }
 type Entries = { entries: (Entry & { file: string })[]; whole: boolean }
 
 /** `leansOn`: the level of an open question it depends on, or Infinity. */
-type Answer = { is: unknown; leansOn: number }
+type Answer = { is: unknown; leansOn: number; open?: true }
+const final = (is: unknown): Answer => ({ is, leansOn: Infinity })
 
-const MOST_STEPS = 600
+const MOST_DEEP = 600
+const MOST_STEPS = 2_000
 
 export class Linker {
   /** Calls that somebody followed a value to, so none is left unexplained. */
@@ -65,13 +68,19 @@ export class Linker {
 
   /* Code may lead back to itself: barrels that re-export each other, a schema
    * that contains itself. Every question is therefore asked once: while it is
-   * open, asking it again gives `empty`, and afterwards the answer is kept. An
-   * answer that leans on an open question only counts until that one is closed,
-   * which is what `leansOn` (its level) is for. */
+   * open, asking it again gives `empty`, and afterwards the answer is kept.
+   *
+   * An answer that leans on a question that is still open (`leansOn`, its
+   * level) is only right for whoever asked. It is used again until that question
+   * is closed, which is fast and may miss something. So when that happened, the
+   * closed question is asked a second time without using any (`exact`). */
   private answers = new Map<string, Map<unknown, Answer>>()
-  private passing: [Map<unknown, Answer>, unknown][] = []
+  private passing: [Map<unknown, Answer>, unknown, unknown][] = []
   private level = 0
   private leansOn = Infinity
+  private guesses = 0
+  private steps = 0
+  private exact = false
 
   private once<T>(
     kind: string,
@@ -83,33 +92,65 @@ export class Linker {
     if (!answers) this.answers.set(kind, (answers = new Map()))
     const old = answers.get(key)
     if (old) {
+      if (!old.open && old.leansOn !== Infinity) this.guesses++
       this.leansOn = Math.min(this.leansOn, old.leansOn)
       return old.is as T
     }
     // Nobody writes this; it keeps generated code from exhausting the stack.
-    if (this.level > MOST_STEPS) return empty
+    // What was cut short leans on a question that is never closed.
+    if (this.level > MOST_DEEP || (this.exact && this.steps > MOST_STEPS)) {
+      this.leansOn = -1
+      return empty
+    }
+    this.steps++
     const level = this.level++
     const outer = this.leansOn
-    this.leansOn = Infinity
-    answers.set(key, { is: empty, leansOn: level })
-    const is = work()
-    const leansOn = this.leansOn < level ? this.leansOn : Infinity
-    answers.set(key, { is, leansOn })
-    if (leansOn !== Infinity) this.passing.push([answers, key])
-    this.leansOn = Math.min(outer, leansOn)
-    this.level = level
-    if (level === 0) {
-      for (const [from, k] of this.passing) from.delete(k)
-      this.passing = []
+    const { guesses, passing } = this
+    const from = passing.length
+    const ask = () => {
       this.leansOn = Infinity
+      answers.set(key, { is: empty, leansOn: level, open: true })
+      return work()
     }
+    let is = ask()
+    const leansOn = this.leansOn < level ? this.leansOn : Infinity
+    if (leansOn === Infinity || level === 0) {
+      const inside = passing.splice(from)
+      for (const [of, k] of inside) of.delete(k)
+      let keep = leansOn === Infinity
+      if (keep && this.guesses > guesses && !this.exact) {
+        this.exact = true
+        this.steps = 0
+        const again = ask()
+        this.exact = false
+        if (this.steps <= MOST_STEPS) is = again
+        // Too large to do for each question in it: the first answers stay.
+        else for (const [of, k, was] of inside) of.set(k, final(was))
+      } else if (!keep && this.steps > MOST_STEPS) {
+        keep = true
+        for (const [of, k, was] of inside) of.set(k, final(was))
+      }
+      if (keep) answers.set(key, final(is))
+      else answers.delete(key)
+    } else if (this.exact) answers.delete(key)
+    else {
+      answers.set(key, { is, leansOn })
+      passing.push([answers, key, is])
+    }
+    this.level = level
+    this.leansOn = level === 0 ? Infinity : Math.min(outer, leansOn)
+    if (level === 0) this.steps = 0
     return is
   }
 
-  suppose(name: string, file: string, is: Origin) {
-    this.handed.set(`${file}\0${name}`, is)
+  /** What only its use gives away: `db` in `(db) => db.model("Order", …)`. */
+  suppose(value: Value, file: string, is: Origin) {
+    if (value.is === "name" && value.name !== "this")
+      this.handed.set(`${file}\0${value.name}`, is)
+    else this.supposed.set(value, is)
     this.answers.clear()
   }
+  private supposed = new Map<Value, Origin>()
 
   /** What a value really is once every name in the way is followed. */
   values(value: Value, file: string): Found[] {
@@ -159,9 +200,7 @@ export class Linker {
       case "call": {
         // `dated()`, where `const dated = () => ({ … })`, is what it gives.
         const given = this.values(value.callee, file).flatMap((f) =>
-          f.value.is === "function" && f.value.gives
-            ? this.values(f.value.gives, f.file)
-            : []
+          f.value.is === "function" ? this.given(f.value, value, f.file) : []
         )
         if (given.length) return given
         const loaded = this.loaded(value, file)
@@ -171,6 +210,11 @@ export class Linker {
       default:
         return [{ value, file }]
     }
+  }
+
+  private given(f: Value & { is: "function" }, call: Call, file: string) {
+    const gives = this.once("given", call, f.gives, () => called(f, call.args))
+    return gives ? this.values(gives, file) : []
   }
 
   /** `const need = createRequire(here); need("x")` is the module x. */
@@ -193,6 +237,8 @@ export class Linker {
   }
 
   private originOf(value: Value, file: string): Origin | null {
+    const supposed = this.supposed.get(value)
+    if (supposed) return supposed
     if (value.is === "name" && value.local) {
       const known = value.means && this.origin(value.means, file)
       return known ?? this.handed.get(`${file}\0${value.name}`) ?? null
@@ -284,7 +330,6 @@ export class Linker {
   /** `import * as tables`: everything a file offers, as if it were a record. */
   private contents(file: string): Entries {
     return this.once("contents", file, { entries: [], whole: true }, () => {
-      const f = this.facts.get(file)!
       const of: Value = { is: "module", spec: file, file }
       const entry = (key: string) => ({
         key,
@@ -292,19 +337,22 @@ export class Linker {
         line: 1,
         file,
       })
-      const keys = new Set(Object.keys(f.exports))
+      const keys = new Set<string>()
       let whole = true
-      for (const r of f.reexports) {
-        if (r.as !== "*") {
-          keys.add(r.as)
-          continue
-        }
-        const to = this.resolver.resolve(r.spec, file)
-        if (!to) whole = false
-        else {
-          const more = this.contents(to)
-          whole &&= more.whole
-          for (const e of more.entries) if (e.key !== "default") keys.add(e.key)
+      // Files that pass on each other's names: a search, which ends by itself.
+      const seen = new Set([file])
+      for (const at of seen) {
+        const { exports, reexports } = this.facts.get(at)!
+        const own = [
+          ...Object.keys(exports),
+          ...reexports.flatMap((r) => (r.as === "*" ? [] : [r.as])),
+        ]
+        for (const k of own) if (at === file || k !== "default") keys.add(k)
+        for (const r of reexports) {
+          if (r.as !== "*") continue
+          const to = this.resolver.resolve(r.spec, at)
+          if (to && this.facts.has(to)) seen.add(to)
+          else whole = false
         }
       }
       return { entries: [...keys].map(entry), whole }
@@ -432,7 +480,9 @@ export class Linker {
           const up = this.members(parent.shape, parent.file)
           whole &&= up.whole
           for (const m of up.members) found.set(m.name, m)
-        } else if (b.is !== "record" && !this.origin(b, file)) whole = false
+        } else if (b.is !== "record" && !this.bringsNothing(b, file)) {
+          whole = false
+        }
       }
       for (const m of shape.members) found.set(m.name, { ...m, file })
       for (const t of this.twins(shape, file)) {
@@ -442,6 +492,46 @@ export class Linker {
       }
       return { members: [...found.values()], whole }
     })
+  }
+
+  /** What a class has that it does not get from this parent. */
+  membersSince(
+    shape: Shape,
+    file: string,
+    parent: { shape: Shape; file: string }
+  ) {
+    const up = new Set(this.members(parent.shape, parent.file).members)
+    const { members, whole } = this.members(shape, file)
+    return { members: members.filter((m) => !up.has(m)), whole }
+  }
+
+  /** A base class that adds no fields, or whose fields a library knows. */
+  bringsNothing(base: Value, file: string): boolean {
+    const o = this.origin(base, file)
+    if (!o) return false
+    if (this.claimed(o.module)) return true
+    const name = o.path.at(-1) ?? ""
+    return NO_FIELDS[languageOf(file)]?.(o.module, name) ?? false
+  }
+
+  /** Every class of the project, also those inside others. */
+  classes(): { shape: Shape; file: string }[] {
+    return this.about("classes", () =>
+      [...this.facts].flatMap(([file, f]) =>
+        Object.values(f.decls).flatMap((d) =>
+          d.classes.map((shape) => ({ shape, file }))
+        )
+      )
+    )
+  }
+
+  /** What a file calls something, without following it. */
+  valueIn(file: string, name: string): Value | undefined {
+    const f = this.facts.get(file)
+    return f && Object.hasOwn(f.values, name) ? f.values[name] : undefined
+  }
+  files(): string[] {
+    return this.about("files", () => [...this.facts.keys()])
   }
 
   /** What a name stands for, or the value itself: a field kept in a variable. */
@@ -563,8 +653,17 @@ export class Linker {
     if (!file) return []
     const name = i.name === "*" && path[0] ? path[0] : i.name
     const found = this.definition(file, name)
+    if (found.length) return found
     // A library passed straight on: the file that sets it up still runs.
-    return found.length ? found : [{ file, name: MODULE }]
+    return this.filesOf(file).map((file) => ({ file, name: MODULE }))
+  }
+
+  /** A file, or all those of a package. */
+  filesOf(file: string): string[] {
+    const f = file.startsWith("space:") ? this.facts.get(file) : null
+    return f
+      ? [...new Set(Object.values(f.imports).map((i) => i.spec))]
+      : [file]
   }
 
   /** Through re-exports to the files that really define a name. */
@@ -710,9 +809,15 @@ export class Linker {
     )
   }
 
-  private exportedBy(name: string, file: string): Found[] {
+  private exportedBy(
+    name: string,
+    file: string,
+    seen = new Set<string>()
+  ): Found[] {
     const f = this.facts.get(file)
-    if (!f) return []
+    const key = `${file}\0${name}`
+    if (!f || seen.has(key)) return []
+    seen.add(key)
     if (name === "*") {
       if (f.whole) return this.named(f.whole, file)
       // Its members are looked up one at a time, through this same function.
@@ -726,7 +831,7 @@ export class Linker {
       const to = this.resolver.resolve(r.spec, file)
       const asked = r.as === "*" ? name : r.name
       if (to) {
-        const hit = this.exported(asked, to)
+        const hit = this.exportedBy(asked, to, seen)
         if (hit.length) return hit
       } else if (r.as === name) {
         const of: Value = { is: "module", spec: r.spec }
@@ -760,6 +865,20 @@ function namesOf(value: Value): string[] | null {
   if (value.is === "name") return value.local ? null : [value.name]
   const of = value.is === "member" ? namesOf(value.of) : null
   return of && value.is === "member" ? [...of, value.name] : null
+}
+
+/** Base classes from outside that hold no data, per language. */
+const NO_FIELDS: Record<string, (module: string, name: string) => boolean> = {
+  py: (m) =>
+    /^(abc|typing|typing_extensions|enum|dataclasses|collections|functools|types|builtins)(\.|$)/.test(
+      m
+    ),
+  java: (m) => /^java\./.test(m),
+  cs: (m, name) => /^System(\.|$)/.test(m) || /^I[A-Z]/.test(name),
+  // The standard library has no address in front.
+  go: (m) => !m.includes("."),
+  ts: (m) => /^(node:)?events$/.test(m),
+  js: (m) => /^(node:)?events$/.test(m),
 }
 
 const languageOf = (path: string) => path.slice(path.lastIndexOf(".") + 1)

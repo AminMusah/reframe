@@ -2,13 +2,8 @@ import type { Ledger } from "../ledger"
 import type { Linker, Placed } from "../link"
 import type { Value } from "../syntax/value"
 import { plural, snake } from "../words"
-import type { Library, Ref } from "./library"
+import { byName, type Library, type Ref } from "./library"
 
-/** A value given by name: `null: false`. */
-const option = (args: Value[], key: string) =>
-  args
-    .flatMap((a) => (a.is === "record" ? a.entries : []))
-    .find((e) => e.key === key)?.value
 const isNo = (v: Value | undefined) => v?.is === "literal" && v.text === "false"
 
 const NO_COLUMN =
@@ -21,7 +16,9 @@ function onTable(
   ledger: Ledger,
   link: Linker
 ) {
-  const texts = call.args.flatMap((a) => link.text(a, file) ?? [])
+  const texts = call.args
+    .map((a) => link.text(a, file))
+    .filter((x) => x !== null)
   const type = (t: string) => t.replace(/_/g, " ")
   if (method === "timestamps") {
     for (const c of ["created_at", "updated_at"])
@@ -48,10 +45,10 @@ function reference(
   link: Linker
 ) {
   ledger.column(table, `${name}_id`, "bigint")
-  const mixed = option(args, "polymorphic")
+  const mixed = byName(args, "polymorphic")
   if (mixed && !isNo(mixed))
     return ledger.column(table, `${name}_type`, "string")
-  const key = option(args, "foreign_key")
+  const key = byName(args, "foreign_key")
   const to =
     key?.is === "record" && key.entries.find((e) => e.key === "to_table")?.value
   ledger.ref(table, `${name}_id`, (to && link.text(to, file)) || plural(name))
@@ -72,13 +69,16 @@ function apply(at: Placed, ledger: Ledger, link: Linker) {
   const t = text(0)
   switch (method) {
     case "create_table": {
-      if (!t) return
+      if (!t) {
+        ledger.lost.push({ file, line: call.line })
+        return
+      }
       ledger.create(t, file, call.line)
-      if (!isNo(option(call.args, "id"))) ledger.column(t, "id", "bigint")
+      if (!isNo(byName(call.args, "id"))) ledger.column(t, "id", "bigint")
       return
     }
     case "create_join_table": {
-      const named = link.text(option(call.args, "table_name"), file)
+      const named = link.text(byName(call.args, "table_name"), file)
       const table = named ?? [t, text(1)].sort().join("_")
       ledger.create(table, file, call.line)
       for (const x of [t, text(1)]) {
@@ -113,7 +113,7 @@ function apply(at: Placed, ledger: Ledger, link: Linker) {
     case "add_foreign_key": {
       const to = text(1)
       const one = to.replace(/ies$/, "y").replace(/s$/, "")
-      const column = link.text(option(call.args, "column"), file) ?? `${one}_id`
+      const column = link.text(byName(call.args, "column"), file) ?? `${one}_id`
       return ledger.ref(t, column, to)
     }
   }
@@ -169,9 +169,9 @@ export const rails: Library = {
       const refs = link.marks(shape.marks, file).flatMap((m): Ref[] => {
         if (m.origin.path[0] !== "belongs_to" || !m.call) return []
         const name = link.text(m.call.args[0], m.file)
-        if (!name || option(m.call.args, "polymorphic")) return []
-        const to = link.text(option(m.call.args, "class_name"), m.file)
-        const key = link.text(option(m.call.args, "foreign_key"), m.file)
+        if (!name || byName(m.call.args, "polymorphic")) return []
+        const to = link.text(byName(m.call.args, "class_name"), m.file)
+        const key = link.text(byName(m.call.args, "foreign_key"), m.file)
         const camel = name.replace(/(^|_)([a-z])/g, (_, __, c) =>
           c.toUpperCase()
         )

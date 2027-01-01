@@ -91,7 +91,7 @@ export const MODULE = ""
 
 /** `"/pay"` is an address; `"/pay.js"` and `"src/pay"` could be files. */
 export const namesFile = (word: string) =>
-  /^[\w@./-]+\.[cm]?[jt]sx?$/.test(word) ||
+  /^[\w@./-]+\.([cm]?[jt]sx?|py|rb|php|go|java|cs)$/.test(word) ||
   /^[\w@.][\w@.-]*\/[\w@./-]+$/.test(word)
 
 /** Words in a script or a settings file that could be files. */
@@ -176,8 +176,10 @@ export function startsLocally(v: Value): boolean {
 /** Keeps a call if something may be known about it later. */
 export function noteCall(call: Call, owner: Decl) {
   const { callee } = call
-  // `db.model(…)` on a parameter: a library may still recognise it.
-  const onLocal =
-    callee.is === "member" && callee.of.is === "name" && !!callee.of.local
+  // `db.model(…)` on a parameter, `this.db.model(…)`, or `model(…)` when that
+  // is what was handed over: a library may still recognise it.
+  const on = callee.is === "member" ? callee.of : callee
+  const root = on.is === "member" ? on.of : on
+  const onLocal = root.is === "name" && !!root.local
   if (onLocal || !startsLocally(call)) owner.calls.push(call)
 }

@@ -22,6 +22,7 @@ const LANGUAGES: Record<string, string> = {
   cc: "C++",
   cpp: "C++",
   lua: "Lua",
+  ipynb: "Jupyter",
   vue: "Vue",
   svelte: "Svelte",
   astro: "Astro",

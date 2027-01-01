@@ -1,4 +1,4 @@
-import { Ledger, type LedgerTable } from "../ledger"
+import { Ledger } from "../ledger"
 
 /**
  * Just enough SQL to replay a migrations folder: tables and columns as they
@@ -22,6 +22,9 @@ export function tokenize(sql: string, firstLine = 1): Token[] {
     } else if (rest.startsWith("--")) {
       const end = sql.indexOf("\n", i)
       i = end < 0 ? sql.length : end
+    } else if ((m = /^\{\{.*?\}\}|^\$\{\w*\}(?=\w)/.exec(rest))) {
+      // `{{.prefix}}orders`: a template; the name is what follows.
+      i += m[0].length
     } else if (rest.startsWith("/*")) {
       const end = sql.indexOf("*/", i + 2)
       const stop = end < 0 ? sql.length : end + 2
@@ -96,12 +99,15 @@ const TYPE_ENDS = new Set([
 
 export function replay(
   files: { file: string; text: string; line?: number }[]
-): LedgerTable[] {
+): Ledger {
   const ledger = new Ledger()
+  const schemas = new Map<string, string>()
   for (const { file, text, line } of files) {
-    for (const st of statements(tokenize(text, line))) apply(st, file, ledger)
+    for (const st of statements(tokenize(text, line))) {
+      apply(st, file, ledger, schemas)
+    }
   }
-  return [...ledger.tables.values()]
+  return ledger
 }
 
 function statements(tokens: Token[]): Token[][] {
@@ -113,21 +119,31 @@ function statements(tokens: Token[]): Token[][] {
   return out.filter((s) => s.length)
 }
 
-function apply(t: Token[], file: string, ledger: Ledger) {
+function apply(
+  t: Token[],
+  file: string,
+  ledger: Ledger,
+  /** Table → the schema it was made in. */
+  schemas: Map<string, string>
+) {
   const { tables } = ledger
   let i = 0
   const at = (...words: string[]) =>
     words.every((w, k) => t[i + k]?.text === w && !t[i + k].quoted)
   const eat = (...words: string[]) =>
     at(...words) && ((i += words.length), true)
-  /** schema.name → name */
+  /** schema.name → name, unless another schema has one of that name. */
   const name = () => {
     let n = t[i++]?.text ?? ""
+    let schema = ""
     while (t[i]?.text === "." && t[i + 1]) {
+      schema = n
       n = t[i + 1].text
       i += 2
     }
-    return n
+    const taken = schema && schemas.get(n)
+    if (schema && !tables.has(n)) schemas.set(n, schema)
+    return taken && taken !== schema && tables.has(n) ? `${schema}.${n}` : n
   }
 
   if (eat("create")) {
@@ -139,6 +155,11 @@ function apply(t: Token[], file: string, ledger: Ledger) {
     const line = t[0].line
     const exists = t.slice(0, i).some((x) => x.text === "exists")
     const n = name()
+    // `create table %s`: the program fills it in.
+    if (!/^[\w.$ -]+$/.test(n)) {
+      ledger.lost.push({ file, line })
+      return
+    }
     if (!n || (exists && tables.has(n))) return
     ledger.create(n, file, line)
     if (t[i]?.text === "(") {

@@ -1,19 +1,23 @@
 import type { Linker, Mark } from "../link"
 import { showType, type Shape } from "../syntax/value"
 import { snake } from "../words"
-import type { Library, Ref, TableClaim, Unreadable } from "./library"
+import {
+  byName,
+  type Library,
+  type Ref,
+  type TableClaim,
+  type Unreadable,
+} from "./library"
 
 /** `@Table(name = "x")`, `@Document("x")`: a value by its name or its place. */
 function given(mark: Mark | undefined, keys: string[], link: Linker) {
-  const args = mark?.call?.args ?? []
-  for (const a of args) {
-    if (a.is !== "record") continue
-    const e = a.entries.find((x) => keys.includes(x.key))
-    if (e) return { value: e.value, file: mark!.file }
-  }
+  if (!mark?.call) return null
+  const { args } = mark.call
+  const named = byName(args, ...keys)
+  if (named) return { value: named, file: mark.file }
   const first = args[0]
   const placed = first && first.is !== "record" && keys.includes("value")
-  if (!mark || !placed || !link.text(first, mark.file)) return null
+  if (!placed || !link.text(first, mark.file)) return null
   return { value: first, file: mark.file }
 }
 const textOf = (mark: Mark | undefined, keys: string[], link: Linker) => {
@@ -51,10 +55,9 @@ function entities(o: {
     classes: {
       declares: (x) => o.declares.test(x.path.at(-1) ?? ""),
       read: (shape, file, link, by): (TableClaim | Unreadable)[] => {
-        const marks = link.marks(shape.marks, file).filter(ours)
-        const find = (name: string) => marks.find((m) => last(m) === name)
         const parents = link.parents(shape, file)
         const above = parents.filter((p) => isEntity(p.shape, p.file, link))
+        const top = above.at(-1)
         const split = above.some((p) =>
           link.marks(p.shape.marks, p.file).some(
             (m) =>
@@ -70,17 +73,26 @@ function entities(o: {
               )
           )
         )
-        if (above.length && !split) {
-          const what = `the columns ${shape.name} adds to its parent's table`
+        const whose = top && !split ? top : { shape, file }
+        const table = link
+          .marks(whose.shape.marks, whose.file)
+          .filter(ours)
+          .find((m) => last(m) === "Table")
+        const named = given(table, ["name", "value"], link)
+        if (named && !link.text(named.value, named.file)) {
+          const what = `the name of the table of ${whose.shape.name}`
           return [{ unreadable: what }]
         }
         const refs: Ref[] = []
         const more: TableClaim[] = []
         const name =
-          textOf(find("Table"), ["name", "value"], link) ??
+          textOf(table, ["name", "value"], link) ??
           textOf(by.call ? { ...by, file } : undefined, o.table, link) ??
-          o.naming(shape.name)
-        const { members, whole } = link.members(shape, file)
+          o.naming(whose.shape.name)
+        // What a parent with a table keeps there is not repeated here.
+        const { members, whole } = above[0]
+          ? link.membersSince(shape, file, above[0])
+          : link.members(shape, file)
         const fields = members.flatMap((m) => {
           if (m.fixed) return []
           const on = link.marks(m.marks, m.file).filter(ours)
@@ -123,7 +135,11 @@ function entities(o: {
             showType(m.type) || textOf(named, ["type", "value"], link) || ""
           return [{ name: m.name, type }]
         })
-        return [{ name, fields, partial: !whole, refs }, ...more]
+        const adds = whose.shape !== shape
+        return [
+          { name, fields, partial: !whole, refs, ...(adds && { adds }) },
+          ...more,
+        ]
       },
     },
   }

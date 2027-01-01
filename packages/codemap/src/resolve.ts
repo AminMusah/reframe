@@ -314,8 +314,15 @@ export class Resolver {
           : posix.join(dir, x)
       const out: Found = {}
       for (const e of [c.extends].flat()) {
-        if (typeof e !== "string" || !e.startsWith(".")) continue
-        const at = posix.join(dir, e)
+        if (typeof e !== "string") continue
+        // `"@shop/config/base.json"`, a package of the same project.
+        const owner = this.packages.find(
+          (m) => m.name && (e === m.name || e.startsWith(`${m.name}/`))
+        )
+        if (!e.startsWith(".") && !owner) continue
+        const at = owner
+          ? posix.join(owner.dir, e.slice(owner.name!.length) || "tsconfig")
+          : posix.join(dir, e)
         const up = read(this.files.has(at) ? at : `${at}.json`, [...above, p])
         if (up.root !== undefined) out.root = up.root
         if (up.paths) Object.assign(out, { paths: up.paths, in: up.in })
@@ -341,6 +348,12 @@ export class Resolver {
           : t
       ),
     ])
+    // TypeScript takes an exact name first, then the longest beginning.
+    const weight = (k: string) => (k.includes("*") ? k.indexOf("*") : Infinity)
+    placed.sort(([a], [b]) => {
+      const [x, y] = [weight(a as string), weight(b as string)]
+      return x === y ? 0 : y - x
+    })
     return { root, base, paths: Object.fromEntries(placed) }
   }
 }

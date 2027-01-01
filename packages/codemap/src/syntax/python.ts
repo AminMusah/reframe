@@ -95,18 +95,38 @@ function typeOf(raw: Node | null): Type | null {
   return { name: n.text, of: [] }
 }
 
-/** `x = …` and `x: T = …` */
+/** `x = …`, `x: T = …` and `x = y = …` */
 function assigned(n: Node) {
-  const a = n.type === "expression_statement" ? kids(n)[0] : n
-  if (a?.type !== "assignment") return null
-  const left = child(a, "left")
-  return left?.type === "identifier"
-    ? { name: left.text, type: child(a, "type"), value: child(a, "right") }
-    : null
+  let a: Node | null = n.type === "expression_statement" ? kids(n)[0] : n
+  const names: string[] = []
+  const type = child(a, "type")
+  while (a?.type === "assignment") {
+    const left = child(a, "left")
+    if (left?.type === "identifier") names.push(left.text)
+    a = child(a, "right")
+  }
+  return names.map((name) => ({ name, type, value: a }))
 }
+
+const AROUND =
+  /^(if|try|with)_statement$|^(elif|else|except|finally)_clause$|^block$/
+/** Statements, also those that only sometimes run: `if DEBUG: x = 1`. */
+const statements = (n: Node | null): Node[] =>
+  kids(n).flatMap((s) => (AROUND.test(s.type) ? statements(s) : [s]))
 
 const undecorated = (n: Node) =>
   n.type === "decorated_definition" ? (child(n, "definition") ?? n) : n
+
+/** `Base[int]` is a Base. */
+function bases(n: Node | null, scope: Scope, r: Reader): Value[] {
+  const filled = kids(n).filter((b) => b.type === "subscript")
+  return [
+    ...filled.map((b) => r.read(child(b, "value"), scope)),
+    ...args(n, scope, r).filter(
+      (b) => b.is !== "opaque" || b.what !== "subscript"
+    ),
+  ]
+}
 
 function shape(n: Node, scope: Scope, r: Reader): Shape {
   const marks = (d: Node) =>
@@ -115,12 +135,17 @@ function shape(n: Node, scope: Scope, r: Reader): Shape {
           .filter((c) => c.type === "decorator")
           .map((c) => r.read(kids(c)[0], scope))
       : []
-  const members = kids(child(n, "body")).flatMap((s): Member[] => {
+  const members = statements(child(n, "body")).flatMap((s): Member[] => {
     const line = lineOf(s)
-    const a = assigned(s)
-    if (a) {
-      const value = a.value && r.read(a.value, scope)
-      return [{ name: a.name, line, type: typeOf(a.type), marks: [], value }]
+    const all = assigned(s)
+    if (all.length) {
+      return all.map((a) => ({
+        name: a.name,
+        line,
+        type: typeOf(a.type),
+        marks: [],
+        value: a.value && r.read(a.value, scope),
+      }))
     }
     const d = undecorated(s)
     if (!/^(class|function)_definition$/.test(d.type)) return []
@@ -133,13 +158,20 @@ function shape(n: Node, scope: Scope, r: Reader): Shape {
     name: child(n, "name")?.text ?? "",
     line: lineOf(child(n, "name") ?? n),
     // Every class is an `object`; saying so adds nothing.
-    bases: args(child(n, "superclasses"), scope, r).filter(
+    bases: bases(child(n, "superclasses"), scope, r).filter(
       (b) => b.is !== "name" || b.name !== "object"
     ),
     marks: marks(n),
     members,
   }
 }
+
+const params = (n: Node) =>
+  kids(child(n, "parameters")).map(
+    (p) =>
+      (p.type === "identifier" ? p : (child(p, "name") ?? kids(p)[0]))?.text ??
+      ""
+  )
 
 /** Names a function assigns, with the value when there is only one. */
 function scopeOf(n: Node): Names | null {
@@ -150,11 +182,13 @@ function scopeOf(n: Node): Names | null {
     if (name) names.set(name.text, null)
   }
   const look = (s: Node) => {
-    const a = assigned(s)
-    if (a) {
+    const all = assigned(s)
+    for (const a of all) {
       const once = a.value && !names.has(a.name)
       names.set(a.name, once ? { value: a.value! } : null)
-    } else if (/^(class|function)_definition$/.test(undecorated(s).type)) {
+    }
+    if (all.length) return
+    if (/^(class|function)_definition$/.test(undecorated(s).type)) {
       const d = undecorated(s)
       names.set(child(d, "name")?.text ?? "", { value: d })
     } else if (/_(statement|clause)$|^block$/.test(s.type))
@@ -237,6 +271,7 @@ function value(raw: Node, scope: Scope, r: Reader): Value | undefined {
       return {
         is: "function",
         gives: r.read(child(n, "body"), [...scope, scopeOf(n)!]),
+        params: params(n),
       }
     case "decorated_definition":
       return r.read(undecorated(n), scope)
@@ -244,7 +279,16 @@ function value(raw: Node, scope: Scope, r: Reader): Value | undefined {
       const last = kids(child(n, "body")).at(-1)
       const given = last?.type === "return_statement" ? kids(last)[0] : null
       const inside = [...scope, scopeOf(n)!]
-      return { is: "function", gives: given ? r.read(given, inside) : null }
+      return {
+        is: "function",
+        gives: given ? r.read(given, inside) : null,
+        params: params(n),
+      }
+    }
+    case "binary_operator": {
+      if (child(n, "operator")?.text !== "+") return undefined
+      const sides = [child(n, "left"), child(n, "right")]
+      return { is: "joined", parts: sides.map((x) => r.read(x, scope)) }
     }
     case "class_definition":
       return { is: "class", shape: shape(n, scope, r) }
@@ -289,10 +333,10 @@ function file(root: Node, r: Reader) {
     r.walk(name, n)
   }
   const statement = (s: Node) => {
-    const a = assigned(s)
+    const all = assigned(s)
     const d = undecorated(s)
     if (/^import(_from)?_statement$/.test(s.type)) imports(s, r)
-    else if (a) declare(a.name, s, a.value)
+    else if (all.length) all.forEach((a) => declare(a.name, s, a.value))
     else if (/^(class|function)_definition$/.test(d.type)) {
       declare(child(d, "name")?.text ?? "", s, d)
     } else if (/^(if|try|with)_statement$|_clause$|^block$/.test(s.type)) {

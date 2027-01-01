@@ -14,6 +14,8 @@ export type LedgerTable = {
  */
 export class Ledger {
   readonly tables = new Map<string, LedgerTable>()
+  /** Tables that are made here, and whose names nobody can tell. */
+  readonly lost: { file: string; line: number }[] = []
 
   create(name: string, file: string, line: number): LedgerTable {
     const table = { name, fields: [], refs: [], file, line }

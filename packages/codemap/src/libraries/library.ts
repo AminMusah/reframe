@@ -10,6 +10,8 @@ export type TableClaim = {
   name: string
   /** null: there should be fields, and they could not be read. */
   fields: Field[] | null
+  /** A class that is kept in the table of its parent, with these fields too. */
+  adds?: true
   /** Some fields come from code that could not be followed. */
   partial?: boolean
   refs: Ref[]
@@ -44,6 +46,9 @@ type Found = (TableClaim | Unreadable)[]
 export type Library = {
   name: string
   modules: RegExp
+  /** Other packages with base classes for its tables. What those bring along
+   * is not known, which is then said. */
+  beyond?: RegExp
   /** Where its tables are; "sql" when only the connection can tell. */
   database: (o: Origin) => Engine
   /** The connection is in settings that are never read, not in code. */
@@ -66,7 +71,7 @@ export type Library = {
     value: Value,
     file: string,
     link: Linker
-  ) => Engine | "unknown" | null
+  ) => (Engine | "unknown")[]
   /** Functions that declare tables. */
   calls?: {
     declares: (o: Origin) => boolean
@@ -76,10 +81,14 @@ export type Library = {
   classes?: {
     declares: (o: Origin) => boolean
     read: (shape: Shape, file: string, link: Linker, by: Mark) => Found
+    /** What only a table has. A class with one, built on something nobody
+     * knows, is probably a table. */
+    column?: (o: Origin) => boolean
   }
   /**
    * `(db) => db.model("Order", …)`: nothing says what `db` is, but the call
-   * can only mean one thing. What the receiver must be, or null. Only asked in projects that use the library.
+   * can only mean one thing. What the receiver must be, or null. Only asked in
+   * projects that use the library.
    */
   handed?: (method: string, args: Value[]) => Origin | null
   /**
@@ -87,6 +96,16 @@ export type Library = {
    * to use is reported, in these words.
    */
   parts?: { is: (o: Origin) => boolean; called: string }[]
+}
+
+/** An argument that is given by its name: `null: false`, `primary_key=True`. */
+export function byName(args: Value[], ...names: string[]): Value | undefined {
+  for (const a of args) {
+    if (a.is !== "record") continue
+    const e = a.entries.find((x) => names.includes(x.key))
+    if (e) return e.value
+  }
+  return undefined
 }
 
 /** The words that drivers and connection strings use. */
