@@ -34,6 +34,7 @@ Reframe is domain-agnostic: UI sketches, architecture diagrams, flows, data mode
 ### Code layout
 
 - `lib/serializer/` — pure, deterministic, Vitest-tested.
+- `lib/llm/turn.ts` — what the interviewer can say, including drawing edits, defined once. The model's output schema, the app's types and the database validators (`convex/schema.ts`, through `zodToConvex`) all come from it. What is stored must stay readable: a new field is optional in the stored turn.
 - `lib/llm/interview.ts`, `lib/llm/brief.ts` — pure functions `(model, apiKey, graph, pngBase64, history) → typed result`, **no Convex imports**. Convex actions are thin wrappers (load storage → call → write). `scripts/eval.ts` imports the same functions.
 - Excalidraw: client-component wrapper importing `@excalidraw/excalidraw/index.css`, loaded with `next/dynamic` + `ssr: false` from a client component.
 
@@ -169,6 +170,8 @@ briefs     { interviewId, target, text, status }
 Scenes and PNGs go in file storage (docs are capped at 1 MB). Turns live as an array on the interview doc; split into a table only if restart-with-context lands.
 
 - **Projects:** `/` with no `?p=` opens the most-recent project (creating one if none).
+- **One owner for unsaved work:** `lib/autosave.ts` holds the newest drawing, its timers, the copy in this browser and the upload; `hooks/use-autosave.ts` only connects it to Excalidraw. Leaving a drawing saves it at once, and coming back while that upload runs finds the same owner (`lib/open-drawings.ts`). Deleting goes through `discardDrawing`, after which nothing is written again.
+- **One owner for going somewhere else:** `useNavigation()` (`lib/navigation.ts`), and `leaveTo()` for a fresh load.
 - **Autosave:** `onChange` → ignore if no element `version` changed → debounce ~1.5 s idle (max ~10 s) → upload scene JSON to file storage → mutation swaps `sceneFileId`/`sceneHash` and deletes the old file. Every debounced tick also mirrors the scene to `localStorage` so reload is instant and a failed upload loses nothing. PNGs are exported only on Reframe.
 - **PNG export:** `exportToBlob`, scaled so the long edge ≤ 1568 px (Anthropic downscales beyond that), light theme + white background regardless of canvas theme, `exportPadding` ~32. Action loads it via `ctx.storage.get` → base64 image part.
 - **Restart with context:** any restart from an existing interview (banner, or "Interview again") passes `priorInterviewId`; the action prepends the earlier graph + transcript to the first message and tells the model not to re-ask what was settled.

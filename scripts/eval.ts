@@ -19,11 +19,8 @@ import path from "node:path"
 import { z } from "zod"
 
 import { briefAppendix, generateBrief } from "../lib/llm/brief"
-import {
-  interviewTurn,
-  type HistoryEntry,
-  type Question,
-} from "../lib/llm/interview"
+import { interviewTurn } from "../lib/llm/interview"
+import type { HistoryEntry, Question } from "../lib/llm/turn"
 import { providerForKey, type ModelId, type Provider } from "../lib/llm/models"
 import { languageModel } from "../lib/llm/provider"
 import { serializeScene } from "../lib/serializer"

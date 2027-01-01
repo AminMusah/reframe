@@ -18,7 +18,6 @@ import {
 } from "@hugeicons/core-free-icons"
 import { HugeiconsIcon } from "@hugeicons/react"
 import { useMutation } from "convex/react"
-import { useRouter } from "next/navigation"
 import * as React from "react"
 
 import { HelpDialog } from "@/components/help-dialog"
@@ -39,9 +38,10 @@ import { api } from "@/convex/_generated/api"
 import type { Id } from "@/convex/_generated/dataModel"
 import { layoutScene } from "@/lib/edits/layout"
 import { measureText } from "@/lib/edits/apply"
-import { useGoHome } from "@/hooks/use-go-home"
+import { useNavigation } from "@/hooks/use-navigation"
 import { PANEL, requestGenerate } from "@/lib/panel"
-import { clearMirror, writeMirror } from "@/lib/scene-store"
+import { discardDrawing } from "@/lib/open-drawings"
+import { writeMirror } from "@/lib/scene-store"
 
 const icon = (i: typeof Copy02Icon) => (
   <HugeiconsIcon icon={i} strokeWidth={2} size={16} />
@@ -68,8 +68,7 @@ export function Chrome({
   setDialog: (d: ChromeDialog) => void
   onLoadExample: () => void
 }) {
-  const goHome = useGoHome()
-  const router = useRouter()
+  const { goHome, openDrawing } = useNavigation()
   const remove = useMutation(api.projects.remove)
   const create = useMutation(api.projects.create)
   const close = () => setDialog(null)
@@ -105,7 +104,7 @@ export function Chrome({
 
   const deleteProject = async () => {
     await remove({ id: projectId })
-    clearMirror(projectId)
+    discardDrawing(projectId)
     await goHome()
   }
 
@@ -123,7 +122,7 @@ export function Chrome({
     )
     const id = await create({ name: `${projectName} copy` })
     writeMirror(id, { json, sceneHash: "", dirty: true, savedAt: Date.now() })
-    router.push(`/?p=${id}`)
+    openDrawing(id)
   }
 
   return (

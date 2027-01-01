@@ -4,7 +4,6 @@ import { Delete02Icon, PencilEdit02Icon } from "@hugeicons/core-free-icons"
 import { HugeiconsIcon } from "@hugeicons/react"
 import { useMutation, useQuery } from "convex/react"
 import { ConvexError } from "convex/values"
-import { useRouter } from "next/navigation"
 import * as React from "react"
 
 import { Button } from "@/components/ui/button"
@@ -18,9 +17,9 @@ import {
 import { Input } from "@/components/ui/input"
 import { api } from "@/convex/_generated/api"
 import type { Id } from "@/convex/_generated/dataModel"
-import { useGoHome } from "@/hooks/use-go-home"
+import { useNavigation } from "@/hooks/use-navigation"
 import { savedLink } from "@/lib/map/connection"
-import { clearMirror } from "@/lib/scene-store"
+import { discardDrawing } from "@/lib/open-drawings"
 import { cn } from "@/lib/utils"
 
 /**
@@ -34,8 +33,7 @@ export function DrawingsList({
   currentId: Id<"projects">
   onClose: () => void
 }) {
-  const router = useRouter()
-  const goHome = useGoHome()
+  const { goHome, openDrawing, openMap } = useNavigation()
   const projects = useQuery(api.projects.list)
   const create = useMutation(api.projects.create)
   const remove = useMutation(api.projects.remove)
@@ -53,7 +51,7 @@ export function DrawingsList({
 
   const openProject = (id: Id<"projects">) => {
     onClose()
-    router.push(`/?p=${id}`)
+    openDrawing(id)
   }
 
   return (
@@ -69,7 +67,7 @@ export function DrawingsList({
             <li>
               <button
                 type="button"
-                onClick={() => router.push("/map")}
+                onClick={() => openMap()}
                 className="pressable w-full truncate rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent"
               >
                 {liveMap.name ?? "Your project"}{" "}
@@ -96,7 +94,7 @@ export function DrawingsList({
                     variant="destructive"
                     onClick={async () => {
                       await remove({ id: p._id })
-                      clearMirror(p._id)
+                      discardDrawing(p._id)
                       setConfirmId(null)
                       if (p._id === currentId) {
                         onClose()

@@ -29,9 +29,15 @@ export function writeMirror(projectId: string, mirror: SceneMirror): void {
   }
 }
 
-export function markMirrorClean(projectId: string): void {
+/** The server has `json`. Anything written here since then is newer and stays dirty. */
+export function confirmMirror(
+  projectId: string,
+  json: string,
+  sceneHash: string
+): void {
   const mirror = readMirror(projectId)
-  if (mirror?.dirty) writeMirror(projectId, { ...mirror, dirty: false })
+  if (mirror?.json === json)
+    writeMirror(projectId, { ...mirror, sceneHash, dirty: false })
 }
 
 export function clearMirror(projectId: string): void {

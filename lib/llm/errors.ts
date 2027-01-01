@@ -1,7 +1,8 @@
 import { APICallError, NoObjectGeneratedError } from "ai"
 
-export type ErrorCode =
-  "bad_key" | "billing" | "rate_limit" | "invalid_output" | "network"
+import type { ErrorCode } from "./turn"
+
+export type { ErrorCode }
 
 export class LlmError extends Error {
   constructor(

@@ -1,90 +1,35 @@
 import { defineSchema, defineTable } from "convex/server"
 import { v } from "convex/values"
+import { zodToConvex } from "convex-helpers/server/zod4"
 
-// questionTurn is defined after editOp so a question can carry ops.
+import {
+  doneSchema,
+  editSchema,
+  errorCodeSchema,
+  questionSchema,
+  questionSchemaBase,
+  sketchTurnSchema,
+} from "../lib/llm/turn"
 
-export const doneTurn = v.object({
-  role: v.literal("assistant"),
-  kind: v.literal("done"),
-  summary: v.string(),
+// What the model may say is defined in lib/llm/turn.ts; a stored turn is that
+// plus whose turn it is and, for a drawing change, what the author decided.
+const said = { role: v.literal("assistant") }
+/** Absent while the change is pending. */
+const decided = { applied: v.optional(v.boolean()) }
+
+export const doneTurn = zodToConvex(doneSchema).extend(said)
+export const editTurn = zodToConvex(editSchema).extend({ ...said, ...decided })
+export const sketchTurn = zodToConvex(sketchTurnSchema).extend({
+  ...said,
+  ...decided,
 })
-
-const idRef = v.string()
-export const editOp = v.union(
-  v.object({
-    op: v.literal("add"),
-    ref: v.string(),
-    type: v.union(
-      v.literal("rectangle"),
-      v.literal("ellipse"),
-      v.literal("diamond"),
-      v.literal("text")
-    ),
-    label: v.string(),
-    place: v.object({
-      relative: v.union(
-        v.literal("right"),
-        v.literal("left"),
-        v.literal("above"),
-        v.literal("below"),
-        v.literal("inside")
-      ),
-      of: idRef,
-    }),
-  }),
-  v.object({
-    op: v.literal("connect"),
-    from: idRef,
-    to: idRef,
-    label: v.union(v.string(), v.null()),
-    bidirectional: v.boolean(),
-  }),
-  v.object({ op: v.literal("update"), id: idRef, label: v.string() }),
-  v.object({ op: v.literal("delete"), id: idRef }),
-  v.object({
-    op: v.literal("move"),
-    id: idRef,
-    place: v.object({
-      relative: v.union(
-        v.literal("right"),
-        v.literal("left"),
-        v.literal("above"),
-        v.literal("below")
-      ),
-      of: idRef,
-    }),
-  })
-)
-
-export const questionTurn = v.object({
-  role: v.literal("assistant"),
-  kind: v.literal("question"),
-  text: v.string(),
-  options: v.array(v.string()),
-  reason: v.string(),
-  elementIds: v.array(v.string()),
+export const questionTurn = zodToConvex(questionSchemaBase).extend({
+  ...said,
+  ...decided,
   // A drawing change the previous answer called for, applied on arrival.
-  ops: v.optional(v.array(editOp)),
+  // Older rows have neither.
+  ops: v.optional(zodToConvex(questionSchema.shape.ops)),
   change: v.optional(v.string()),
-  applied: v.optional(v.boolean()),
-})
-
-export const editTurn = v.object({
-  role: v.literal("assistant"),
-  kind: v.literal("edit"),
-  text: v.string(),
-  ops: v.array(editOp),
-  // Set once the author decides; absent while the edit is pending.
-  applied: v.optional(v.boolean()),
-})
-
-export const sketchTurn = v.object({
-  role: v.literal("assistant"),
-  kind: v.literal("sketch"),
-  text: v.string(),
-  instruction: v.string(),
-  mode: v.union(v.literal("add"), v.literal("replace")),
-  applied: v.optional(v.boolean()),
 })
 
 export const answerTurn = v.object({
@@ -119,13 +64,7 @@ export const briefStatus = v.union(
   v.literal("error")
 )
 
-export const errorCode = v.union(
-  v.literal("bad_key"),
-  v.literal("billing"),
-  v.literal("rate_limit"),
-  v.literal("invalid_output"),
-  v.literal("network")
-)
+export const errorCode = zodToConvex(errorCodeSchema)
 
 export default defineSchema({
   projects: defineTable({

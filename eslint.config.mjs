@@ -14,6 +14,56 @@ const eslintConfig = defineConfig([
       ],
     },
   },
+  // One owner for going somewhere else; see lib/navigation.ts.
+  {
+    files: [
+      "app/**/*.{ts,tsx}",
+      "components/**/*.tsx",
+      "hooks/**/*.ts",
+      "lib/**/*.ts",
+    ],
+    ignores: ["hooks/use-navigation.ts", "lib/leave.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          paths: [
+            {
+              name: "next/navigation",
+              importNames: ["useRouter", "redirect"],
+              message:
+                'Going to another page has one owner: useNavigation() in hooks/use-navigation.ts. On the static export a plain replace("/") leaves the page blank. Add a way to go there in lib/navigation.ts.',
+            },
+          ],
+        },
+      ],
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector:
+            "CallExpression[callee.property.name=/^(assign|replace|reload)$/][callee.object.name='location'], CallExpression[callee.property.name=/^(assign|replace|reload)$/][callee.object.property.name='location'], AssignmentExpression[left.property.name='href'][left.object.property.name='location'], AssignmentExpression[left.property.name='location']",
+          message:
+            'Leaving the page has one owner: leaveTo() in lib/leave.ts. It keeps the "Leave site?" prompt away and forgets the old session.',
+        },
+      ],
+    },
+  },
+  // What the interviewer can say is defined in lib/llm/turn.ts.
+  {
+    files: ["convex/**/*.ts"],
+    ignores: ["convex/_generated/**"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector:
+            "CallExpression[callee.object.name='v'][callee.property.name='object'] Property[key.name=/^(op|kind)$/] > CallExpression[callee.property.name='literal']",
+          message:
+            "This is a second copy of what the interviewer can say, and the two drift apart. Define it in lib/llm/turn.ts and derive the validator with zodToConvex() as convex/schema.ts does.",
+        },
+      ],
+    },
+  },
   // The scanner: only `syntax/` knows how a language is written down.
   {
     files: ["packages/codemap/src/**/*.ts"],

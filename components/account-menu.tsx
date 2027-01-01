@@ -41,7 +41,7 @@ import { api } from "@/convex/_generated/api"
 import { authClient } from "@/lib/auth-client"
 import { PENDING_LINK_KEY } from "@/lib/pending-link"
 import { leaveTo } from "@/lib/leave"
-import { clearAllMirrors } from "@/lib/scene-store"
+import { discardAllDrawings } from "@/lib/open-drawings"
 import { cn } from "@/lib/utils"
 
 /** Each provider's brand: its mark and its button colours. */
@@ -303,7 +303,7 @@ function DeleteAccountDialog({
               try {
                 const res = await authClient.deleteUser()
                 if (res.error) throw new Error(res.error.message)
-                clearAllMirrors()
+                discardAllDrawings()
                 // Straight to a fresh load: Providers signs in anonymously
                 // there, and nothing here is left to react to the deletion.
                 leaveTo("/")

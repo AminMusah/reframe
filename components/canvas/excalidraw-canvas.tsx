@@ -9,7 +9,8 @@ import { useTheme } from "next-themes"
 import * as React from "react"
 
 import type { Id } from "@/convex/_generated/dataModel"
-import { useAutosave, type SaveStatus } from "@/hooks/use-autosave"
+import { useAutosave } from "@/hooks/use-autosave"
+import type { SaveStatus } from "@/lib/autosave"
 import { libraryAdapter } from "@/lib/library-store"
 import type { SerializedScene } from "@/lib/serializer"
 
