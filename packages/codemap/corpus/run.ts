@@ -67,7 +67,7 @@ console.log(
 )
 
 const worse = Object.entries(now).flatMap(([name, g]) =>
-  before[name] ? regressions(name, before[name], g) : []
+  regressions(name, before[name] ?? g, g)
 )
 const same = JSON.stringify(now) === JSON.stringify(before)
 if (worse.length) {

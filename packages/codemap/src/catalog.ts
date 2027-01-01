@@ -140,6 +140,29 @@ export function serviceForPackage(spec: string): ServiceInfo | null {
   return null
 }
 
+/** They define tables in ways nothing here reads yet. */
+const UNREADABLE: [RegExp, string][] = [
+  [/^(@nestjs\/)?typeorm$/, "TypeORM"],
+  [/^(@nestjs\/)?sequelize(-typescript)?$/, "Sequelize"],
+  [/^@nestjs\/mongoose$/, "Mongoose through NestJS"],
+  [/^@mikro-orm\//, "MikroORM"],
+  [/^(objection|knex|bookshelf|kysely|waterline)$/, "$&"],
+  [/^@typegoose\/typegoose$/, "Typegoose"],
+  [/^@aws-sdk\/lib-dynamodb$/, "DynamoDB"],
+]
+export function unreadableStore(spec: string): string | null {
+  const pkg = packageOf(spec)
+  const hit = UNREADABLE.find(([re]) => re.test(pkg))
+  return hit ? hit[1].replace("$&", pkg) : null
+}
+
+/** Seen everywhere and connecting to nothing. Not naming one only adds a word. */
+const HELPERS =
+  /^(react|react-dom|next|express|fastify|hono|koa|zod|rxjs|lodash|clsx|typescript|tslib|dotenv|reflect-metadata|tailwind-merge|class-variance-authority|lucide-react|date-fns|dayjs|moment|uuid|nanoid|ai|eve|convex|drizzle-orm|@prisma\/client|server-only|client-only)$|^@(types|radix-ui|base-ui|nestjs|hookform|tanstack|tiptap|dnd-kit|fontsource|hugeicons|heroicons|tabler)\//
+export const isHelper = (spec: string) =>
+  HELPERS.test(packageOf(spec)) ||
+  AI_SDK_PLUMBING.has(spec.replace("@ai-sdk/", ""))
+
 const HOSTS: [RegExp, ServiceInfo][] = [
   [/(^|\.)anthropic\.com$/, AI.anthropic],
   [/(^|\.)openai\.com$/, AI.openai],
@@ -248,6 +271,9 @@ const CLIENTS: Record<string, [keyof typeof DATABASES, RegExp]> = {
   "@supabase/supabase-js": ["supabase", /^createClient$/],
   "@supabase/ssr": ["supabase", /^create(Browser|Server)Client$/],
 }
+
+export const hasClient = (spec: string) =>
+  Object.hasOwn(CLIENTS, packageOf(spec))
 
 export function databaseForImport(
   spec: string,

@@ -26,6 +26,8 @@ export type MapNode = {
   unknown?: boolean
   /** In the code, but nothing that runs reaches it. */
   unused?: boolean
+  /** Nothing was seen to reach it, but not everything could be followed. */
+  unclear?: boolean
   route?: string
   fields?: Field[]
   /** Names only; values are never read. */
@@ -48,6 +50,21 @@ export type MapEdge = {
   evidence: Evidence[]
 }
 
+/** Something the map does not know, in words, with the lines to look at. */
+export type Gap = {
+  id: string
+  kind:
+    | "not-read"
+    | "not-understood"
+    | "nothing-found"
+    | "not-followed"
+    | "unknown-library"
+  /** The box it is about, or "project". */
+  on: string
+  says: string
+  evidence: Evidence[]
+}
+
 export type ArchMap = {
   name: string
   nodes: MapNode[]
@@ -56,8 +73,8 @@ export type ArchMap = {
   packages: Record<string, string[]>
   /** Files that do not parse right now; their last good version is shown. */
   broken: string[]
-  /** Things worth saying out loud, e.g. a schema the scanner could not follow. */
-  notes: string[]
+  /** Required: a map that misses something has to say so. */
+  gaps: Gap[]
 }
 
 export const edgeKey = (e: Pick<MapEdge, "from" | "to" | "kind">) =>

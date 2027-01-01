@@ -1,21 +1,28 @@
+import { isBuiltin } from "node:module"
 import { posix } from "node:path"
 
 import {
   DATABASES,
   databaseForImport,
+  hasClient,
   FRAMEWORKS,
+  isHelper,
   isPlaceholderHost,
+  packageOf,
   serviceForHost,
   serviceForPackage,
   signInForEnv,
   titleOf,
+  unreadableStore,
   type DatabaseInfo,
   type ServiceInfo,
 } from "./catalog"
 import { extract, MODULE, type Decl, type FileFacts } from "./extract"
+import { Gaps, languageOf, type Unread } from "./gaps"
 import {
   definition,
   manifests,
+  offers,
   parseJson,
   Resolver,
   toSource,
@@ -42,7 +49,9 @@ const SKIP =
   /(^|\/)(node_modules|dist|build|out|coverage|vendor|_generated|generated|__generated__|\.[^/]+)\//
 const TEST =
   /(^|\/)(tests?|__tests__|__mocks__|e2e|cypress|playwright|fixtures|__fixtures__|testing|examples?|stories)\/|[.-](test|spec|stories|e2e|bench)\.[^/]+$|[./-]test-(support|utils?|helpers?|server)\.[^/]+$/
-const CONFIG = /(^|\/)[^/]+\.config\.[^/]+$|(^|\/)\.[^/]+$/
+const DOTFILE = /(^|\/)\.[^/]+$/
+/** Settings for a tool, unless the project's own code imports them. */
+const CONFIG = /(^|\/)[^/]+\.config\.[^/]+$/
 const DTS = /\.d\.[cm]?ts$/
 
 /** Files the map is made from. Tests describe the system; they are not it. */
@@ -50,7 +59,7 @@ export const isSource = (p: string) =>
   CODE.test(p) &&
   !SKIP.test(p) &&
   !TEST.test(p) &&
-  !CONFIG.test(p) &&
+  !DOTFILE.test(p) &&
   !DTS.test(p)
 
 /** Everything worth reading, and the only things ever read. Never `.env`. */
@@ -97,7 +106,8 @@ const PEERS: Record<string, string> = { "eve/client": "eve" }
 export function scan(
   files: Files,
   projectName: string,
-  cache: Cache = new Map()
+  cache: Cache = new Map(),
+  unread: Unread[] = []
 ): ArchMap {
   const broken: string[] = []
   const facts = new Map<string, FileFacts>()
@@ -119,13 +129,13 @@ export function scan(
     facts.set(path, f)
   }
   for (const p of cache.keys()) if (!files.has(p)) cache.delete(p)
-  return new Assembly(files, facts, projectName, broken.sort()).map()
+  return new Assembly(files, facts, projectName, broken.sort(), unread).map()
 }
 
 class Assembly {
   private nodes = new Map<string, MapNode>()
   private edges = new Map<string, MapEdge>()
-  private notes: string[] = []
+  private gaps = new Gaps()
   private packages: Manifest[]
   private resolver: Resolver
   private units: Unit[] = []
@@ -138,10 +148,24 @@ class Assembly {
     private files: Files,
     private facts: Map<string, FileFacts>,
     private projectName: string,
-    private broken: string[]
+    private broken: string[],
+    private unread: Unread[]
   ) {
     this.packages = manifests(files)
     this.resolver = new Resolver(files, this.packages)
+    this.dropToolSettings()
+  }
+
+  private dropToolSettings() {
+    const imported = new Set<string | null>()
+    for (const [p, f] of this.facts) {
+      if (CONFIG.test(p)) continue
+      for (const s of f.specs) imported.add(this.resolver.resolve(s.spec, p))
+    }
+    for (const p of [...this.facts.keys()]) {
+      if (CONFIG.test(p) && !imported.has(p)) this.facts.delete(p)
+    }
+    this.broken = this.broken.filter((p) => this.facts.has(p))
   }
 
   map(): ArchMap {
@@ -151,6 +175,7 @@ class Assembly {
     this.addTables()
     this.addCodeEdges()
     const packages = this.follow()
+    this.findGaps()
     this.markUnused()
     const byId = <T extends { id: string }>(a: T, b: T) =>
       a.id < b.id ? -1 : a.id > b.id ? 1 : 0
@@ -162,7 +187,7 @@ class Assembly {
         .map(([, e]) => e),
       packages,
       broken: this.broken,
-      notes: this.notes,
+      gaps: this.gaps.all(),
     }
   }
 
@@ -598,10 +623,12 @@ class Assembly {
         const named = f.schemaRefs.flatMap((r) => {
           const hit = this.tableBehind(f, r.local)
           if (!hit) {
-            this.notes.push(
+            this.gaps.notFollowed(
+              this.database(DATABASES.convex),
               r.name === "*"
-                ? `${p} adds tables from ${r.local || "elsewhere"} that could not be followed`
-                : `${p}: the definition of table "${r.name}" could not be followed`
+                ? `${r.local || "a spread"} in the schema`
+                : r.name,
+              { file: p, line: 1 }
             )
             if (r.name === "*") return []
           }
@@ -822,11 +849,16 @@ class Assembly {
               "database:mongodb",
               table,
               { file: p, line: c.line },
-              []
+              undefined
             )
             this.use(p, name, id, c.line)
           } else if (sql === "database:supabase" && c.method === "from") {
-            const id = this.addTable(sql, table, { file: p, line: c.line }, [])
+            const id = this.addTable(
+              sql,
+              table,
+              { file: p, line: c.line },
+              undefined
+            )
             this.use(p, name, id, c.line)
           } else if (unit?.convex && c.viaDb) {
             const id = `table:convex/${table}`
@@ -1088,13 +1120,117 @@ class Assembly {
     return packages
   }
 
+  /** Everything that was listed, imported or expected, and led nowhere. */
+  private findGaps() {
+    for (const { path, why } of this.unread) {
+      if (SKIP.test(path) || TEST.test(path)) continue
+      const language = languageOf(path)
+      if (why === "too-large") this.gaps.tooLarge(path)
+      else if (language) this.gaps.language(language, path)
+    }
+    const listed = new Set(this.unread.map((u) => u.path))
+    for (const [p, f] of this.facts) {
+      const app = this.unitOf.get(p)
+      if (!app) continue
+      for (const s of f.specs) {
+        if (s.typeOnly) continue
+        const at = { file: p, line: s.line }
+        const store = unreadableStore(s.spec)
+        if (store) this.gaps.unreadable(app.id, store, at)
+        else if (/^[./~#]|^@\//.test(s.spec)) {
+          this.checkPath(app, p, s, listed)
+        } else if (!this.known(s.spec, p)) {
+          this.gaps.unknownLibrary(packageOf(s.spec), at)
+        }
+      }
+      for (const i of Object.values(f.imports)) {
+        const file = !i.typeOnly && this.resolver.resolve(i.spec, p)
+        if (!file || !this.runs(p)) continue
+        // A name only used as a type is never followed, so it cannot be lost.
+        const local = Object.keys(f.imports).find((k) => f.imports[k] === i)!
+        const used = Object.values(f.decls).some((d) =>
+          d.refs.some((r) => r.root === local)
+        )
+        if (!used || offers(this.facts, this.resolver, file, i.name) !== "no") {
+          continue
+        }
+        if (i.name === "default" && !/\.[cm]?tsx?$/.test(file)) continue
+        this.gaps.notFollowed(app.id, `${i.name} from ${i.spec}`, {
+          file: p,
+          line: i.line,
+        })
+      }
+    }
+    const tables = [...this.nodes.values()].filter((n) => n.kind === "table")
+    for (const n of this.nodes.values()) {
+      if (n.kind !== "database") continue
+      const info = Object.values(DATABASES).find(
+        (d) => `database:${d.id}` === n.id
+      )!
+      if (info.tableWord === "key") continue
+      const own = tables.filter((t) => t.parent === n.id)
+      if (!own.length) {
+        this.gaps.noTables(n.id, n.name, info.tableWord, n.evidence[0])
+      }
+      for (const t of own) {
+        // `fields` is absent where the code has no place to declare them.
+        if (t.fields && !t.fields.length) {
+          this.gaps.noFields(n.id, t.name, t.evidence[0])
+        }
+      }
+    }
+  }
+
+  private runs(file: string) {
+    return [...Object.keys(this.facts.get(file)!.decls), MODULE].some((d) =>
+      this.reached.has(`${file}\0${d}`)
+    )
+  }
+
+  private known(spec: string, from: string) {
+    return (
+      isBuiltin(spec) ||
+      isHelper(spec) ||
+      !!serviceForPackage(spec) ||
+      hasClient(spec) ||
+      !!PEERS[spec] ||
+      FRAMEWORKS.some(([re]) => re.test(packageOf(spec))) ||
+      !!this.resolver.resolve(spec, from)
+    )
+  }
+
+  /** A path into the project that no read file answers to. */
+  private checkPath(
+    app: Unit,
+    from: string,
+    s: { spec: string; line: number },
+    listed: ReadonlySet<string>
+  ) {
+    if (this.resolver.resolve(s.spec, from) || !this.runs(from)) return
+    const path = posix.join(posix.dirname(from), s.spec)
+    // Generated code and assets are left out on purpose.
+    if (SKIP.test(`${path}/`) || TEST.test(path) || listed.has(path)) return
+    if (
+      /\.(css|s[ac]ss|less|json|svg|png|jpe?g|gif|webp|ico|md|mdx|txt|wasm|woff2?)$/.test(
+        path
+      )
+    )
+      return
+    this.gaps.notFollowed(app.id, s.spec, { file: from, line: s.line })
+  }
+
   private markUnused() {
     const used = new Set(
       [...this.edges.values()].filter((e) => e.kind === "uses").map((e) => e.to)
     )
+    const apps = this.units.filter((u) => u.kind === "app")
+    const closed =
+      apps.length > 0 && !this.units.some((u) => this.gaps.blocks(u.id))
     for (const n of this.nodes.values()) {
       if ((n.kind === "service" || n.kind === "database") && !used.has(n.id)) {
-        n.unused = true
+        // "Not used" is a claim about everything that runs.
+        if (closed) n.unused = true
+        else n.unclear = true
       }
     }
   }

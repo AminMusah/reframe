@@ -16,7 +16,7 @@ const drawn = (...tables: [string, string, number?][]): ArchMap => ({
   edges: [],
   packages: {},
   broken: [],
-  notes: [],
+  gaps: [],
 })
 const truth = { name: "x", repo: "x/x", commit: "0" }
 
@@ -37,9 +37,23 @@ test("a table in the wrong database is a miss and an invention", () => {
   expect(g).toMatchObject({ missed: ["users"], invented: ["users"] })
 })
 
+test("a miss is silent unless the map says something is missing", () => {
+  const t = { ...truth, sql: "users" }
+  expect(grade(drawn(), t).silent).toEqual(["users"])
+  const map = drawn()
+  map.gaps.push({
+    id: "x",
+    kind: "not-read",
+    on: "project",
+    says: "",
+    evidence: [],
+  })
+  expect(grade(map, t).silent).toEqual([])
+})
+
 test("finding one table does not pay for losing another", () => {
   const t = { ...truth, sql: "users orders" }
   const before = grade(drawn(["postgres", "users"]), t)
   const now = grade(drawn(["postgres", "orders"]), t)
-  expect(regressions("x", before, now)).toEqual(["x: no longer found: users"])
+  expect(regressions("x", before, now)).toContain("x: no longer found: users")
 })

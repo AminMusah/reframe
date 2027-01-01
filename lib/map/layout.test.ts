@@ -25,6 +25,8 @@ const view = (ids: string[], lines: [string, string][]): View => ({
     opens: false,
     unknown: false,
     unused: false,
+    unclear: false,
+    gaps: [],
     inside: 0,
     recheck: false,
     nodes: [id],

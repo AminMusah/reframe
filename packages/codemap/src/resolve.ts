@@ -248,6 +248,33 @@ export function definition(
   return f.whole ? local_(facts, resolver, f, f.whole, seen) : []
 }
 
+/**
+ * Whether a file has anything by this name. "outside" when it passes on a
+ * library's export, where the name cannot be checked.
+ */
+export function offers(
+  facts: ReadonlyMap<string, FileFacts>,
+  resolver: Resolver,
+  file: string,
+  name: string,
+  seen = new Set<string>()
+): "yes" | "outside" | "no" {
+  const f = facts.get(file)
+  if (!f || seen.has(file)) return "no"
+  seen.add(file)
+  if (name === "*" || f.whole || Object.hasOwn(f.exports, name)) return "yes"
+  let out: "outside" | "no" = "no"
+  for (const r of f.reexports) {
+    if (r.as === name) return "yes"
+    if (r.as !== "*") continue
+    const t = resolver.resolve(r.spec, file)
+    const there = t ? offers(facts, resolver, t, name, seen) : "outside"
+    if (there === "yes") return "yes"
+    if (there === "outside") out = "outside"
+  }
+  return out
+}
+
 function local_(
   facts: ReadonlyMap<string, FileFacts>,
   resolver: Resolver,

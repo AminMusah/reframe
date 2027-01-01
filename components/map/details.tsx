@@ -96,6 +96,18 @@ export function Details({
                 The code sets this up, but none of your apps reach it.
               </p>
             )}
+            {box.unclear && (
+              <p className="mt-2 text-muted-foreground">
+                Nothing was seen to use this, but some of the code could not be
+                followed.
+              </p>
+            )}
+            {box.gaps.map((g) => (
+              <div key={g.id} className="mt-2 rounded-md bg-peach px-3 py-2">
+                <p className="mb-1.5">{g.says}</p>
+                <Proof root={root} list={g.evidence} max={3} />
+              </div>
+            ))}
             {box.unknown && (
               <p className="mt-2 text-muted-foreground">
                 The code calls this address, but the scanner does not know what
@@ -266,7 +278,7 @@ function Connections({
 }
 
 /** File and line, each opening in VS Code. */
-function Proof({
+export function Proof({
   root,
   list,
   max = 8,

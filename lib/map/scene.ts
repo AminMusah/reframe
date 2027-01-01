@@ -71,7 +71,15 @@ function shapes(b: Box, [x, y]: [number, number], flash: boolean): Skeleton[] {
   const fill = hollow ? "transparent" : FILL[b.kind]
   const light = fill === INK
   const opacity = gone ? 45 : b.outside || b.unused ? 70 : 100
-  const tag = b.mark ? WORD[b.mark] : b.unused ? "Not used" : ""
+  const tag = b.mark
+    ? WORD[b.mark]
+    : b.unused
+      ? "Not used"
+      : b.unclear
+        ? "Use unclear"
+        : b.gaps.length
+          ? "Incomplete"
+          : ""
   const text = (
     part: string,
     value: string,

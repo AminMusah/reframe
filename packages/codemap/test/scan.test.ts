@@ -396,3 +396,100 @@ module.exports = models.Line || model("Line", new Schema({ sku: String }))`,
     expect(m.nodes.find((n) => n.id === "service:livekit")?.unused).toBe(true)
   })
 })
+
+describe("what the map does not know", () => {
+  const says = (m: ReturnType<typeof map>) => m.gaps.map((g) => g.says)
+  const shop = server(
+    `import express from "express"\nimport Order from "./order"\nexpress().get("/", () => Order.find())`,
+    ["mongoose"]
+  )
+
+  test("nothing is missing from a project it fully understands", () => {
+    expect(
+      map(server(`import express from "express"\nexpress()`)).gaps
+    ).toEqual([])
+  })
+
+  test("a language it cannot read", () => {
+    const m = scan(files(shop), "demo", undefined, [
+      { path: "billing/models.py", why: "not-wanted" },
+      { path: "billing/tests/test_models.py", why: "not-wanted" },
+      { path: "logo.png", why: "not-wanted" },
+    ])
+    expect(says(m)).toContain(
+      "1 Python file was not read. Reframe does not understand Python yet, so anything defined there is missing."
+    )
+  })
+
+  test("a file too large to read", () => {
+    const m = scan(files(shop), "demo", undefined, [
+      { path: "src/big.ts", why: "too-large" },
+    ])
+    expect(says(m)).toContain("src/big.ts is too large to read.")
+  })
+
+  test("a database without tables says so, on the database", () => {
+    const m = map(
+      server(
+        `import { Pool } from "pg"\nexport const db = new Pool()\ndb.query(text)`,
+        ["pg"]
+      )
+    )
+    expect(m.gaps).toMatchObject([
+      { kind: "nothing-found", on: "database:postgres" },
+    ])
+  })
+
+  test("a collection whose fields it cannot read", () => {
+    const m = map({
+      ...shop,
+      "src/order.ts": `import mongoose from "mongoose"
+import { fields } from "./fields"
+export default mongoose.model("Order", new mongoose.Schema(fields))`,
+      "src/fields.ts": "export const fields = make()",
+    })
+    expect(says(m)).toContain("The fields of Order could not be read.")
+  })
+
+  test("a library that defines tables its own way", () => {
+    const m = map(
+      server(
+        `import { Entity } from "typeorm"\n@Entity() export class Order {}`
+      )
+    )
+    expect(says(m)).toContain(
+      "Uses TypeORM, which Reframe cannot read yet. Its tables are missing."
+    )
+  })
+
+  test("'not used' is not claimed when part of the code could not be followed", () => {
+    const unfollowed = {
+      ...server(
+        `import express from "express"\nimport { start } from "./start"\nstart(express())`,
+        ["stripe"]
+      ),
+      "src/pay.ts": `import Stripe from "stripe"\nexport const pay = new Stripe(key)`,
+    }
+    const stripe = (start: string) =>
+      map({ ...unfollowed, "src/start.ts": start }).nodes.find(
+        (n) => n.id === "service:stripe"
+      )
+    expect(stripe("export const start = (app) => app")).toMatchObject({
+      unused: true,
+    })
+    const lost = stripe("make(module, 'start')")
+    expect(lost).toMatchObject({ unclear: true })
+    expect(lost?.unused).toBeUndefined()
+  })
+
+  test("settings a program imports are part of it, a tool's are not", () => {
+    const m = map({
+      ...server(`import { port } from "./app.config"\nlisten(port)`),
+      "src/app.config.ts": "export const port = 1",
+      "vite.config.ts": "export default {}",
+    })
+    const names = m.nodes.filter((n) => n.kind === "file").map((n) => n.name)
+    expect(names.sort()).toEqual(["app.config.ts", "main.ts"])
+    expect(m.gaps).toEqual([])
+  })
+})
