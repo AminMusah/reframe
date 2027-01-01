@@ -11,7 +11,10 @@ import {
 const last = (path: string[]) => path.at(-1) ?? ""
 
 function options(values: (Value | undefined)[], file: string, link: Linker) {
-  const all = values.flatMap((v) => link.record(v, file)?.entries ?? [])
+  const all = values
+    .map((v) => link.record(v, file))
+    .filter((r) => r !== null)
+    .flatMap((r) => r.entries)
   return (key: string) => all.find((e) => e.key === key)
 }
 

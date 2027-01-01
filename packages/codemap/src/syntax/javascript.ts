@@ -799,10 +799,7 @@ function given(body: ts.Block): ts.Expression | null {
 function valueReader(lineOf: (n: ts.Node) => number): Reader {
   const known = new Map<ts.Node, Value>()
   const read: Reader = (node, local) => {
-    const n =
-      ts.isClassDeclaration(node) || ts.isFunctionDeclaration(node)
-        ? node
-        : unwrap(node as ts.Expression)
+    const n = ts.isStatement(node) ? node : unwrap(node)
     let v = known.get(n)
     if (!v) known.set(n, (v = make(n, local)))
     return v
@@ -835,6 +832,22 @@ function valueReader(lineOf: (n: ts.Node) => number): Reader {
   const make: Reader = (n, local): Value => {
     if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) {
       return { is: "class", shape: shape(n, local) }
+    }
+    if (
+      ts.isArrowFunction(n) ||
+      ts.isFunctionExpression(n) ||
+      ts.isFunctionDeclaration(n)
+    ) {
+      const inside = [...local, parameters(n)]
+      if (!n.body) return { is: "function", gives: null }
+      if (!ts.isBlock(n.body)) {
+        return { is: "function", gives: read(n.body, inside) }
+      }
+      const gives = given(n.body)
+      return {
+        is: "function",
+        gives: gives && read(gives, [...inside, declared(n.body)]),
+      }
     }
     if (ts.isStringLiteralLike(n)) return { is: "text", text: n.text }
     if (ts.isIdentifier(n)) {
@@ -916,22 +929,6 @@ function valueReader(lineOf: (n: ts.Node) => number): Reader {
       return {
         is: "either",
         options: [read(n.whenTrue, local), read(n.whenFalse, local)],
-      }
-    }
-    if (
-      ts.isArrowFunction(n) ||
-      ts.isFunctionExpression(n) ||
-      ts.isFunctionDeclaration(n)
-    ) {
-      const inside = [...local, parameters(n)]
-      if (!n.body) return { is: "function", gives: null }
-      if (!ts.isBlock(n.body)) {
-        return { is: "function", gives: read(n.body, inside) }
-      }
-      const gives = given(n.body)
-      return {
-        is: "function",
-        gives: gives && read(gives, [...inside, declared(n.body)]),
       }
     }
     if (ts.isNumericLiteral(n) || ts.isRegularExpressionLiteral(n)) {
