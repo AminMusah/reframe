@@ -49,6 +49,9 @@ for (let i = 0; i < PROJECTS.length; i += 5) {
 }
 
 const now = Object.fromEntries(PROJECTS.map((p) => [p.name, grades[p.name]]))
+const found = (g: Grade) => Object.keys(g.found).length
+const asked = (g: Grade) => found(g) + g.missed.length
+const withFields = (g: Grade) => Object.values(g.found).filter(Boolean).length
 const before: Record<string, Grade> = existsSync(SCORES)
   ? JSON.parse(readFileSync(SCORES, "utf8"))
   : {}
@@ -56,19 +59,17 @@ const before: Record<string, Grade> = existsSync(SCORES)
 for (const [name, g] of Object.entries(now)) {
   const invented = g.invented.length ? `, ${g.invented.length} invented` : ""
   console.log(
-    `${name.padEnd(20)} ${g.found}/${g.tables} found, ${g.withFields} with fields${invented}`
+    `${name.padEnd(20)} ${found(g)}/${asked(g)} found, ${withFields(g)} with fields${invented}`
   )
 }
 const sum = (pick: (g: Grade) => number) =>
   Object.values(now).reduce((n, g) => n + pick(g), 0)
 console.log(
-  `\n${sum((g) => g.found)} of ${sum((g) => g.tables)} tables found, ` +
-    `${sum((g) => g.withFields)} with fields, ${sum((g) => g.invented.length)} invented`
+  `\n${sum(found)} of ${sum(asked)} tables found, ` +
+    `${sum(withFields)} with fields, ${sum((g) => g.invented.length)} invented`
 )
 
-const worse = Object.entries(now).flatMap(([name, g]) =>
-  before[name] ? regressions(name, before[name], g) : []
-)
+const worse = regressions(before, now)
 const same = JSON.stringify(now) === JSON.stringify(before)
 if (worse.length) {
   console.error(
@@ -82,7 +83,7 @@ if (worse.length) {
   console.log("Saved.")
 } else if (!same) {
   console.error(
-    "\nBetter than scores.json. Run `pnpm corpus --save` and commit it, so this cannot be lost again."
+    "\nDifferent from scores.json, and nothing is worse. Run `pnpm corpus --save` and commit it, so this cannot be lost again."
   )
   process.exitCode = 1
 }

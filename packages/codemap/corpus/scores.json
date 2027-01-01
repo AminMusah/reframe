@@ -1,29 +1,38 @@
 {
   "mongoose-commonjs": {
-    "tables": 2,
-    "found": 2,
-    "withFields": 0,
+    "found": {
+      "Token (documents)": 0,
+      "User (documents)": 0
+    },
     "missed": [],
     "invented": []
   },
   "prisma-next": {
-    "tables": 5,
-    "found": 5,
-    "withFields": 5,
+    "found": {
+      "accounts": 14,
+      "sessions": 4,
+      "users": 11,
+      "verification_tokens": 3,
+      "posts": 7
+    },
     "missed": [],
     "invented": []
   },
   "drizzle-next": {
-    "tables": 7,
-    "found": 7,
-    "withFields": 7,
+    "found": {
+      "User": 9,
+      "Chat": 5,
+      "Message_v2|message": 6,
+      "Vote_v2|vote": 3,
+      "Document": 6,
+      "Suggestion": 9,
+      "Stream": 3
+    },
     "missed": [],
     "invented": []
   },
   "typeorm-nest": {
-    "tables": 5,
-    "found": 0,
-    "withFields": 0,
+    "found": {},
     "missed": [
       "article",
       "comment",
@@ -34,9 +43,7 @@
     "invented": []
   },
   "sequelize": {
-    "tables": 3,
-    "found": 0,
-    "withFields": 0,
+    "found": {},
     "missed": [
       "instrument",
       "orchestra",
@@ -45,9 +52,7 @@
     "invented": []
   },
   "django": {
-    "tables": 5,
-    "found": 0,
-    "withFields": 0,
+    "found": {},
     "missed": [
       "Article|articles_article",
       "Comment|articles_comment",
@@ -58,9 +63,7 @@
     "invented": []
   },
   "fastapi-sqlmodel": {
-    "tables": 2,
-    "found": 0,
-    "withFields": 0,
+    "found": {},
     "missed": [
       "User",
       "Item"
@@ -68,9 +71,7 @@
     "invented": []
   },
   "go-gorm": {
-    "tables": 7,
-    "found": 0,
-    "withFields": 0,
+    "found": {},
     "missed": [
       "ArticleModel",
       "TagModel",
@@ -83,9 +84,7 @@
     "invented": []
   },
   "rails": {
-    "tables": 7,
-    "found": 0,
-    "withFields": 0,
+    "found": {},
     "missed": [
       "articles",
       "comments",
@@ -98,9 +97,7 @@
     "invented": []
   },
   "laravel": {
-    "tables": 7,
-    "found": 0,
-    "withFields": 0,
+    "found": {},
     "missed": [
       "users",
       "articles",
@@ -113,9 +110,7 @@
     "invented": []
   },
   "spring-jpa": {
-    "tables": 6,
-    "found": 0,
-    "withFields": 0,
+    "found": {},
     "missed": [
       "owners",
       "pets",
@@ -127,9 +122,7 @@
     "invented": []
   },
   "dotnet-ef": {
-    "tables": 7,
-    "found": 0,
-    "withFields": 0,
+    "found": {},
     "missed": [
       "Articles",
       "Comments",
@@ -142,9 +135,7 @@
     "invented": []
   },
   "rust-sqlx": {
-    "tables": 5,
-    "found": 0,
-    "withFields": 0,
+    "found": {},
     "missed": [
       "user",
       "follow",
@@ -155,18 +146,14 @@
     "invented": []
   },
   "django-auth": {
-    "tables": 1,
-    "found": 0,
-    "withFields": 0,
+    "found": {},
     "missed": [
       "CustomUser|accounts_customuser"
     ],
     "invented": []
   },
   "dotnet-clean": {
-    "tables": 2,
-    "found": 0,
-    "withFields": 0,
+    "found": {},
     "missed": [
       "TodoLists",
       "TodoItems"
@@ -174,9 +161,7 @@
     "invented": []
   },
   "flask-sqlalchemy": {
-    "tables": 8,
-    "found": 0,
-    "withFields": 0,
+    "found": {},
     "missed": [
       "favoritor_assoc",
       "tag_assoc",
@@ -190,16 +175,17 @@
     "invented": []
   },
   "prisma-express": {
-    "tables": 4,
-    "found": 4,
-    "withFields": 4,
+    "found": {
+      "Article": 8,
+      "Comment": 6,
+      "Tag": 2,
+      "User": 7
+    },
     "missed": [],
     "invented": []
   },
   "spring-mybatis": {
-    "tables": 7,
-    "found": 0,
-    "withFields": 0,
+    "found": {},
     "missed": [
       "users",
       "articles",
@@ -212,25 +198,21 @@
     "invented": []
   },
   "nest-two-stores": {
-    "tables": 8,
-    "found": 0,
-    "withFields": 0,
+    "found": {},
     "missed": [
       "role",
       "status",
       "file",
       "user",
       "session",
-      "FileSchemaClass|files",
-      "SessionSchemaClass|sessions",
-      "UserSchemaClass|users"
+      "FileSchemaClass|files (documents)",
+      "SessionSchemaClass|sessions (documents)",
+      "UserSchemaClass|users (documents)"
     ],
     "invented": []
   },
   "spring-rest": {
-    "tables": 8,
-    "found": 0,
-    "withFields": 0,
+    "found": {},
     "missed": [
       "owners",
       "pets",
