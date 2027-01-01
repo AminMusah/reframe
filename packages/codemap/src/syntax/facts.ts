@@ -43,6 +43,8 @@ export type Decl = {
   calls: Call[]
   /** Classes, wherever in it they are written. */
   classes: Shape[]
+  /** Names it asks things for, whatever they are: `context.Orders`. */
+  touches?: Set<string>
   /** First line that uses Convex's `ctx.storage`. */
   storage?: number
 }
@@ -74,6 +76,14 @@ export type FileFacts = {
   decls: Record<string, Decl>
   /** What each top-level name is, for following it. */
   values: Record<string, Value>
+  /** The package or namespace its declarations belong to. */
+  space?: string
+  /** Packages and namespaces whose names it uses without saying where from. */
+  opens?: string[]
+  /** The same, for every file of the language: `global using`. */
+  opensForAll?: string[]
+  /** An unknown name is a library's: Ruby says nothing about where from. */
+  loose?: true
 }
 
 /** Statements that run on import belong to the module itself. */
@@ -158,6 +168,7 @@ export function startsLocally(v: Value): boolean {
     else if (v.is === "member") v = v.of
     else if (v.is === "name" && v.means) v = v.means
     else if (v.is === "name") return !!v.local
+    else if (v.is === "either") return v.options.every(startsLocally)
     else return v.is !== "module" && v.is !== "class"
   }
 }
@@ -167,6 +178,6 @@ export function noteCall(call: Call, owner: Decl) {
   const { callee } = call
   // `db.model(…)` on a parameter: a library may still recognise it.
   const onLocal =
-    callee.is === "member" && callee.of.is === "name" && !callee.of.means
+    callee.is === "member" && callee.of.is === "name" && !!callee.of.local
   if (onLocal || !startsLocally(call)) owner.calls.push(call)
 }

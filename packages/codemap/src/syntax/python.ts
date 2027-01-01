@@ -1,16 +1,16 @@
 import { MODULE } from "./facts"
 import {
+  child,
   kids,
   lineOf,
   type Grammar,
+  type Given,
+  type Names,
   type Node,
   type Reader,
   type Scope,
 } from "./tree"
 import type { Entry, Member, Shape, Type, Value } from "./value"
-
-const child = (n: Node | null | undefined, field: string) =>
-  n?.childForFieldName(field) ?? null
 
 /** Steps inside what only wraps something else. */
 function bare(n: Node): Node {
@@ -142,19 +142,21 @@ function shape(n: Node, scope: Scope, r: Reader): Shape {
 }
 
 /** Names a function assigns, with the value when there is only one. */
-function scopeOf(n: Node): ReadonlyMap<string, Node | null> | null {
+function scopeOf(n: Node): Names | null {
   if (!/^(function_definition|lambda)$/.test(n.type)) return null
-  const names = new Map<string, Node | null>()
+  const names = new Map<string, Given>()
   for (const p of kids(child(n, "parameters"))) {
     const name = p.type === "identifier" ? p : (child(p, "name") ?? kids(p)[0])
     if (name) names.set(name.text, null)
   }
   const look = (s: Node) => {
     const a = assigned(s)
-    if (a) names.set(a.name, names.has(a.name) ? null : a.value)
-    else if (/^(class|function)_definition$/.test(undecorated(s).type)) {
+    if (a) {
+      const once = a.value && !names.has(a.name)
+      names.set(a.name, once ? { value: a.value! } : null)
+    } else if (/^(class|function)_definition$/.test(undecorated(s).type)) {
       const d = undecorated(s)
-      names.set(child(d, "name")?.text ?? "", d)
+      names.set(child(d, "name")?.text ?? "", { value: d })
     } else if (/_(statement|clause)$|^block$/.test(s.type))
       kids(s).forEach(look)
   }

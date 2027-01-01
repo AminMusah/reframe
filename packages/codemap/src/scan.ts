@@ -51,6 +51,7 @@ import {
   MODULE,
   type Decl,
   type FileFacts,
+  type Import,
 } from "./syntax/facts"
 import {
   ecosystemOf,
@@ -59,7 +60,8 @@ import {
   type Ecosystem,
 } from "./ecosystems"
 import type { Call, Shape } from "./syntax/value"
-import { mentioned, replay, type SqlTable } from "./syntax/sql"
+import { Ledger, type LedgerTable } from "./ledger"
+import { mentioned, replay } from "./syntax/sql"
 import { parsePrisma } from "./syntax/prisma"
 import {
   edgeKey,
@@ -78,7 +80,7 @@ const CODE = /\.\w+$/
 const SKIP =
   /(^|\/)(node_modules|dist|build|out|coverage|vendor|_generated|generated|__generated__|\.[^/]+)\//
 const TEST =
-  /(^|\/)(tests?|__tests__|__mocks__|e2e|cypress|playwright|fixtures|__fixtures__|testing|examples?|stories)\/|[.-](test|spec|stories|e2e|bench)\.[^/]+$|[./-]test-(support|utils?|helpers?|server)\.[^/]+$|(^|\/)(test_[^/]+|conftest|[^/]+_test)\.py$/
+  /(^|\/)(tests?|__tests__|__mocks__|e2e|cypress|playwright|fixtures|__fixtures__|testing|examples?|stories)\/|[.-](test|spec|stories|e2e|bench)\.[^/]+$|[./-]test-(support|utils?|helpers?|server)\.[^/]+$|(^|\/)(test_[^/]+|conftest|[^/]+_test)\.py$|_test\.go$|_(spec|test)\.rb$|(^|\/)spec\/.*\.rb$|(^|\/)[^/]*\.?Tests?\/.*\.cs$|(^|\/)testFixtures\//
 const DOTFILE = /(^|\/)\.[^/]+$/
 /** Settings for a tool, unless the project's own code imports them. */
 const CONFIG = /(^|\/)[^/]+\.config\.[^/]+$/
@@ -223,7 +225,9 @@ class Assembly {
     this.packages = manifests(files)
     this.resolver = new Resolver(files, this.packages)
     this.dropToolSettings()
-    this.link = new Linker(facts, this.resolver)
+    this.link = new Linker(facts, this.resolver, (m) =>
+      libraries.some((l) => l.modules.test(m))
+    )
   }
 
   private dropToolSettings() {
@@ -320,7 +324,8 @@ class Assembly {
       })
     }
     if (!this.units.some((u) => u.dir === "") && !this.packages.length) {
-      if (sources.length)
+      // Scripts for the pages of a program in another language are part of it.
+      if (sources.length && ![...this.facts.keys()].some(ecosystemOf))
         this.units.push({
           id: "app:.",
           dir: "",
@@ -335,7 +340,9 @@ class Assembly {
     this.units.sort((a, b) => b.dir.length - a.dir.length)
     for (const p of this.facts.keys()) {
       const e = ecosystemOf(p)
-      const u = this.units.find((x) => x.ecosystem === e && inDir(x.dir)(p))
+      const u =
+        this.units.find((x) => x.ecosystem === e && inDir(x.dir)(p)) ??
+        this.units.find((x) => inDir(x.dir)(p))
       if (!u) continue
       u.files.push(p)
       this.unitOf.set(p, u)
@@ -536,45 +543,85 @@ class Assembly {
     if (!list.some((x) => x.file === e.file && x.line === e.line)) list.push(e)
   }
 
+  /** A program and the parts of the project it is built from. */
+  private withParts(u: Unit): Unit[] {
+    const parts = new Set([u])
+    for (const x of parts) {
+      for (const [path, text] of this.files) {
+        if (posix.dirname(path) !== (x.dir || ".")) continue
+        for (const part of x.ecosystem?.parts?.(path, text) ?? []) {
+          const at = this.units.find(
+            (o) =>
+              o.ecosystem === u.ecosystem &&
+              (o.dir === part || posix.basename(o.dir) === part)
+          )
+          if (at) parts.add(at)
+        }
+      }
+    }
+    return [...parts]
+  }
+
+  /** What a name can be when it is not the project's own. */
+  private outside(f: FileFacts, root: string, path: string[]): Import[] {
+    const i = Object.hasOwn(f.imports, root) ? f.imports[root] : null
+    if (i) {
+      const ours = i.typeOnly || this.resolver.resolve(i.spec, f.path)
+      return ours ? [] : [i]
+    }
+    if (!f.opens || !/^[A-Z]/.test(root)) return []
+    if (this.link.targets(f, root, path).length) return []
+    const from = (spec: string, name: string) => ({
+      spec,
+      name,
+      typeOnly: false,
+      line: 1,
+    })
+    return f.loose
+      ? [from(root, "*")]
+      : f.opens
+          .filter((o) => o && !this.resolver.resolve(o, f.path))
+          .map((o) => from(o, root))
+  }
+
   private findUses() {
     for (const [path, f] of this.facts) {
       for (const [name, d] of Object.entries(f.decls)) {
         for (const r of d.refs) {
-          const i = Object.hasOwn(f.imports, r.root) ? f.imports[r.root] : null
-          if (!i || i.typeOnly || this.resolver.resolve(i.spec, path)) continue
-          // `import * as pg` / default: the member says what is used.
-          const member =
-            (i.name === "*" || i.name === "default") && r.path[0]
-              ? r.path[0]
-              : i.name
-          const e = ecosystemOf(path)
-          const full = i.name === "*" ? i.spec : `${i.spec}.${i.name}`
-          const asked = [full, ...r.path].join(".")
-          const client = e?.clients.find(([re]) =>
-            // `psycopg2.connect`, also when more follows.
-            asked
-              .split(".")
-              .some((_, n, all) => re.test(all.slice(0, n + 1).join(".")))
-          )
-          const service = e?.services.find(([re]) =>
-            re.test(i.spec.split(".")[0])
-          )
-          const base = e
-            ? client && DATABASES[client[1]]
-            : databaseForImport(i.spec, member)
-          const info = base
-            ? null
-            : e
-              ? service && serviceForPackage(service[1])
-              : serviceForPackage(i.spec)
-          const at = { file: path, line: r.line }
-          const id = base
-            ? this.database(base, at)
-            : info
-              ? this.service(info, at)
-              : null
-          if (!id) continue
-          this.use(path, name, id, r.line)
+          for (const i of this.outside(f, r.root, r.path)) {
+            // `import * as pg` / default: the member says what is used.
+            const member =
+              (i.name === "*" || i.name === "default") && r.path[0]
+                ? r.path[0]
+                : i.name
+            const e = ecosystemOf(path)
+            const full = i.name === "*" ? i.spec : `${i.spec}.${i.name}`
+            const asked = [full, ...r.path].join(".")
+            const client = e?.clients.find(([re]) =>
+              // `psycopg2.connect`, also when more follows.
+              asked
+                .split(".")
+                .some((_, n, all) => re.test(all.slice(0, n + 1).join(".")))
+            )
+            const service = e?.services.find(([re]) => re.test(i.spec))
+            const base = e
+              ? client && DATABASES[client[1]]
+              : databaseForImport(i.spec, member)
+            const info = base
+              ? null
+              : e
+                ? service && serviceForPackage(service[1])
+                : serviceForPackage(i.spec)
+            const at = { file: path, line: r.line }
+            const id = base
+              ? this.database(base, at)
+              : info
+                ? this.service(info, at)
+                : null
+            if (!id) continue
+            this.use(path, name, id, r.line)
+            break
+          }
         }
         for (const r of d.refs) {
           const i = Object.hasOwn(f.imports, r.root) ? f.imports[r.root] : null
@@ -762,8 +809,8 @@ class Assembly {
   }
 
   private addTables() {
+    this.addHistory()
     this.addDeclaredTables()
-    this.addSqlTables()
     this.addCollections()
   }
 
@@ -802,8 +849,12 @@ class Assembly {
         }
       }
     }
+    const names = [
+      ...this.packages.flatMap((m) => [...m.named]),
+      ...[...this.installed.values()].flatMap((deps) => [...deps]),
+    ]
     const used = this.libraries.filter((l) =>
-      this.packages.some((m) => [...m.named].some((d) => l.modules.test(d)))
+      names.some((d) => l.modules.test(d))
     )
     const seen = new Set<Call>()
     for (const [file, f] of this.facts) {
@@ -813,7 +864,7 @@ class Assembly {
       for (const { call } of all) {
         const { callee, args } = call
         if (callee.is !== "member" || callee.of.is !== "name") continue
-        if (!callee.of.local || callee.of.means) continue
+        if (!callee.of.local || this.link.origin(callee.of, file)) continue
         for (const l of used) {
           const is = l.handed?.(callee.name, args)
           if (is) this.link.suppose(callee.of.name, file, is)
@@ -832,6 +883,9 @@ class Assembly {
     }
   }
 
+  /** One set of tables can be kept in several databases, as settings say. */
+  private engines = new Map<Library, Set<string>>()
+
   private connect(
     library: Library,
     to: Engine | "unknown",
@@ -846,6 +900,8 @@ class Assembly {
         ? this.database(DATABASES[to], at)
         : (known ?? this.installedDatabase(at))
     this.connected.set(library, db)
+    const all = this.engines.get(library) ?? new Set<string>()
+    this.engines.set(library, all.add(db))
     this.use(file, decl, db, line)
   }
 
@@ -870,6 +926,10 @@ class Assembly {
   /** Where a library's tables are, connected to or not. */
   private homeOf(library: Library, origin: Origin, at: Evidence): string {
     const engine = library.database(origin)
+    if (library.configured && !this.connected.has(library)) {
+      const to = engine === "sql" ? "unknown" : engine
+      this.connect(library, to, at.file, MODULE, at.line)
+    }
     if (!DATABASES[engine].sql) return this.database(DATABASES[engine], at)
     const open = this.connected.get(library) ?? this.sqlDatabase()
     if (open && open !== "database:sql") return open
@@ -898,16 +958,28 @@ class Assembly {
           continue
         }
         const at = t.at ?? here
+        const about = t.of ?? by
         this.prove(db, at)
+        if (t.elsewhere) {
+          this.models.push({ claim: t, db, at, decl, shape: about })
+          continue
+        }
+        const key = `table:${db.slice("database:".length)}/${t.name}`
+        if (t.joins && this.nodes.has(key)) continue
         if (DATABASES[db.slice("database:".length) as Engine].sql) {
           this.codeTables = true
         }
         const id = this.addTable(db, t.name, at, t.fields ?? [])
         if (t.fields && !t.partial) this.fieldsKnown.add(id)
         if (t.partial) this.gaps.someFields(db, t.name, at)
-        made.set(by, id)
-        if ("members" in by) byClass.set(by.name, id)
-        if (!t.at) byDecl.set(`${here.file}\0${decl}`, id)
+        if (!t.joins) made.set(about, id)
+        if (!t.joins && "members" in about) {
+          byClass.set(about.name, id)
+          byDecl.set(`${at.file}\0${about.name}`, id)
+        } else if (!t.at && !t.joins) byDecl.set(`${here.file}\0${decl}`, id)
+        if (t.via && "members" in by) {
+          this.ways.push({ context: by, file: here.file, via: t.via, id })
+        }
         this.edge(`file:${at.file}`, id, "code", at)
         later.push(...t.refs.map((ref) => ({ id, db, ref, at })))
       }
@@ -943,6 +1015,8 @@ class Assembly {
       this.gaps.notRead(this.homeOf(library, origin, at), part.called, at)
     }
     this.findHandedOver()
+    this.addSqlTables()
+    this.addModels(made, byClass, byDecl, later)
     for (const { id, db, ref, at } of later) {
       const to =
         "made" in ref.to
@@ -950,9 +1024,126 @@ class Assembly {
           : "class" in ref.to
             ? byClass.get(ref.to.class)
             : `table:${db.slice("database:".length)}/${ref.to.name}`
-      if (to && this.nodes.has(to)) this.edge(id, to, "ref", at, ref.field)
+      if (!to || !this.nodes.has(to)) continue
+      const [from, on] = ref.back ? [to, id] : [id, to]
+      const told = [...this.edges.values()].some(
+        (e) => ref.back && e.kind === "ref" && e.from === from && e.to === on
+      )
+      if (!told) this.edge(from, on, "ref", at, ref.field)
     }
     if (byDecl.size) this.useTables(byDecl)
+    this.useContexts()
+  }
+
+  /** Classes for tables that migrations make. */
+  private models: {
+    claim: TableClaim
+    db: string
+    at: Evidence
+    decl: string
+    shape: Call | Shape
+  }[] = []
+  /** `context.Orders` leads to a table. */
+  private ways: { context: Shape; file: string; via: string; id: string }[] = []
+
+  private addModels(
+    made: Map<Call | Shape, string>,
+    byClass: Map<string, string>,
+    byDecl: Map<string, string>,
+    later: { id: string; db: string; ref: Ref; at: Evidence }[]
+  ) {
+    for (const { claim, db, at, decl, shape } of this.models) {
+      const id = `table:${db.slice("database:".length)}/${claim.name}`
+      // Nothing in the project makes tables: the classes are all there is.
+      const only = ![...this.nodes.values()].some(
+        (n) =>
+          n.kind === "table" && n.parent === db && !this.fromModel.has(n.id)
+      )
+      if (!this.nodes.has(id)) {
+        if (!only) {
+          const what = `the table of ${"name" in shape ? shape.name : claim.name}`
+          this.gaps.notRead(db, what, at)
+          continue
+        }
+        this.fromModel.add(this.addTable(db, claim.name, at, []))
+      } else this.prove(id, at)
+      made.set(shape, id)
+      if ("members" in shape) byClass.set(shape.name, id)
+      byDecl.set(`${at.file}\0${decl}`, id)
+      this.edge(`file:${at.file}`, id, "code", at)
+      later.push(...claim.refs.map((ref) => ({ id, db, ref, at })))
+    }
+  }
+  private fromModel = new Set<string>()
+
+  /** Tables as the migrations written in code leave them. */
+  private addHistory() {
+    for (const library of this.libraries) {
+      const { history } = library
+      if (!history) continue
+      const files = new Set(history.files([...this.facts.keys()]))
+      if (!files.size) continue
+      const ledger = new Ledger()
+      const calls = this.link
+        .callsTo(library.modules)
+        .filter((c) => files.has(c.file) && c.call.by !== "down")
+        .map((c, i) => ({ ...c, i }))
+        .sort(
+          (a, b) =>
+            a.file.localeCompare(b.file, "en", { numeric: true }) || a.i - b.i
+        )
+      for (const c of calls) history.apply(c, ledger, this.link)
+      const tables = [...ledger.tables.values()]
+      if (!tables.length) continue
+      const { file, line } = tables[0]
+      const origin = { module: "", path: [] }
+      const db = this.homeOf(library, origin, { file, line })
+      this.codeTables = true
+      this.addLedger(db, tables)
+      for (const t of tables) {
+        const id = `table:${db.slice("database:".length)}/${t.name}`
+        this.edge(`file:${t.file}`, id, "code", { file: t.file, line: t.line })
+      }
+    }
+  }
+
+  private addLedger(db: string, tables: LedgerTable[]) {
+    for (const t of tables) {
+      this.addTable(db, t.name, { file: t.file, line: t.line }, t.fields)
+    }
+    const prefix = `table:${db.slice("database:".length)}/`
+    for (const t of tables) {
+      for (const r of t.refs) {
+        if (!this.nodes.has(prefix + r.table)) continue
+        const at = { file: t.file, line: t.line }
+        this.edge(prefix + t.name, prefix + r.table, "ref", at, r.field)
+      }
+    }
+  }
+
+  /** `context.Orders` in code that has the context, or an interface of it. */
+  private useContexts() {
+    if (!this.ways.length) return
+    for (const [p, f] of this.facts) {
+      for (const [name, d] of Object.entries(f.decls)) {
+        if (!d.touches) continue
+        const near = d.refs.flatMap((r) =>
+          this.link.targets(f, r.root, r.path).map((t) => ({
+            key: `${t.file}\0${t.name}`,
+            line: r.line,
+          }))
+        )
+        for (const w of this.ways) {
+          if (!d.touches.has(w.via)) continue
+          const same = [
+            { shape: w.context, file: w.file },
+            ...this.link.parents(w.context, w.file),
+          ].map((x) => `${x.file}\0${x.shape.name}`)
+          const hit = near.find((n) => same.includes(n.key))
+          if (hit) this.use(p, name, w.id, hit.line)
+        }
+      }
+    }
   }
 
   /** `makeTables(pgTable)`: what the other function declares is not seen. */
@@ -1048,9 +1239,7 @@ class Assembly {
   }
 
   private addSqlTables() {
-    const db = this.sqlDatabase()
-    // A migrations folder left behind by a database nobody uses is history.
-    if (!db || this.codeTables) return
+    if (this.codeTables) return
     const files = [...this.files]
       .filter(
         ([p]) =>
@@ -1066,23 +1255,28 @@ class Assembly {
           .map((s) => ({ file, text: s.text, line: s.line }))
       )
     )
-    const tables: SqlTable[] = replay([...files, ...inline])
-    for (const t of tables) {
-      this.addTable(db, t.name, { file: t.file, line: t.line }, t.fields)
-    }
-    const prefix = `table:${db.slice("database:".length)}/`
-    for (const t of tables) {
-      for (const r of t.refs) {
-        if (!this.nodes.has(prefix + r.table)) continue
-        this.edge(
-          prefix + t.name,
-          prefix + r.table,
-          "ref",
-          { file: t.file, line: t.line },
-          r.field
-        )
-      }
-    }
+    const tables: LedgerTable[] = replay([...files, ...inline])
+    if (!tables.length) return
+    const db = this.sqlDatabase() ?? this.undrawnDatabase(tables[0])
+    // A migrations folder left behind by a database nobody uses is history.
+    if (!db) return
+    this.addLedger(db, tables)
+  }
+
+  /** SQL files and nothing that opens a database: a language or a tool that
+   * is not read, or a connection that is only in settings. */
+  private undrawnDatabase({ file, line }: LedgerTable): string | null {
+    const at = { file, line }
+    const drivers = [...this.installed].some(([e, deps]) =>
+      e.drivers.some(([re]) => [...deps].some((d) => re.test(d)))
+    )
+    const others = [...this.nodes.values()].some((n) => n.kind === "database")
+    if (!drivers && others) return null
+    const db = this.installedDatabase(at)
+    const u = this.units.find((x) => x.ecosystem && x.kind === "app")
+    if (u && drivers) this.use(u.files[0], MODULE, db, 1)
+    else this.gaps.noClient("These SQL files", at)
+    return db
   }
 
   /** `.collection("orders")`, and which code touches which table. */
@@ -1227,7 +1421,9 @@ class Assembly {
 
   private entries(u: Unit): string[] {
     const rel = (p: string) => (u.dir ? p.slice(u.dir.length + 1) : p)
+    // Their frameworks start what they find, not what a file names.
     if (u.convex) return u.files
+    if (u.ecosystem) return this.withParts(u).flatMap((x) => x.files)
     if (u.tech === "Next.js") {
       return u.files.filter((p) =>
         /^(src\/)?(app\/(.*\/)?(page|layout|route|template|loading|error|global-error|not-found|default|sitemap|robots|manifest|icon|apple-icon|opengraph-image|twitter-image)\.[jt]sx?|pages\/.+|(middleware|proxy|instrumentation|instrumentation-client)\.[jt]s)$/.test(
@@ -1432,6 +1628,26 @@ class Assembly {
         })
       }
     }
+    for (const [e, deps] of this.installed) {
+      if (!e.listed) continue
+      const at = this.units.find((u) => u.ecosystem === e)?.evidence[0]
+      for (const d of at ? deps : []) {
+        const ours = this.libraries.some((l) => l.modules.test(d))
+        const other = e.stores.find(([re]) => re.test(d))
+        const store = other ? other[1].replace("$&", d) : storeOf(d)
+        const read = this.libraries.some((l) => l.name === store)
+        if (store && !read) this.gaps.unreadable(PROJECT, store, at!)
+        else if (
+          !e.listed.test(d) &&
+          ![...e.frameworks, ...e.drivers, ...e.services].some(([re]) =>
+            re.test(d)
+          ) &&
+          !ours
+        ) {
+          this.gaps.unknownLibrary(d, at!)
+        }
+      }
+    }
     const tables = [...this.nodes.values()].filter((n) => n.kind === "table")
     for (const n of this.nodes.values()) {
       if (n.kind !== "database") continue
@@ -1440,7 +1656,10 @@ class Assembly {
       )!
       if (info.tableWord === "key") continue
       const own = tables.filter((t) => t.parent === n.id)
-      if (!own.length) {
+      const twin = [...this.engines.values()].some(
+        (all) => all.has(n.id) && tables.some((t) => all.has(t.parent!))
+      )
+      if (!own.length && !twin) {
         this.gaps.noTables(n.id, n.name, info.tableWord, n.evidence[0])
       }
       for (const t of own) {
@@ -1459,6 +1678,7 @@ class Assembly {
     const other = e.stores.find(([re]) => re.test(top))
     const store = other ? other[1].replace("$&", top) : storeOf(spec)
     if (store) this.gaps.unreadable(on, store, at)
+    else if (e.listed) return
     else if (spec.startsWith(".")) this.gaps.notFollowed(on, spec, at)
     else if (
       this.installedFor(e).has(top.toLowerCase().replaceAll("_", "-")) &&

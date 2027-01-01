@@ -704,7 +704,7 @@ export const users = pgTable("users", { id: text("id") })`
     expect(summary(main("drizzle-orm/node-postgres")).tables).toEqual(["users"])
     expect(summary(main("drizzle-orm/d1")).databases).toEqual(["SQLite"])
     expect(says(main("./own-driver")).join()).toContain(
-      "Drizzle tables are declared, but no code was found that connects"
+      "Tables are declared with Drizzle, but no code was found that connects"
     )
   })
 

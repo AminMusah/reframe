@@ -105,6 +105,11 @@ type Paths = {
   paths: Record<string, string[]>
 }
 
+/** Languages whose files find each other through packages, not paths. */
+const SPACED = /^space:|\.(java|cs|go|rb|php)$/
+export const spacePath = (space: string, from: string) =>
+  `space:${space}.${from.slice(from.lastIndexOf(".") + 1)}`
+
 export class Resolver {
   private configs = new Map<string, Paths | null>()
   private cache = new Map<string, string | null>()
@@ -115,6 +120,7 @@ export class Resolver {
 
   /** The project file a specifier means, or null for anything outside. */
   resolve(spec: string, from: string): string | null {
+    if (SPACED.test(from)) return this.space(spec, from)
     const dir = posix.dirname(from)
     const key = `${dir}\0${spec}`
     let hit = this.cache.get(key)
@@ -128,6 +134,33 @@ export class Resolver {
       this.cache.set(key, hit)
     }
     return hit
+  }
+
+  private spaces: ReadonlySet<string> = new Set()
+  /** Go writes the address of a module in front of its folders. */
+  private goModules = [...this.files].flatMap(([path, text]) => {
+    const name =
+      posix.basename(path) === "go.mod" && /^module\s+(\S+)/m.exec(text)?.[1]
+    return name ? [{ name, dir: posix.dirname(path) }] : []
+  })
+
+  /** Packages and namespaces; see `withSpaces` in link.ts. */
+  addSpaces(spaces: ReadonlySet<string>) {
+    this.spaces = spaces
+  }
+
+  private space(spec: string, from: string): string | null {
+    if (from.startsWith("space:")) return spec
+    let name = spec
+    if (from.endsWith(".go") && !this.spaces.has(spacePath(spec, from))) {
+      const m = this.goModules.find(
+        (x) => spec === x.name || spec.startsWith(`${x.name}/`)
+      )
+      if (!m) return null
+      name = posix.join(m.dir, spec.slice(m.name.length + 1))
+    }
+    const path = spacePath(name, from)
+    return this.spaces.has(path) ? path : null
   }
 
   /** The file `name` inside the package `spec`, as a specifier. */

@@ -143,6 +143,13 @@ export function serviceForPackage(spec: string): ServiceInfo | null {
 /** They define tables in ways nothing here reads yet. */
 const STORES: [RegExp, string][] = [
   [/^django\.db(\.|$)/, "Django"],
+  [/^(jakarta|javax)\.persistence$/, "JPA"],
+  [/^org\.springframework\.data\.mongodb(\.|$)/, "Spring Data MongoDB"],
+  [/^Doctrine\\ORM(\\|$)|^doctrine\/orm$/, "Doctrine"],
+  [/^(Npgsql\.|Microsoft\.)?EntityFrameworkCore(\.|$)/, "Entity Framework"],
+  [/^(gorm\.io\/gorm|github\.com\/jinzhu\/gorm)$/, "GORM"],
+  [/^(rails|activerecord)$/, "Active Record"],
+  [/^Illuminate\\Database(\\|$)/, "Eloquent"],
   [/^(flask_)?sqlalchemy(\.|$)|^sqlmodel$/, "SQLAlchemy"],
   [/^(@nestjs\/)?mongoose$/, "Mongoose"],
   [/^drizzle-orm\/[a-z]+-core$/, "Drizzle"],

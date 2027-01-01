@@ -1,6 +1,11 @@
 import type { FileFacts } from "./facts"
+import { csharp } from "./csharp"
+import { go } from "./go"
+import { java } from "./java"
 import { extract } from "./javascript"
+import { php } from "./php"
 import { python } from "./python"
+import { ruby } from "./ruby"
 import { loadParser, readTree, type Grammar } from "./tree"
 
 /** Every language that is read. A new one is one file and one line here. */
@@ -10,6 +15,11 @@ export const JAVASCRIPT = /\.[cm]?[jt]sx?$/
 const LANGUAGES: Language[] = [
   { files: JAVASCRIPT },
   { files: /\.py$/, grammar: python },
+  { files: /\.java$/, grammar: java },
+  { files: /\.cs$/, grammar: csharp },
+  { files: /\.go$/, grammar: go },
+  { files: /\.rb$/, grammar: ruby },
+  { files: /\.php$/, grammar: php },
 ]
 
 export const isCode = (path: string) =>

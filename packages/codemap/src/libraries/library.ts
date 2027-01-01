@@ -1,5 +1,6 @@
 import type { DATABASES } from "../catalog"
-import type { Linker, Origin } from "../link"
+import type { Ledger } from "../ledger"
+import type { Linker, Mark, Origin, Placed } from "../link"
 import type { Call, Shape, Value } from "../syntax/value"
 import type { Field } from "../types"
 
@@ -12,11 +13,21 @@ export type TableClaim = {
   /** Some fields come from code that could not be followed. */
   partial?: boolean
   refs: Ref[]
+  /** The class it is for, when that is not the one that was asked about. */
+  of?: Shape
+  /** How code reaches it: `context.Orders`. */
+  via?: string
+  /** It only connects two others; the same one may be claimed from both. */
+  joins?: true
+  /** Migrations make the table; this is only a class for it. */
+  elsewhere?: true
   /** Where it is defined, when that is not where it was found. */
   at?: { file: string; line: number }
 }
 export type Ref = {
   field: string
+  /** The other table is the one that points here. */
+  back?: true
   /** By the table's name, its class's name, or the call or class itself. */
   to: { name: string } | { class: string } | { made: Call | Shape }
 }
@@ -35,6 +46,13 @@ export type Library = {
   modules: RegExp
   /** Where its tables are; "sql" when only the connection can tell. */
   database: (o: Origin) => Engine
+  /** The connection is in settings that are never read, not in code. */
+  configured?: true
+  /** Migrations written in code, applied in order. */
+  history?: {
+    files: (all: string[]) => string[]
+    apply: (at: Placed, ledger: Ledger, link: Linker) => void
+  }
   /** A call that opens a connection, and to what. null: it does not. */
   connects?: (
     call: Call,
@@ -57,12 +75,7 @@ export type Library = {
   /** Annotations and base classes that make a class a table. */
   classes?: {
     declares: (o: Origin) => boolean
-    read: (
-      shape: Shape,
-      file: string,
-      link: Linker,
-      by: { origin: Origin; call: Call | null }
-    ) => Found
+    read: (shape: Shape, file: string, link: Linker, by: Mark) => Found
   }
   /**
    * `(db) => db.model("Order", …)`: nothing says what `db` is, but the call
@@ -81,7 +94,7 @@ export function sqlEngine(word: string | null | undefined): Engine | null {
   if (!word) return null
   const engines: [RegExp, Engine][] = [
     [
-      /^(postgres|postgresql|postgis|cockroachdb|aurora-postgres|pg)$/,
+      /^(postgres|postgresql|postgis|cockroachdb|aurora-postgres|pgx|pg)$/,
       "postgres",
     ],
     [/^(mysql|mysql2|mariadb|aurora-mysql)$/, "mysql"],

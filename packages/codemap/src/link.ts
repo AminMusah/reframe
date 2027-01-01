@@ -1,5 +1,5 @@
-import type { Resolver } from "./resolve"
-import { MODULE, type FileFacts, type Import } from "./syntax/facts"
+import { spacePath, type Resolver } from "./resolve"
+import { emptyFacts, MODULE, type FileFacts, type Import } from "./syntax/facts"
 import {
   clip,
   show,
@@ -8,6 +8,7 @@ import {
   type Entry,
   type Member,
   type Shape,
+  type Type,
   type Value,
 } from "./syntax/value"
 
@@ -22,6 +23,9 @@ export type Origin = { module: string; path: string[] }
 
 /** A function of a library, how it was called, and where. */
 export type Mark = { origin: Origin; call: Call | null; file: string }
+
+/** A call to a library, and where it is. */
+export type Placed = { call: Call; file: string; origin: Origin }
 
 /** A value and the file whose names it uses. */
 export type Found = { value: Value; file: string }
@@ -44,9 +48,20 @@ export class Linker {
   private handed = new Map<string, Origin>()
 
   constructor(
-    private facts: ReadonlyMap<string, FileFacts>,
-    private resolver: Resolver
-  ) {}
+    files: ReadonlyMap<string, FileFacts>,
+    private resolver: Resolver,
+    /** Of several places a name can be from, one that a library claims. */
+    private claimed: (module: string) => boolean = () => false
+  ) {
+    const { all, spaces, forAll } = withSpaces(files)
+    this.facts = all
+    this.forAll = forAll
+    resolver.addSpaces(spaces)
+  }
+
+  private facts: ReadonlyMap<string, FileFacts>
+  /** Language → namespaces that each of its files uses. */
+  private forAll: ReadonlyMap<string, string[]>
 
   /* Code may lead back to itself: barrels that re-export each other, a schema
    * that contains itself. Every question is therefore asked once: while it is
@@ -138,7 +153,8 @@ export class Linker {
           }
           return []
         })
-        return inside.length ? inside : [{ value, file }]
+        if (inside.length) return inside
+        return this.inFull(value, file) ?? [{ value, file }]
       }
       case "call": {
         // `dated()`, where `const dated = () => ({ … })`, is what it gives.
@@ -177,8 +193,9 @@ export class Linker {
   }
 
   private originOf(value: Value, file: string): Origin | null {
-    if (value.is === "name" && value.local && !value.means) {
-      return this.handed.get(`${file}\0${value.name}`) ?? null
+    if (value.is === "name" && value.local) {
+      const known = value.means && this.origin(value.means, file)
+      return known ?? this.handed.get(`${file}\0${value.name}`) ?? null
     }
     if (value.is === "call") {
       const loaded = this.loaded(value, file)
@@ -323,6 +340,83 @@ export class Linker {
     )
   }
 
+  /** Something a library works out once about the whole project. */
+  about<T>(key: string, work: (link: Linker) => T): T {
+    return this.once<T>("about", key, null as T, () => work(this))
+  }
+
+  /** Every call to something from these modules. */
+  callsTo(modules: RegExp): Placed[] {
+    return this.about(`calls ${modules}`, () =>
+      [...this.facts].flatMap(([file, f]) =>
+        Object.values(f.decls).flatMap((d) =>
+          d.calls.flatMap((call) => {
+            const origin = this.origin(call.callee, file)
+            return origin && modules.test(origin.module)
+              ? [{ call, file, origin }]
+              : []
+          })
+        )
+      )
+    )
+  }
+
+  /** `: Base<Order>(options)` is written like a call, and is a class. */
+  private baseClass(base: Value, file: string) {
+    return (
+      this.classOf(base, file) ??
+      (base.is === "call" ? this.classOf(base.callee, file) : null)
+    )
+  }
+
+  /** The project's class behind a type: `List<Order>` is about Order. */
+  classOfType(type: Type | null, file: string) {
+    for (let t = type; t; t = t.of.at(-1) ?? null) {
+      const [first, ...rest] = [...(t.from ?? []), t.name]
+      const name = rest.reduce<Value>(
+        (of, name) => ({ is: "member", of, name }),
+        { is: "name", name: first }
+      )
+      const found = this.classOf(name, file)
+      if (found) return found
+    }
+    return null
+  }
+
+  /** The project's classes a class is built on, nearest first. */
+  parents(shape: Shape, file: string): { shape: Shape; file: string }[] {
+    return this.once<{ shape: Shape; file: string }[]>(
+      "parents",
+      shape,
+      [],
+      () =>
+        shape.bases.flatMap((b) => {
+          const up = this.baseClass(b, file)
+          return up ? [up, ...this.parents(up.shape, up.file)] : []
+        })
+    )
+  }
+
+  /** The other parts of a class that is written in several files. */
+  private twins(shape: Shape, file: string): { shape: Shape; file: string }[] {
+    const space = this.facts.get(file)?.space
+    if (!shape.partial || space === undefined) return []
+    const all = this.about("partial", () => {
+      const byName = new Map<string, { shape: Shape; file: string }[]>()
+      for (const [path, f] of this.facts) {
+        for (const v of Object.values(f.values)) {
+          if (v.is !== "class" || !v.shape.partial) continue
+          const key = `${f.space}.${v.shape.name}`
+          const list = byName.get(key) ?? []
+          byName.set(key, [...list, { shape: v.shape, file: path }])
+        }
+      }
+      return byName
+    })
+    const same = all.get(`${space}.${shape.name}`) ?? []
+    return same.filter((x) => x.shape !== shape)
+  }
+
   /** What a class has, its parents' part first, and whether any is lost. */
   members(
     shape: Shape,
@@ -333,7 +427,7 @@ export class Linker {
       let whole = true
       const found = new Map<string, Member & { file: string }>()
       for (const b of shape.bases) {
-        const parent = this.classOf(b, file)
+        const parent = this.baseClass(b, file)
         if (parent) {
           const up = this.members(parent.shape, parent.file)
           whole &&= up.whole
@@ -341,6 +435,11 @@ export class Linker {
         } else if (b.is !== "record" && !this.origin(b, file)) whole = false
       }
       for (const m of shape.members) found.set(m.name, { ...m, file })
+      for (const t of this.twins(shape, file)) {
+        for (const m of t.shape.members) {
+          if (!found.has(m.name)) found.set(m.name, { ...m, file: t.file })
+        }
+      }
       return { members: [...found.values()], whole }
     })
   }
@@ -445,7 +544,21 @@ export class Linker {
     if (root === "exports" && path[0]) return this.definition(f.path, path[0])
     if (Object.hasOwn(f.decls, root)) return [{ file: f.path, name: root }]
     const i = this.importOf(f, root)
-    if (!i || i.typeOnly) return []
+    if (!i) {
+      for (const [spec, name] of this.opened(f).map((s) => inSpace(s, root))) {
+        const to = this.resolver.resolve(spec, f.path)
+        const hit = to ? this.definition(to, name) : []
+        if (hit.length) return hit
+      }
+      for (let n = path.length; n && f.opens && !f.loose; n--) {
+        const spec = [root, ...path.slice(0, n - 1)].join(".")
+        const to = this.resolver.resolve(spec, f.path)
+        const hit = to ? this.definition(to, path[n - 1]) : []
+        if (hit.length) return hit
+      }
+      return []
+    }
+    if (i.typeOnly) return []
     const file = this.resolver.resolve(i.spec, f.path)
     if (!file) return []
     const name = i.name === "*" && path[0] ? path[0] : i.name
@@ -463,7 +576,8 @@ export class Linker {
     const own = (local: string): Target[] => {
       if (Object.hasOwn(f.decls, local)) return [{ file, name: local }]
       const i = this.importOf(f, local)
-      return i && !i.typeOnly ? from(i.spec, i.name) : []
+      if (i) return i.typeOnly ? [] : from(i.spec, i.name)
+      return this.opened(f).flatMap((spec) => from(spec, local))
     }
     const from = (spec: string, asked: string) => {
       const to = this.resolver.resolve(spec, file)
@@ -541,9 +655,53 @@ export class Linker {
       return this.values(f.values[name], file)
     }
     // `from x import *`
-    return f.reexports.some((r) => r.as === "*") && !f.whole
-      ? this.exported(name, file)
-      : []
+    if (f.reexports.some((r) => r.as === "*") && !f.whole) {
+      return this.exported(name, file)
+    }
+    return this.fromSpaces(f, name)
+  }
+
+  /** `shop.people.User`: written with its package, so nobody imported it. */
+  private inFull(value: Value, file: string): Found[] | null {
+    const f = this.facts.get(file)
+    const path = namesOf(value)
+    if (!f?.opens || f.loose || !path) return null
+    if (this.importOf(f, path[0]) || Object.hasOwn(f.values, path[0])) {
+      return null
+    }
+    const name = path.pop()!
+    const spec = path.join(".")
+    for (const open of ["", ...this.opened(f)]) {
+      const in_ = [open, spec].filter(Boolean).join(".")
+      const to = this.resolver.resolve(in_, file)
+      const hit = to ? this.exported(name, to) : []
+      if (hit.length) return hit
+    }
+    if (!this.claimed(spec)) return null
+    const of: Value = { is: "module", spec }
+    return [{ file, value: { is: "member", of, name } }]
+  }
+
+  private opened(f: FileFacts): string[] {
+    if (!f.opens) return []
+    return [...f.opens, ...(this.forAll.get(languageOf(f.path)) ?? [])]
+  }
+
+  /** A name nobody imported: from the same package, or one that is open. */
+  private fromSpaces(f: FileFacts, name: string): Found[] {
+    const beyond: string[] = []
+    for (const open of this.opened(f)) {
+      const [spec, last] = inSpace(open, name)
+      const to = this.resolver.resolve(spec, f.path)
+      const hit = to ? this.exported(last, to) : []
+      if (hit.length) return hit
+      if (!to && open) beyond.push(open)
+    }
+    if (f.loose) return [{ file: f.path, value: { is: "module", spec: name } }]
+    const spec = beyond.find(this.claimed) ?? beyond.find((s) => s !== f.space)
+    if (!spec || !/^[A-Z]/.test(name)) return []
+    const of: Value = { is: "module", spec }
+    return [{ file: f.path, value: { is: "member", of, name } }]
   }
 
   private exported(name: string, file: string): Found[] {
@@ -594,5 +752,54 @@ export class Linker {
     return name === "default"
       ? this.values(whole, file)
       : this.values({ is: "member", of: whole, name }, file)
+  }
+}
+
+/** `a.b.C` as its names, when it is nothing but names. */
+function namesOf(value: Value): string[] | null {
+  if (value.is === "name") return value.local ? null : [value.name]
+  const of = value.is === "member" ? namesOf(value.of) : null
+  return of && value.is === "member" ? [...of, value.name] : null
+}
+
+const languageOf = (path: string) => path.slice(path.lastIndexOf(".") + 1)
+
+/** `Admin::User`, asked in Shop, can be User in Shop::Admin. */
+function inSpace(space: string, name: string): [string, string] {
+  const at = name.lastIndexOf("::")
+  if (at < 0) return [space, name]
+  return [
+    [space, name.slice(0, at)].filter(Boolean).join("::"),
+    name.slice(at + 2),
+  ]
+}
+
+/**
+ * Where files share names through a package or a namespace, each of those
+ * becomes a file of its own here, which passes on what the real ones have. So
+ * everything that follows names through files follows them through packages.
+ */
+function withSpaces(files: ReadonlyMap<string, FileFacts>) {
+  const spaces = new Map<string, FileFacts>()
+  const forAll = new Map<string, string[]>()
+  for (const [path, f] of files) {
+    const lang = languageOf(path)
+    if (f.opensForAll) {
+      forAll.set(lang, [...(forAll.get(lang) ?? []), ...f.opensForAll])
+    }
+    if (f.space === undefined) continue
+    const key = spacePath(f.space, path)
+    const s = spaces.get(key) ?? emptyFacts(key, false)
+    spaces.set(key, s)
+    for (const name of Object.keys(f.exports)) {
+      if (Object.hasOwn(s.exports, name)) continue
+      s.exports[name] = name
+      s.imports[name] = { spec: path, name, typeOnly: false, line: 1 }
+    }
+  }
+  return {
+    all: spaces.size ? new Map([...files, ...spaces]) : files,
+    spaces: new Set(spaces.keys()),
+    forAll,
   }
 }

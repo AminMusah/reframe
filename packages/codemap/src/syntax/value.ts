@@ -28,7 +28,16 @@ export type Value =
   /** Something with no meaning here. It can be named in a gap, never ignored. */
   | { is: "opaque"; what: string }
 
-export type Call = { is: "call"; callee: Value; args: Value[]; line: number }
+export type Call = {
+  is: "call"
+  callee: Value
+  args: Value[]
+  line: number
+  /** `Set<Order>()`: what was filled in for its types. */
+  types?: Value[]
+  /** The function it is written in. */
+  by?: string
+}
 /** A class, and what is written on it: decorators, annotations, attributes. */
 export type Shape = {
   name: string
@@ -36,6 +45,10 @@ export type Shape = {
   bases: Value[]
   marks: Value[]
   members: Member[]
+  /** An enum or an interface: a class that holds no data of its own. */
+  kind?: "enum" | "interface"
+  /** Other files may hold more of it. */
+  partial?: true
 }
 export type Member = {
   name: string
@@ -43,9 +56,18 @@ export type Member = {
   type: Type | null
   marks: Value[]
   value: Value | null
+  /** Belongs to the class itself, or cannot be set: never a column. */
+  fixed?: true
+  /** There is only a method that gives it, no field. */
+  getter?: true
 }
 /** `Order[]` is a "[]" of Order; `Ref<Order>` is a Ref of Order. */
-export type Type = { name: string; of: Type[] }
+export type Type = {
+  name: string
+  of: Type[]
+  /** What it was written behind: `users` in `users.User`. */
+  from?: string[]
+}
 
 export function showType(t: Type | null): string {
   if (!t) return ""

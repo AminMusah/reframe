@@ -23,13 +23,22 @@ import type { Value } from "./value"
 
 export type { Node }
 
+/**
+ * What a name in a function is: a value, something of a type (`Order o`), or
+ * what a call hands to the function it was given (`table(t => t.text())`).
+ */
+export type Given =
+  { value: Node } | { made: Node } | { from: Node; made?: Node } | null
 /** The names of surrounding functions, and what each was given there. */
-export type Scope = readonly ReadonlyMap<string, Node | null>[]
+export type Names = ReadonlyMap<string, Given>
+export type Scope = readonly Names[]
 
 export type Reader = {
   read: (n: Node | null | undefined, scope: Scope) => Value
   /** Everything a declaration does, found in any part of it. */
   walk: (owner: string, n: Node | null, scope?: Scope) => void
+  /** Only that a declaration is there; what it does is walked elsewhere. */
+  note: (name: string, n: Node) => Decl
   facts: FileFacts
 }
 
@@ -46,7 +55,11 @@ export type Grammar = {
   /** Types and comments: nothing in them runs. */
   skip: RegExp
   /** The names a function brings into scope. */
-  scope: (n: Node) => ReadonlyMap<string, Node | null> | null
+  scope: (n: Node) => Names | null
+  /** `List<Order>` → [Order] */
+  typesOf?: (n: Node) => Node[]
+  /** The name of a function that has one. */
+  functionName?: (n: Node) => string | null
   /** Fills in imports, exports, declarations and values. */
   file: (root: Node, r: Reader) => void
   /** `os.environ["KEY"]` → KEY */
@@ -60,6 +73,9 @@ export { lineOf }
 
 export const kids = (n: Node | null | undefined): Node[] =>
   n ? n.namedChildren.filter((c): c is Node => !!c && !c.isExtra) : []
+
+export const child = (n: Node | null | undefined, field: string) =>
+  n?.childForFieldName(field) ?? null
 
 const require = createRequire(import.meta.url)
 const parsers = new Map<string, TreeParser>()
@@ -105,6 +121,14 @@ export function readTree(g: Grammar, path: string, text: string): FileFacts {
   const tree = parser.parse(text)!
   const facts = emptyFacts(path, tree.rootNode.hasError)
   const known = new Map<number, Value>()
+  /** Something of a type, as if it had just been made. */
+  const made = (type: Node, scope: Scope): Value => ({
+    is: "call",
+    callee: r.read(type, scope),
+    args: [],
+    types: g.typesOf?.(type).map((t) => r.read(t, scope)),
+    line: lineOf(type),
+  })
   const r: Reader = {
     facts,
     read: (n, scope) => {
@@ -112,31 +136,51 @@ export function readTree(g: Grammar, path: string, text: string): FileFacts {
       const old = known.get(n.id)
       if (old) return old
       const name =
-        g.names.test(n.type) && n.namedChildCount === 0 ? n.text : null
+        g.names.test(n.type) &&
+        (n.namedChildCount === 0 || n.type === "variable_name")
+          ? n.text
+          : null
       for (let i = scope.length - 1; name !== null && i >= 0; i--) {
         const was = scope[i].get(name)
         if (was === undefined) continue
         const v: Value = { is: "name", name, local: true }
         // Kept first, so that a name that leads to itself ends here.
         known.set(n.id, v)
-        if (was && was.id !== n.id) v.means = r.read(was, scope.slice(0, i + 1))
+        const around = scope.slice(0, i + 1)
+        if (was && "from" in was) {
+          const by = g.value(was.from, around, r)
+          // Without what it is handed: that is where this name comes from.
+          const type = was.made && made(was.made, around)
+          const options = [by, type].filter((x) => x?.is === "call")
+          if (options.length) v.means = { is: "either", options }
+        } else if (was && "made" in was) v.means = made(was.made, around)
+        else if (was && was.value.id !== n.id)
+          v.means = r.read(was.value, around)
         return v
       }
       const v = g.value(n, scope, r) ?? { is: "opaque", what: n.type }
       known.set(n.id, v)
       return v
     },
+    note: (name, n) => declIn(facts, name, lineOf(n)),
     walk: (name, n, scope = []) => {
-      if (n) visit(n, declIn(facts, name, lineOf(n)), scope, false)
+      if (n) visit(n, declIn(facts, name, lineOf(n)), scope, false, "")
     },
   }
-  const visit = (n: Node, owner: Decl, scope: Scope, called: boolean) => {
+  const visit = (
+    n: Node,
+    owner: Decl,
+    scope: Scope,
+    called: boolean,
+    by: string
+  ) => {
     if (g.skip.test(n.type)) return
     const line = lineOf(n)
     const names = g.scope(n)
     if (names) {
       scope = [...scope, names]
       called = false
+      by = g.functionName?.(n) ?? by
     }
     if (g.strings.test(n.type)) {
       const v = r.read(n, scope)
@@ -151,6 +195,8 @@ export function readTree(g: Grammar, path: string, text: string): FileFacts {
     const isCall = g.calls.test(n.type)
     if (isCall || g.names.test(n.type)) {
       const v = r.read(n, scope)
+      const asked = v.is === "call" ? v.callee : v
+      if (asked.is === "member") (owner.touches ??= new Set()).add(asked.name)
       const env = g.env(v)
       if (env !== null) {
         owner.env.push({ name: env, line })
@@ -158,6 +204,7 @@ export function readTree(g: Grammar, path: string, text: string): FileFacts {
       }
       const c = chain(v.is === "call" ? v.callee : v)
       if (v.is === "call") {
+        if (by) v.by = by
         noteCall(v, owner)
         const from = c && !c.root.local && facts.imports[c.root.name]
         if (from && g.requests.test(from.spec)) owner.requests = called = true
@@ -172,7 +219,7 @@ export function readTree(g: Grammar, path: string, text: string): FileFacts {
       const v = r.read(n, scope)
       if (v.is === "class") owner.classes.push(v.shape)
     }
-    for (const c of n.namedChildren) if (c) visit(c, owner, scope, called)
+    for (const c of n.namedChildren) if (c) visit(c, owner, scope, called, by)
   }
   g.file(tree.rootNode, r)
   declIn(facts, MODULE, 1)

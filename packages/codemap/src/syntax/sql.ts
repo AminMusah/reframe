@@ -1,17 +1,9 @@
-import type { Field } from "../types"
+import { Ledger, type LedgerTable } from "../ledger"
 
 /**
  * Just enough SQL to replay a migrations folder: tables and columns as they
  * stand after the last file. Anything else in the files is skipped.
  */
-export type SqlTable = {
-  name: string
-  fields: Field[]
-  refs: { field: string; table: string }[]
-  file: string
-  line: number
-}
-
 type Token = { text: string; line: number; quoted?: boolean }
 
 export function tokenize(sql: string, firstLine = 1): Token[] {
@@ -65,6 +57,9 @@ export function tokenize(sql: string, firstLine = 1): Token[] {
     } else if ((m = /^[A-Za-z_][\w$]*/.exec(rest))) {
       out.push({ text: m[0].toLowerCase(), line })
       i += m[0].length
+    } else if ((m = /^\d+(\.\d+)?/.exec(rest))) {
+      out.push({ text: m[0], line })
+      i += m[0].length
     } else {
       out.push({ text: sql[i], line })
       i++
@@ -101,12 +96,12 @@ const TYPE_ENDS = new Set([
 
 export function replay(
   files: { file: string; text: string; line?: number }[]
-): SqlTable[] {
-  const tables = new Map<string, SqlTable>()
+): LedgerTable[] {
+  const ledger = new Ledger()
   for (const { file, text, line } of files) {
-    for (const st of statements(tokenize(text, line))) apply(st, file, tables)
+    for (const st of statements(tokenize(text, line))) apply(st, file, ledger)
   }
-  return [...tables.values()]
+  return [...ledger.tables.values()]
 }
 
 function statements(tokens: Token[]): Token[][] {
@@ -118,7 +113,8 @@ function statements(tokens: Token[]): Token[][] {
   return out.filter((s) => s.length)
 }
 
-function apply(t: Token[], file: string, tables: Map<string, SqlTable>) {
+function apply(t: Token[], file: string, ledger: Ledger) {
+  const { tables } = ledger
   let i = 0
   const at = (...words: string[]) =>
     words.every((w, k) => t[i + k]?.text === w && !t[i + k].quoted)
@@ -144,16 +140,15 @@ function apply(t: Token[], file: string, tables: Map<string, SqlTable>) {
     const exists = t.slice(0, i).some((x) => x.text === "exists")
     const n = name()
     if (!n || (exists && tables.has(n))) return
-    const table: SqlTable = { name: n, fields: [], refs: [], file, line }
+    ledger.create(n, file, line)
     if (t[i]?.text === "(") {
-      for (const part of split(t, i + 1)) column(part, table)
+      for (const part of split(t, i + 1)) column(part, n, ledger)
     }
-    tables.set(n, table)
     return
   }
   if (eat("drop", "table")) {
     eat("if", "exists")
-    do tables.delete(name())
+    do ledger.drop(name())
     while (eat(","))
     return
   }
@@ -161,44 +156,33 @@ function apply(t: Token[], file: string, tables: Map<string, SqlTable>) {
   eat("if", "exists")
   eat("only")
   const n = name()
-  const table = tables.get(n)
-  if (!table) return
+  if (!tables.has(n)) return
   for (const part of split(t, i)) {
     i = t.indexOf(part[0])
     if (eat("rename", "to")) {
-      tables.delete(n)
-      table.name = name()
-      tables.set(table.name, table)
-      for (const other of tables.values()) {
-        for (const r of other.refs) if (r.table === n) r.table = table.name
-      }
+      ledger.rename(n, name())
     } else if (eat("rename")) {
       eat("column")
       const from = name()
       if (!eat("to")) continue
-      const to = name()
-      for (const f of table.fields) if (f.name === from) f.name = to
-      for (const r of table.refs) if (r.field === from) r.field = to
+      ledger.renameColumn(n, from, name())
     } else if (eat("add")) {
       const explicit = eat("column")
       eat("if", "not", "exists")
       const rest = part.slice(part.indexOf(t[i]))
-      if (explicit || !NOT_COLUMNS.has(rest[0]?.text)) column(rest, table)
-      else foreign(rest, table)
+      if (explicit || !NOT_COLUMNS.has(rest[0]?.text)) column(rest, n, ledger)
+      else foreign(rest, n, ledger)
     } else if (eat("drop")) {
       if (at("constraint")) continue
       eat("column")
       eat("if", "exists")
-      const c = name()
-      table.fields = table.fields.filter((f) => f.name !== c)
-      table.refs = table.refs.filter((r) => r.field !== c)
+      ledger.dropColumn(n, name())
     } else if (eat("alter")) {
       eat("column")
       const c = name()
       eat("set", "data")
       if (!eat("type")) continue
-      const f = table.fields.find((x) => x.name === c)
-      if (f) f.type = typeText(part.slice(part.indexOf(t[i])))
+      ledger.retype(n, c, typeText(part.slice(part.indexOf(t[i]))))
     }
   }
 }
@@ -230,24 +214,22 @@ function typeText(t: Token[]): string {
   return out
 }
 
-function column(t: Token[], table: SqlTable) {
+function column(t: Token[], table: string, ledger: Ledger) {
   if (!t[0]) return
-  if (!t[0].quoted && NOT_COLUMNS.has(t[0].text)) return foreign(t, table)
-  const name = t[0].text
-  if (table.fields.some((f) => f.name === name)) return
-  table.fields.push({ name, type: typeText(t.slice(1)) })
-  const target = referenced(t)
-  if (target) table.refs.push({ field: name, table: target })
+  if (!t[0].quoted && NOT_COLUMNS.has(t[0].text)) {
+    return foreign(t, table, ledger)
+  }
+  ledger.column(table, t[0].text, typeText(t.slice(1)), referenced(t))
 }
 
-function foreign(t: Token[], table: SqlTable) {
+function foreign(t: Token[], table: string, ledger: Ledger) {
   const k = t.findIndex((x) => x.text === "foreign" && !x.quoted)
   const target = referenced(t)
   if (k < 0 || !target) return
   const open = t.findIndex((x, i) => i > k && x.text === "(")
   const close = t.findIndex((x, i) => i > open && x.text === ")")
   const cols = t.slice(open + 1, close).filter((x) => x.text !== ",")
-  table.refs.push({ field: cols.map((c) => c.text).join(", "), table: target })
+  ledger.ref(table, cols.map((c) => c.text).join(", "), target)
 }
 
 function referenced(t: Token[]): string | null {
