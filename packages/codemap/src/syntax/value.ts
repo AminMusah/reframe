@@ -5,6 +5,8 @@
  */
 export type Value =
   | { is: "text"; text: string }
+  /** `${host}/v1`: text made of other values. */
+  | { is: "joined"; parts: Value[] }
   /** A number, a boolean, a pattern: shown, never followed. */
   | { is: "literal"; text: string }
   /** `local` names belong to a surrounding function, not to the file. */
@@ -29,6 +31,8 @@ export function show(v: Value): string {
   switch (v.is) {
     case "text":
       return JSON.stringify(v.text)
+    case "joined":
+      return v.parts.map(show).join(" + ")
     case "literal":
       return v.text
     case "name":
@@ -74,6 +78,9 @@ export function* within(v: Value): Generator<Value> {
     case "record":
       for (const e of v.entries) yield* within(e.value)
       for (const s of v.spreads) yield* within(s)
+      break
+    case "joined":
+      for (const p of v.parts) yield* within(p)
       break
     case "list":
       for (const i of v.items) yield* within(i)

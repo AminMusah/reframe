@@ -1,8 +1,8 @@
 {
   "mongoose-commonjs": {
     "found": {
-      "Token (documents)": 0,
-      "User (documents)": 0
+      "Token (documents)": 5,
+      "User (documents)": 5
     },
     "missed": [],
     "silent": [],

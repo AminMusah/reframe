@@ -4,8 +4,8 @@ import { scan } from "../src"
 
 /**
  * One collection, written the ways people write it. The map must be the same
- * for all of them. Those in STILL_MISSED are known gaps: the test for one
- * fails as soon as it is read correctly, so the list can only get shorter.
+ * for all of them. How a library is imported is covered for every library in
+ * libraries.test.ts; this is about how the code around it is arranged.
  */
 const FIELDS = "{ total: { type: Number }, name: String }"
 const ESM = `import mongoose from "mongoose"\n`
@@ -37,14 +37,6 @@ module.exports = model("Order", new Schema(${FIELDS}))`,
 module.exports = Order`,
   "exports.name": `${CJS}exports.Order = mongoose.model("Order", new mongoose.Schema(${FIELDS}))`,
 }
-
-const STILL_MISSED = new Set([
-  "without new",
-  "renamed imports",
-  "whole-module import",
-  "fields in a variable",
-  "module.exports of a variable",
-])
 
 function collection(source: string) {
   const common = /exports/.test(source)
@@ -78,8 +70,7 @@ function collection(source: string) {
 
 describe("one collection, many spellings", () => {
   for (const [name, source] of Object.entries(SPELLINGS)) {
-    const check = STILL_MISSED.has(name) ? test.fails : test
-    check(name, () => {
+    test(name, () => {
       expect(collection(source)).toEqual({
         used: true,
         tables: [["Order", ["total", "name"]]],

@@ -52,9 +52,7 @@ const now = Object.fromEntries(PROJECTS.map((p) => [p.name, grades[p.name]]))
 const found = (g: Grade) => Object.keys(g.found).length
 const asked = (g: Grade) => found(g) + g.missed.length
 const withFields = (g: Grade) => Object.values(g.found).filter(Boolean).length
-const before: Record<string, Grade> = existsSync(SCORES)
-  ? JSON.parse(readFileSync(SCORES, "utf8"))
-  : {}
+const before: Record<string, Grade> = JSON.parse(readFileSync(SCORES, "utf8"))
 
 for (const [name, g] of Object.entries(now)) {
   const invented = g.invented.length ? `, ${g.invented.length} invented` : ""

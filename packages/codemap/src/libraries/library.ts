@@ -32,5 +32,10 @@ export type Library = {
   /** Which database the tables are in; "sql" when the connection decides. */
   database: keyof typeof DATABASES | "sql"
   declares: (o: Origin) => boolean
+  /**
+   * Things that only matter as part of a table. One that no table turned out
+   * to use is reported, in these words.
+   */
+  parts?: { is: (o: Origin) => boolean; called: string }
   read: (call: Call, file: string, link: Linker) => (TableClaim | Unreadable)[]
 }

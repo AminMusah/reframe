@@ -2,7 +2,8 @@ import type { Linker } from "../link"
 import { clip, show, type Value } from "../syntax/value"
 import type { Library, Ref } from "./library"
 
-const isSchema = (path: string[]) => path.at(-1) === "Schema"
+const isSchema = (path: string[]) =>
+  path.length <= 2 && path.at(-1) === "Schema"
 
 /** `{ type: [String], ref: "User" }`, `[String]` or `String`. */
 function field(value: Value, file: string, link: Linker) {
@@ -12,12 +13,18 @@ function field(value: Value, file: string, link: Linker) {
   const type = options.find((e) => e.key === "type")?.value
   const many = !!list || type?.is === "list"
   const shown = type?.is === "list" ? type.items[0] : (type ?? inner)
+  // A schema inside a schema belongs to this table.
+  const nested = [inner, type, shown].some(
+    (v) => v && link.madeBy(v, file, (o) => isSchema(o.path))
+  )
   // `mongoose.Schema.Types.ObjectId` says no more than its last word.
   const word = !shown
     ? ""
-    : shown.is === "member"
-      ? shown.name
-      : clip(show(shown))
+    : nested
+      ? "object"
+      : shown.is === "member"
+        ? shown.name
+        : clip(show(shown))
   const held = type?.is === "list" ? type.items[0] : null
   const ref = [...options, ...(held?.is === "record" ? held.entries : [])].find(
     (e) => e.key === "ref"
@@ -35,6 +42,10 @@ export const mongoose: Library = {
   // `mongoose.model`, `connection.model`; not `model("X").findOne`.
   declares: (o) =>
     o.path.at(-1) === "model" && !o.path.some((p) => p === "model()"),
+  parts: {
+    is: (o) => isSchema(o.path),
+    called: "a schema that no model was found for",
+  },
   read: (call, file, link) => {
     // `mongoose.model("Order")` asks for a model that is declared elsewhere.
     if (call.args.length < 2) return []

@@ -1,5 +1,5 @@
 import type { Resolver } from "./resolve"
-import type { FileFacts } from "./syntax/javascript"
+import { MODULE, type FileFacts } from "./syntax/javascript"
 import type { Call, Entry, Value } from "./syntax/value"
 
 /**
@@ -14,9 +14,15 @@ export type Origin = { module: string; path: string[] }
 /** A value and the file whose names it uses. */
 export type Found = { value: Value; file: string }
 
+/** A declaration of the project: a file and a name in it. */
+export type Target = { file: string; name: string }
+
 const DEEP = 24
 
 export class Linker {
+  /** Calls that somebody followed a value to, so none is left unexplained. */
+  readonly reached = new Set<Call>()
+
   constructor(
     private facts: ReadonlyMap<string, FileFacts>,
     private resolver: Resolver
@@ -125,6 +131,10 @@ export class Linker {
     if (!value) return null
     for (const f of this.values(value, file)) {
       if (f.value.is === "text") return f.value.text
+      if (f.value.is === "joined") {
+        const parts = f.value.parts.map((p) => this.text(p, f.file))
+        if (!parts.includes(null)) return parts.join("")
+      }
     }
     return null
   }
@@ -143,12 +153,86 @@ export class Linker {
       for (let v: Value = f.value; v.is === "call" || v.is === "member";) {
         if (v.is === "call") {
           const o = this.origin(v.callee, f.file)
-          if (o && is(o)) return { call: v, file: f.file }
+          if (o && is(o)) {
+            this.reached.add(v)
+            return { call: v, file: f.file }
+          }
           v = v.callee
         } else v = v.of
       }
     }
     return null
+  }
+
+  /** The project declarations a reference in a file leads to. */
+  targets(f: FileFacts, root: string, path: string[]): Target[] {
+    if (root === "exports" && path[0]) return this.definition(f.path, path[0])
+    if (Object.hasOwn(f.decls, root)) return [{ file: f.path, name: root }]
+    const i = Object.hasOwn(f.imports, root) ? f.imports[root] : null
+    if (!i || i.typeOnly) return []
+    const file = this.resolver.resolve(i.spec, f.path)
+    if (!file) return []
+    const name = i.name === "*" && path[0] ? path[0] : i.name
+    const found = this.definition(file, name)
+    // A library passed straight on: the file that sets it up still runs.
+    return found.length ? found : [{ file, name: MODULE }]
+  }
+
+  /** Through re-exports to the files that really define a name. */
+  definition(file: string, name: string, seen = new Set<string>()): Target[] {
+    const key = `${file}\0${name}`
+    const f = this.facts.get(file)
+    if (!f || seen.has(key)) return []
+    seen.add(key)
+    const own = (local: string): Target[] => {
+      if (Object.hasOwn(f.decls, local)) return [{ file, name: local }]
+      const i = Object.hasOwn(f.imports, local) ? f.imports[local] : null
+      return i && !i.typeOnly ? from(i.spec, i.name) : []
+    }
+    const from = (spec: string, asked: string) => {
+      const to = this.resolver.resolve(spec, file)
+      return to ? this.definition(to, asked, seen) : []
+    }
+    if (name === "*") {
+      return [
+        ...Object.values(f.exports).flatMap(own),
+        ...f.reexports.flatMap((r) => from(r.spec, r.name)),
+      ]
+    }
+    if (Object.hasOwn(f.exports, name)) return own(f.exports[name])
+    const exact = f.reexports.find((r) => r.as === name)
+    if (exact) return from(exact.spec, exact.name)
+    for (const r of f.reexports) {
+      const hit = r.as === "*" ? from(r.spec, name) : []
+      if (hit.length) return hit
+    }
+    // `const Order = require("./order")`: `Order.find` is a member of the whole.
+    return f.whole ? own(f.whole) : []
+  }
+
+  /**
+   * Whether a file has anything by this name. "outside" when it passes on a
+   * library's export, where the name cannot be checked.
+   */
+  offers(
+    file: string,
+    name: string,
+    seen = new Set<string>()
+  ): "yes" | "outside" | "no" {
+    const f = this.facts.get(file)
+    if (!f || seen.has(file)) return "no"
+    seen.add(file)
+    if (name === "*" || f.whole || Object.hasOwn(f.exports, name)) return "yes"
+    let out: "outside" | "no" = "no"
+    for (const r of f.reexports) {
+      if (r.as === name) return "yes"
+      if (r.as !== "*") continue
+      const to = this.resolver.resolve(r.spec, file)
+      const there = to ? this.offers(to, name, seen) : "outside"
+      if (there === "yes") return "yes"
+      if (there === "outside") out = "outside"
+    }
+    return out
   }
 
   private named(name: string, file: string, depth: number): Found[] {
@@ -201,6 +285,14 @@ export class Linker {
           },
         ]
       }
+    }
+    // `export * from "mongoose"`: what is not found here may be in there.
+    const beyond = f.reexports.find(
+      (r) => r.as === "*" && !this.resolver.resolve(r.spec, file)
+    )
+    if (beyond && name !== "default") {
+      const of: Value = { is: "module", spec: beyond.spec }
+      return [{ file, value: { is: "member", of, name } }]
     }
     // `import x from "./common"`, where the file fills in `exports.a`.
     if (!f.whole)

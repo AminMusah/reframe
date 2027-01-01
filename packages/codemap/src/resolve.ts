@@ -1,7 +1,6 @@
 import { posix } from "node:path"
 
 import { parseJson as json } from "./syntax/json"
-import type { FileFacts } from "./syntax/javascript"
 
 export type Files = ReadonlyMap<string, string>
 
@@ -90,7 +89,12 @@ export function toSource(files: Files, path: string): string | null {
   return null
 }
 
-type Paths = { base: string; paths: Record<string, string[]> }
+type Paths = {
+  base: string
+  paths: Record<string, string[]>
+  /** `baseUrl` was written down, not assumed. */
+  named: boolean
+}
 
 export class Resolver {
   private configs = new Map<string, Paths | null>()
@@ -109,9 +113,44 @@ export class Resolver {
     return hit
   }
 
+  /** A file that is not part of the map must not be an answer either. */
+  keepOnly(kept: (path: string) => boolean) {
+    for (const [k, v] of this.cache) if (v && !kept(v)) this.cache.delete(k)
+    this.kept = kept
+  }
+  private kept: (path: string) => boolean = () => true
+
   private find(spec: string, dir: string): string | null {
+    const hit = this.search(spec.replace(/\?.*$/, ""), dir)
+    return hit && this.kept(hit) ? hit : null
+  }
+
+  /** Where in the project a path would be, whether or not it is code. */
+  places(spec: string, from: string): string[] {
+    const dir = posix.dirname(from)
+    if (spec.startsWith(".")) return [posix.join(dir, spec)]
+    const cfg = this.config(dir)
+    if (!cfg) return []
+    const out = cfg.named ? [posix.join(cfg.base, spec)] : []
+    for (const [pattern, to] of Object.entries(cfg.paths)) {
+      const [pre, post = ""] = pattern.split("*")
+      if (!pattern.includes("*") || !spec.startsWith(pre)) continue
+      const mid = spec.slice(pre.length, spec.length - post.length)
+      out.push(...to.map((t) => posix.join(cfg.base, t.replace("*", mid))))
+    }
+    return out
+  }
+
+  private search(spec: string, dir: string): string | null {
     if (spec.startsWith(".")) {
-      return toSource(this.files, posix.join(dir, spec))
+      const at = posix.join(dir, spec)
+      const own = json(this.files.get(posix.join(at, "package.json")))?.main
+      return (
+        toSource(this.files, at) ??
+        (typeof own === "string"
+          ? toSource(this.files, posix.join(at, own))
+          : null)
+      )
     }
     const cfg = this.config(dir)
     for (const [pattern, to] of Object.entries(cfg?.paths ?? {})) {
@@ -131,6 +170,9 @@ export class Resolver {
         if (hit) return hit
       }
     }
+    // `baseUrl` alone makes every folder under it importable by name.
+    const under = cfg?.named && toSource(this.files, posix.join(cfg.base, spec))
+    if (under) return under
     for (const p of this.packages) {
       if (spec !== p.name && !spec.startsWith(`${p.name}/`)) continue
       const sub = spec === p.name ? "." : `.${spec.slice(p.name.length)}`
@@ -183,8 +225,13 @@ export class Resolver {
       baseUrl?: string
       paths?: Record<string, string[]>
     }
-    if (o.paths)
-      return { base: posix.join(dir, o.baseUrl ?? "."), paths: o.paths }
+    if (o.paths || o.baseUrl) {
+      return {
+        base: posix.join(dir, o.baseUrl ?? "."),
+        paths: o.paths ?? {},
+        named: !!o.baseUrl,
+      }
+    }
     for (const e of [c.extends].flat()) {
       if (typeof e !== "string" || !e.startsWith(".")) continue
       const p = posix.join(dir, e)
@@ -196,88 +243,4 @@ export class Resolver {
     }
     return null
   }
-}
-
-export type Target = { file: string; name: string }
-
-/** Follow re-exports to the files that really define a name. */
-export function definition(
-  facts: ReadonlyMap<string, FileFacts>,
-  resolver: Resolver,
-  file: string,
-  name: string,
-  seen = new Set<string>()
-): Target[] {
-  const key = `${file}\0${name}`
-  if (seen.has(key)) return []
-  seen.add(key)
-  const f = facts.get(file)
-  if (!f) return []
-  if (name === "*") {
-    const own = Object.values(f.exports).flatMap((local) =>
-      local_(facts, resolver, f, local, seen)
-    )
-    const passed = f.reexports.flatMap((r) => {
-      const t = resolver.resolve(r.spec, file)
-      return t ? definition(facts, resolver, t, r.name, seen) : []
-    })
-    return [...own, ...passed]
-  }
-  if (Object.hasOwn(f.exports, name)) {
-    return local_(facts, resolver, f, f.exports[name], seen)
-  }
-  for (const r of f.reexports) {
-    if (r.as !== name) continue
-    const t = resolver.resolve(r.spec, file)
-    return t ? definition(facts, resolver, t, r.name, seen) : []
-  }
-  for (const r of f.reexports) {
-    if (r.as !== "*") continue
-    const t = resolver.resolve(r.spec, file)
-    const hit = t ? definition(facts, resolver, t, name, seen) : []
-    if (hit.length) return hit
-  }
-  // `const Order = require("./order")`: `Order.find` is a member of the whole.
-  return f.whole ? local_(facts, resolver, f, f.whole, seen) : []
-}
-
-/**
- * Whether a file has anything by this name. "outside" when it passes on a
- * library's export, where the name cannot be checked.
- */
-export function offers(
-  facts: ReadonlyMap<string, FileFacts>,
-  resolver: Resolver,
-  file: string,
-  name: string,
-  seen = new Set<string>()
-): "yes" | "outside" | "no" {
-  const f = facts.get(file)
-  if (!f || seen.has(file)) return "no"
-  seen.add(file)
-  if (name === "*" || f.whole || Object.hasOwn(f.exports, name)) return "yes"
-  let out: "outside" | "no" = "no"
-  for (const r of f.reexports) {
-    if (r.as === name) return "yes"
-    if (r.as !== "*") continue
-    const t = resolver.resolve(r.spec, file)
-    const there = t ? offers(facts, resolver, t, name, seen) : "outside"
-    if (there === "yes") return "yes"
-    if (there === "outside") out = "outside"
-  }
-  return out
-}
-
-function local_(
-  facts: ReadonlyMap<string, FileFacts>,
-  resolver: Resolver,
-  f: FileFacts,
-  local: string,
-  seen: Set<string>
-): Target[] {
-  if (Object.hasOwn(f.decls, local)) return [{ file: f.path, name: local }]
-  const i = Object.hasOwn(f.imports, local) ? f.imports[local] : null
-  if (!i || i.typeOnly) return []
-  const t = resolver.resolve(i.spec, f.path)
-  return t ? definition(facts, resolver, t, i.name, seen) : []
 }
