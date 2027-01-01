@@ -3,6 +3,7 @@
   "version": "0.0.1",
   "type": "module",
   "private": true,
+  "packageManager": "pnpm@10.17.1",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -11,6 +12,8 @@
     "format": "prettier --write \"**/*.{ts,tsx}\"",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "corpus": "tsx packages/codemap/corpus/run.ts",
+    "check": "pnpm typecheck && pnpm lint --max-warnings 0 && pnpm test && pnpm corpus",
     "test:watch": "vitest",
     "dump-graph": "tsx scripts/dump-graph.ts",
     "convex": "convex dev",

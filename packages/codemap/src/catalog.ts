@@ -79,10 +79,13 @@ const PACKAGES: Record<string, ServiceInfo> = {
   inngest: s("inngest", "Inngest", "jobs"),
   "@trigger.dev/sdk": s("trigger", "Trigger.dev", "jobs"),
   "firebase-admin": s("firebase", "Firebase", "backend"),
+  firebase: s("firebase", "Firebase", "backend"),
   "@notionhq/client": s("notion", "Notion", "developer"),
   "@linear/sdk": s("linear", "Linear", "developer"),
   plaid: s("plaid", "Plaid", "payments"),
   "livekit-server-sdk": s("livekit", "LiveKit", "messaging"),
+  "livekit-client": s("livekit", "LiveKit", "messaging"),
+  "@livekit/components-react": s("livekit", "LiveKit", "messaging"),
 }
 
 /** Not providers, though they share the scope. */

@@ -302,3 +302,97 @@ test("environment files are never read", () => {
     expect(isRelevant(p)).toBe(false)
   }
 })
+
+test("a service's browser package counts as much as its server one", () => {
+  const m = map({
+    "package.json": pkg(
+      "web",
+      ["vite", "react", "firebase", "livekit-client"],
+      {
+        dev: "vite",
+      }
+    ),
+    "src/main.jsx": `import firebase from "firebase/compat/app"
+import { Room } from "livekit-client"
+firebase.initializeApp({})
+new Room()`,
+  })
+  const uses = m.edges.filter((e) => e.kind === "uses").map((e) => e.to)
+  expect(uses.sort()).toEqual(["service:firebase", "service:livekit"])
+})
+
+test("a file that sets up a library and passes it on is part of the app", () => {
+  const m = map({
+    "package.json": pkg("web", ["vite", "react", "firebase"], { dev: "vite" }),
+    "src/main.jsx": `import fb from "./fb"\nfb.storage().ref("x")`,
+    "src/fb.js": `import firebase from "firebase/compat/app"
+if (!firebase.apps.length) firebase.initializeApp({})
+export default firebase`,
+  })
+  expect(m.nodes.find((n) => n.id === "service:firebase")?.unused).toBeFalsy()
+})
+
+describe("older Node code: require and module.exports", () => {
+  const shop = {
+    "package.json": pkg("shop", ["express", "mongoose", "livekit-server-sdk"], {
+      start: "node ./api/server.js",
+    }),
+    "api/server.js": `const express = require("express")
+const orders = require("../routes/orders")
+require("../db/connect")
+const app = express()
+app.use("/api", orders)`,
+    "db/connect.js": `const mongoose = require("mongoose")
+mongoose.connect(process.env.DB)`,
+    "routes/orders.js": `const router = require("express").Router()
+const { list } = require("../controllers/orders")
+const calls = require("../controllers/calls")
+router.get("/orders", list)
+router.get("/call", calls.token)
+module.exports = router`,
+    "controllers/orders.js": `const Order = require("../model/Order")
+const list = async (req, res) => res.json(await Order.find({}))
+module.exports = { list }`,
+    "controllers/calls.js": `const { AccessToken } = require("livekit-server-sdk")
+exports.token = () => new AccessToken("a", "b")`,
+    "model/Order.js": `const mongoose = require("mongoose")
+const schema = new mongoose.Schema({
+  total: { type: Number },
+  lines: [{ type: mongoose.Schema.Types.ObjectId, ref: "Line" }],
+})
+module.exports = mongoose.model("Order", schema)`,
+    "model/Line.js": `const { Schema, model, models } = require("mongoose")
+module.exports = models.Line || model("Line", new Schema({ sku: String }))`,
+  }
+
+  test("is followed from the entry point to the data and services", () => {
+    const m = map(shop)
+    const uses = m.edges.filter((e) => e.kind === "uses").map((e) => e.to)
+    expect(uses.sort()).toEqual(["database:mongodb", "service:livekit"])
+    expect(m.nodes.filter((n) => n.unused)).toEqual([])
+  })
+
+  test("collections, their fields, links and users are found", () => {
+    const m = map(shop)
+    const tables = m.nodes.filter((n) => n.kind === "table")
+    expect(tables.map((t) => t.name)).toEqual(["Line", "Order"])
+    expect(tables[1].fields).toEqual([
+      { name: "total", type: "Number" },
+      { name: "lines", type: "ObjectId[]" },
+    ])
+    const has = (kind: string, from: string, to: string) =>
+      m.edges.some((e) => e.kind === kind && e.from === from && e.to === to)
+    expect(has("ref", "table:mongodb/Order", "table:mongodb/Line")).toBe(true)
+    expect(
+      has("code", "file:controllers/orders.js", "table:mongodb/Order")
+    ).toBe(true)
+  })
+
+  test("a file nobody requires still counts as unused", () => {
+    const m = map({
+      ...shop,
+      "routes/orders.js": shop["routes/orders.js"].replace(/.*calls.*\n/g, ""),
+    })
+    expect(m.nodes.find((n) => n.id === "service:livekit")?.unused).toBe(true)
+  })
+})

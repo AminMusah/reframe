@@ -1,0 +1,228 @@
+{
+  "mongoose-commonjs": {
+    "found": {
+      "Token (documents)": 0,
+      "User (documents)": 0
+    },
+    "missed": [],
+    "invented": []
+  },
+  "prisma-next": {
+    "found": {
+      "accounts": 14,
+      "sessions": 4,
+      "users": 11,
+      "verification_tokens": 3,
+      "posts": 7
+    },
+    "missed": [],
+    "invented": []
+  },
+  "drizzle-next": {
+    "found": {
+      "User": 9,
+      "Chat": 5,
+      "Message_v2|message": 6,
+      "Vote_v2|vote": 3,
+      "Document": 6,
+      "Suggestion": 9,
+      "Stream": 3
+    },
+    "missed": [],
+    "invented": []
+  },
+  "typeorm-nest": {
+    "found": {},
+    "missed": [
+      "article",
+      "comment",
+      "follows",
+      "tag",
+      "user"
+    ],
+    "invented": []
+  },
+  "sequelize": {
+    "found": {},
+    "missed": [
+      "instrument",
+      "orchestra",
+      "user"
+    ],
+    "invented": []
+  },
+  "django": {
+    "found": {},
+    "missed": [
+      "Article|articles_article",
+      "Comment|articles_comment",
+      "Tag|articles_tag",
+      "User|authentication_user",
+      "Profile|profiles_profile"
+    ],
+    "invented": []
+  },
+  "fastapi-sqlmodel": {
+    "found": {},
+    "missed": [
+      "User",
+      "Item"
+    ],
+    "invented": []
+  },
+  "go-gorm": {
+    "found": {},
+    "missed": [
+      "ArticleModel",
+      "TagModel",
+      "FavoriteModel",
+      "ArticleUserModel",
+      "CommentModel",
+      "UserModel",
+      "FollowModel"
+    ],
+    "invented": []
+  },
+  "rails": {
+    "found": {},
+    "missed": [
+      "articles",
+      "comments",
+      "favorites",
+      "follows",
+      "taggings",
+      "tags",
+      "users"
+    ],
+    "invented": []
+  },
+  "laravel": {
+    "found": {},
+    "missed": [
+      "users",
+      "articles",
+      "comments",
+      "tags",
+      "article_tag",
+      "favorites",
+      "follows"
+    ],
+    "invented": []
+  },
+  "spring-jpa": {
+    "found": {},
+    "missed": [
+      "owners",
+      "pets",
+      "types|PetType",
+      "visits",
+      "specialties",
+      "vets"
+    ],
+    "invented": []
+  },
+  "dotnet-ef": {
+    "found": {},
+    "missed": [
+      "Articles",
+      "Comments",
+      "Persons",
+      "Tags",
+      "ArticleTags",
+      "ArticleFavorites",
+      "FollowedPeople"
+    ],
+    "invented": []
+  },
+  "rust-sqlx": {
+    "found": {},
+    "missed": [
+      "user",
+      "follow",
+      "article",
+      "article_favorite",
+      "article_comment"
+    ],
+    "invented": []
+  },
+  "django-auth": {
+    "found": {},
+    "missed": [
+      "CustomUser|accounts_customuser"
+    ],
+    "invented": []
+  },
+  "dotnet-clean": {
+    "found": {},
+    "missed": [
+      "TodoLists",
+      "TodoItems"
+    ],
+    "invented": []
+  },
+  "flask-sqlalchemy": {
+    "found": {},
+    "missed": [
+      "favoritor_assoc",
+      "tag_assoc",
+      "Tags",
+      "Comment",
+      "Article",
+      "followers_assoc",
+      "UserProfile",
+      "User"
+    ],
+    "invented": []
+  },
+  "prisma-express": {
+    "found": {
+      "Article": 8,
+      "Comment": 6,
+      "Tag": 2,
+      "User": 7
+    },
+    "missed": [],
+    "invented": []
+  },
+  "spring-mybatis": {
+    "found": {},
+    "missed": [
+      "users",
+      "articles",
+      "article_favorites",
+      "follows",
+      "tags",
+      "article_tags",
+      "comments"
+    ],
+    "invented": []
+  },
+  "nest-two-stores": {
+    "found": {},
+    "missed": [
+      "role",
+      "status",
+      "file",
+      "user",
+      "session",
+      "FileSchemaClass|files (documents)",
+      "SessionSchemaClass|sessions (documents)",
+      "UserSchemaClass|users (documents)"
+    ],
+    "invented": []
+  },
+  "spring-rest": {
+    "found": {},
+    "missed": [
+      "owners",
+      "pets",
+      "types|PetType",
+      "visits",
+      "specialties",
+      "vets",
+      "users",
+      "roles"
+    ],
+    "invented": []
+  }
+}

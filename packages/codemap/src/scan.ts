@@ -654,6 +654,7 @@ class Assembly {
 
   private addOrmTables() {
     const drizzle = new Map<string, string>()
+    const models = new Map<string, string>()
     const later: (() => void)[] = []
     for (const [p, f] of this.facts) {
       for (const t of f.tables) {
@@ -667,6 +668,7 @@ class Assembly {
         if (!db) continue
         const e = { file: p, line: t.line }
         const id = this.addTable(db, t.name, e, t.fields)
+        if (t.local) models.set(`${p}\0${t.local}`, id)
         if (t.source === "drizzle") {
           this.codeTables = true
           drizzle.set(t.local, id)
@@ -682,6 +684,18 @@ class Assembly {
       }
     }
     later.forEach((fn) => fn())
+    if (!models.size) return
+    for (const [p, f] of this.facts) {
+      for (const [name, d] of Object.entries(f.decls)) {
+        if (models.has(`${p}\0${name}`)) continue
+        for (const r of d.refs) {
+          for (const t of this.follow1(f, r.root, r.path)) {
+            const id = models.get(`${t.file}\0${t.name}`)
+            if (id) this.use(p, name, id, r.line)
+          }
+        }
+      }
+    }
   }
 
   /** Prisma's own schema names the database and every table. */
@@ -872,13 +886,18 @@ class Assembly {
 
   /** The project declarations a reference in a file leads to. */
   private follow1(f: FileFacts, root: string, path: string[]): Target[] {
+    if (root === "exports" && path[0]) {
+      return definition(this.facts, this.resolver, f.path, path[0])
+    }
     if (Object.hasOwn(f.decls, root)) return [{ file: f.path, name: root }]
     const i = Object.hasOwn(f.imports, root) ? f.imports[root] : null
     if (!i || i.typeOnly) return []
     const file = this.resolver.resolve(i.spec, f.path)
     if (!file) return []
     const name = i.name === "*" && path[0] ? path[0] : i.name
-    return definition(this.facts, this.resolver, file, name)
+    const found = definition(this.facts, this.resolver, file, name)
+    // A library passed straight on: the file that sets it up still runs.
+    return found.length ? found : [{ file, name: MODULE }]
   }
 
   /** `api.projects.get` → the function in the Convex folder. */
