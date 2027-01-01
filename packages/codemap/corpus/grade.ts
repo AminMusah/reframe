@@ -2,9 +2,8 @@ import type { ArchMap } from "../src"
 import type { Truth } from "./projects"
 
 export type Grade = {
-  tables: number
-  found: number
-  withFields: number
+  /** Table → how many fields it is drawn with. */
+  found: Record<string, number>
   missed: string[]
   /** Missed, and nothing on the map says something may be missing. */
   silent: string[]
@@ -25,6 +24,10 @@ const names = (list = "") =>
     .split(" ")
     .filter(Boolean)
     .map((n) => ({ shown: n, any: new Set(n.split("|").map(fold)) }))
+
+/** One project can have `users` in two databases. */
+const label = (t: { shown: string; documents: boolean }) =>
+  t.documents ? `${t.shown} (documents)` : t.shown
 
 export function grade(map: ArchMap, truth: Truth): Grade {
   const drawn = map.nodes
@@ -48,33 +51,50 @@ export function grade(map: ArchMap, truth: Truth): Grade {
   ]
   const hits = wanted.map((w) => ({ ...w, hit: take(w.any, w.documents) }))
   for (const n of names(truth.also)) take(n.any, false)
-  const missed = hits.filter((h) => !h.hit).map((h) => h.shown)
+  const missed = hits.filter((h) => !h.hit).map(label)
   const warned = map.gaps.some((g) => TABLES_MISSING.has(g.kind))
   return {
-    tables: wanted.length,
-    found: hits.filter((h) => h.hit).length,
-    withFields: hits.filter((h) => h.hit?.fields).length,
+    found: Object.fromEntries(
+      hits.flatMap((h) => (h.hit ? [[label(h), h.hit.fields]] : []))
+    ),
     missed,
     silent: warned ? [] : missed,
     invented: drawn.filter((d) => !d.used).map((d) => d.name),
   }
 }
 
-/** Every way `now` is worse than `before`, in words. */
-export function regressions(name: string, before: Grade, now: Grade): string[] {
-  const lost = now.missed.filter((t) => !before.missed.includes(t))
-  const made = now.invented.length - before.invented.length
+type Grades = Record<string, Grade>
+const NONE: Grade = { found: {}, missed: [], silent: [], invented: [] }
+
+/**
+ * Every way `now` is worse than `before`, in words. A project or a table that
+ * is no longer asked about counts: a smaller exam is not a better result.
+ */
+export function regressions(before: Grades, now: Grades): string[] {
   const out: string[] = []
-  if (now.silent.length)
-    out.push(
-      `${name}: missing without a word about it: ${now.silent.join(", ")}`
-    )
-  if (lost.length) out.push(`${name}: no longer found: ${lost.join(", ")}`)
-  if (now.withFields < before.withFields)
-    out.push(
-      `${name}: tables with fields went from ${before.withFields} to ${now.withFields}`
-    )
-  if (made > 0)
-    out.push(`${name}: ${made} more invented: ${now.invented.join(", ")}`)
+  for (const name of new Set([...Object.keys(before), ...Object.keys(now)])) {
+    const say = (what: string) => out.push(`${name}: ${what}`)
+    const a = before[name] ?? NONE
+    const b = now[name]
+    if (!b) {
+      say("no longer scanned")
+      continue
+    }
+    if (b.silent.length) {
+      say(`${b.silent.join(", ")} missing without a word about it`)
+    }
+    const asked = new Set([...Object.keys(b.found), ...b.missed])
+    for (const t of [...Object.keys(a.found), ...a.missed]) {
+      if (!asked.has(t)) say(`${t} is no longer asked about`)
+    }
+    for (const [t, fields] of Object.entries(a.found)) {
+      if (b.missed.includes(t)) say(`${t} is no longer found`)
+      else if (b.found[t] < fields) {
+        say(`${t} went from ${fields} to ${b.found[t]} fields`)
+      }
+    }
+    const made = b.invented.filter((t) => !a.invented.includes(t))
+    if (made.length) say(`invented ${made.join(", ")}`)
+  }
   return out
 }
