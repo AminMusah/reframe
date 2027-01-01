@@ -31,6 +31,7 @@ const LANGUAGES: Record<string, string> = {
   vue: "Vue",
   svelte: "Svelte",
   astro: "Astro",
+  mdx: "MDX",
   graphql: "GraphQL",
   proto: "Protocol Buffers",
 }
@@ -42,14 +43,14 @@ export const languageOf = (path: string): string | null => {
 
 export const PROJECT = "project"
 
-const ASSET =
-  /\.(css|s[ac]ss|less|styl|json5?|ya?ml|toml|csv|svg|png|jpe?g|gif|webp|avif|ico|bmp|mp[34]|webm|wav|ogg|pdf|html?|mdx?|txt|wasm|woff2?|ttf|otf|eot|glsl|vert|frag|wgsl|glb|gltf|bin|node)$/i
+export const ASSET =
+  /\.(css|s[ac]ss|less|styl|json5?|ya?ml|toml|csv|svg|png|jpe?g|gif|webp|avif|ico|bmp|mp[34]|webm|wav|ogg|pdf|html?|md|txt|wasm|woff2?|ttf|otf|eot|glsl|vert|frag|wgsl|glb|gltf|bin|node)$/i
 
 /**
- * An import that leads to something with no code in it: a picture, a style, a
- * data file, types, or a generated folder that is left out on purpose.
+ * An import that needs no gap of its own: a picture, a style, a data file,
+ * types, a generated folder, or a file whose language already has one.
  */
-export function isAsset(
+export function isSettled(
   spec: string,
   places: (spec: string) => string[],
   listed: ReadonlySet<string>
@@ -62,7 +63,8 @@ export function isAsset(
     .flatMap((p) => [p, `${p}.json`, `${p}.d.ts`, `${p}/index.d.ts`])
     .some(
       (p) =>
-        listed.has(p) && !languageOf(p) && !/(?<!\.d)\.[cm]?[jt]sx?$/.test(p)
+        // In a language that is not read: that is already said, once.
+        listed.has(p) && !/(?<!\.d)\.[cm]?[jt]sx?$/.test(p)
     )
 }
 
@@ -151,6 +153,18 @@ export class Gaps {
       table,
       at,
       (tables) => `The fields of ${tables.join(", ")} could not be read.`
+    )
+  }
+
+  otherModels(database: string, at: Evidence) {
+    this.add(
+      "nothing-found",
+      database,
+      "models",
+      at.file,
+      at,
+      (files) =>
+        `The models in ${files.join(", ")} are not shown: only the Prisma file that names the database is read.`
     )
   }
 
