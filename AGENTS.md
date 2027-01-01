@@ -32,4 +32,6 @@ Each rule here has something that fails when it is broken. Add a rule only toget
 | --- | --- |
 | The scanner reads meaning, not spelling: the same code written another way gives the same map | `packages/codemap/test/spellings.test.ts` |
 | A table the scanner finds today is still found tomorrow, and none are invented | `pnpm corpus`, against `packages/codemap/corpus/scores.json` |
+| The map never misses a table without saying something may be missing | `silent` in `pnpm corpus` must be empty; `packages/codemap/src/gaps.ts` is where a miss is reported |
+| "Not used" is only said when everything that runs could be followed | `packages/codemap/test/scan.test.ts`, "what the map does not know" |
 | Known answers (`corpus/projects.ts`, `test/history.expected.ts`) come from the projects, never from scanner output | Review: a change to either needs its source in the PR |
