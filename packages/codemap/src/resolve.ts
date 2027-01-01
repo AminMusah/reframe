@@ -263,28 +263,51 @@ export class Resolver {
     return found
   }
 
-  /** Each setting is inherited on its own: the nearest file that has it wins. */
+  /** Each setting is inherited on its own; of several parents the last wins. */
   private readConfig(path: string): Paths {
-    let root: string | undefined
-    let paths: { in: string; to: Record<string, string[]> } | undefined
-    const queue = [path]
-    for (const p of queue) {
+    const home = posix.dirname(path)
+    type Found = {
+      root?: string
+      paths?: Record<string, string[]>
+      in?: string
+    }
+    const read = (p: string, above: string[]): Found => {
       const c = json(this.files.get(p))
-      if (!c || queue.length > 20) continue
+      if (!c || above.includes(p)) return {}
       const dir = posix.dirname(p)
+      const here = (x: string) =>
+        x.startsWith("${configDir}")
+          ? posix.join(home, x.slice("${configDir}".length))
+          : posix.join(dir, x)
+      const out: Found = {}
+      for (const e of [c.extends].flat()) {
+        if (typeof e !== "string" || !e.startsWith(".")) continue
+        const at = posix.join(dir, e)
+        const up = read(this.files.has(at) ? at : `${at}.json`, [...above, p])
+        if (up.root !== undefined) out.root = up.root
+        if (up.paths) Object.assign(out, { paths: up.paths, in: up.in })
+      }
       const o = (c.compilerOptions ?? {}) as {
         baseUrl?: string
         paths?: Record<string, string[]>
       }
-      if (o.baseUrl) root ??= posix.join(dir, o.baseUrl)
-      if (o.paths) paths ??= { in: dir, to: o.paths }
-      // Of several parents, the last one wins.
-      for (const e of [c.extends].flat().reverse()) {
-        if (typeof e !== "string" || !e.startsWith(".")) continue
-        const at = posix.join(dir, e)
-        queue.push(this.files.has(at) ? at : `${at}.json`)
-      }
+      if (o.baseUrl) out.root = here(o.baseUrl)
+      if (o.paths) Object.assign(out, { paths: o.paths, in: dir })
+      return out
     }
-    return { root, base: root ?? paths?.in ?? ".", paths: paths?.to ?? {} }
+    const { root, paths = {}, in: dir = "." } = read(path, [])
+    const base = root ?? dir
+    const placed = Object.entries(paths).map(([k, to]) => [
+      k,
+      to.map((t) =>
+        t.startsWith("${configDir}")
+          ? posix.relative(
+              base,
+              posix.join(home, t.slice("${configDir}".length))
+            )
+          : t
+      ),
+    ])
+    return { root, base, paths: Object.fromEntries(placed) }
   }
 }

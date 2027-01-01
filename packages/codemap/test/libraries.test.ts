@@ -45,7 +45,7 @@ const dated = { created: ${n("text")}("created") }
 const prefixed = ${n("pgTableCreator")}((name) => name)
 export const users = ${n("pgTable")}("users", { email: ${n("text")}("email"), ...dated })
 export const orders = prefixed("orders", { buyer: ${n("text")}("buyer").references(() => users.email) })`,
-    tables: { users: ["created", "email"], orders: ["buyer"] },
+    tables: { users: ["email", "created"], orders: ["buyer"] },
   },
   Sequelize: {
     module: "sequelize",

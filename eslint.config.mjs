@@ -22,9 +22,9 @@ const eslintConfig = defineConfig([
       "no-restricted-imports": [
         "error",
         {
-          paths: [
+          patterns: [
             {
-              name: "typescript",
+              regex: "^typescript$|tree-sitter",
               message:
                 "Reading syntax here means every new spelling needs a fix here. Turn it into a Value in packages/codemap/src/syntax/ and ask the Linker (link.ts) about that.",
             },
@@ -41,7 +41,8 @@ const eslintConfig = defineConfig([
         {
           patterns: [
             {
-              regex: "^typescript$|syntax/javascript$|/(scan|resolve|gaps)$",
+              regex:
+                "^typescript$|tree-sitter|syntax/(?!value$)|/(scan|resolve|gaps)$",
               message:
                 "A library file sees only Values (syntax/value.ts) and the Linker (link.ts). If something cannot be told from those, teach the Value or the Linker, so every library gets it.",
             },
@@ -52,13 +53,13 @@ const eslintConfig = defineConfig([
         "error",
         {
           selector:
-            "LogicalExpression[operator=/^(\\|\\||\\?\\?)$/][right.type='ArrayExpression'][right.elements.length=0]",
+            "LogicalExpression[operator=/^(\\|\\||\\?\\?)$/][right.type='ArrayExpression'][right.elements.length=0], ConditionalExpression[test.type='Identifier'][consequent.type='Identifier'][alternate.type='ArrayExpression'][alternate.elements.length=0]",
           message:
             'An empty list says "there are none". When something could not be read, return `fields: null` or `{ unreadable: … }` (libraries/library.ts), so the map can say so.',
         },
         {
           selector:
-            "CallExpression[callee.property.name=/^(test|exec|match|includes|startsWith|endsWith)$/] CallExpression[callee.name=/^(show|clip)$/], BinaryExpression[operator=/^[!=]==$/] > CallExpression[callee.name=/^(show|clip)$/]",
+            "CallExpression[callee.property.name=/^(test|exec|match|includes|startsWith|endsWith)$/] CallExpression[callee.name=/^(show|clip)$/], BinaryExpression[operator=/^[!=]==?$/] > CallExpression[callee.name=/^(show|clip)$/], SwitchStatement > CallExpression.discriminant[callee.name=/^(show|clip)$/]",
           message:
             "show() is for the screen. Decide by the shape of the Value or by link.origin(), not by how the code happens to be written.",
         },

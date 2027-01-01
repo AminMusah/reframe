@@ -45,7 +45,13 @@ import {
 import { Linker, type Origin, type Target } from "./link"
 import { parseJson } from "./syntax/json"
 import { isCode, JAVASCRIPT, readCode } from "./syntax"
-import { MODULE, namesFile, type Decl, type FileFacts } from "./syntax/facts"
+import {
+  emptyFacts,
+  filesIn,
+  MODULE,
+  type Decl,
+  type FileFacts,
+} from "./syntax/facts"
 import {
   ecosystemOf,
   ECOSYSTEMS,
@@ -93,7 +99,7 @@ export const isRelevant = (p: string) =>
   (!SKIP.test(p) &&
     !DOTFILE.test(p) &&
     !TEST.test(p) &&
-    /(^|\/)(package\.json|[tj]sconfig[^/]*\.json|convex\.json|vercel\.json|pnpm-workspace\.yaml|fly\.toml|wrangler\.(toml|jsonc?)|(docker-)?compose[^/]*\.ya?ml)$|\.(sql|prisma)$/.test(
+    /(^|\/)(package\.json|[tj]sconfig[^/]*\.json|convex\.json|vercel\.json|pnpm-workspace\.yaml|fly\.toml|wrangler\.(toml|jsonc?)|(docker-)?compose[^/]*\.ya?ml|Dockerfile[^/]*|Procfile|index\.html)$|\.(sql|prisma)$/.test(
       p
     ))
 
@@ -128,6 +134,31 @@ type Use = {
 const ENDPOINT =
   /(api|base|auth|authorize|authorization|token|oauth|endpoint|origin|webhook|gateway)s?[_-]?(url|uri|host|origin|base|endpoint)?$|(api|base|auth|oauth|token|webhook)[_-]?\w*(url|uri|host|origin|endpoint)$/i
 
+/** Thousands of nested expressions exhaust the stack; that is one lost file. */
+function readOrGiveUp(path: string, text: string): FileFacts {
+  try {
+    return readCode(path, text)
+  } catch (e) {
+    if (e instanceof RangeError) return emptyFacts(path, true)
+    throw e
+  }
+}
+
+/** What a package says about itself, not about what it runs. */
+const OWN_FILES = {
+  name: undefined,
+  main: undefined,
+  module: undefined,
+  types: undefined,
+  typings: undefined,
+  exports: undefined,
+  imports: undefined,
+  files: undefined,
+  bin: undefined,
+  dependencies: undefined,
+  devDependencies: undefined,
+}
+
 /** Clients that talk to an app built on the same framework. */
 const PEERS: Record<string, string> = { "eve/client": "eve" }
 
@@ -145,7 +176,7 @@ export function scan(
     const old = cache.get(path)
     let f = old?.text === text ? old.facts : null
     if (!f) {
-      f = readCode(path, text)
+      f = readOrGiveUp(path, text)
       // Half-typed code: keep what the file last said, and say so.
       if (f.broken && old && !old.facts.broken) {
         broken.push(path)
@@ -583,7 +614,7 @@ class Assembly {
   /** Plain web addresses count only where the code really calls them. */
   private findAddresses(path: string, name: string, d: Decl, f: FileFacts) {
     const value = ENDPOINT.test(name)
-      ? this.link.text({ is: "name", name }, path)
+      ? (this.link.texts({ is: "name", name }, path)[0] ?? null)
       : null
     const host =
       value !== null
@@ -648,7 +679,7 @@ class Assembly {
   /** A constant address, used in the same file by something that requests. */
   private requestedVia(path: string, name: string, f: FileFacts): boolean {
     // A function that builds a link is not a request, whoever calls it.
-    if (this.link.text({ is: "name", name }, path) === null) return false
+    if (!this.link.texts({ is: "name", name }, path).length) return false
     for (const [g, facts] of this.facts) {
       const local =
         g === path
@@ -911,6 +942,7 @@ class Assembly {
       const at = { file, line: call.line }
       this.gaps.notRead(this.homeOf(library, origin, at), part.called, at)
     }
+    this.findHandedOver()
     for (const { id, db, ref, at } of later) {
       const to =
         "made" in ref.to
@@ -921,6 +953,23 @@ class Assembly {
       if (to && this.nodes.has(to)) this.edge(id, to, "ref", at, ref.field)
     }
     if (byDecl.size) this.useTables(byDecl)
+  }
+
+  /** `makeTables(pgTable)`: what the other function declares is not seen. */
+  private findHandedOver() {
+    for (const [file, f] of this.facts) {
+      for (const call of Object.values(f.decls).flatMap((d) => d.calls)) {
+        for (const a of call.args) {
+          if (a.is !== "name" && a.is !== "member") continue
+          const o = this.link.origin(a, file)
+          const library = o && this.libraryOf(o)
+          if (!library?.calls?.declares(o!)) continue
+          const at = { file, line: call.line }
+          const home = this.homeOf(library, o!, at)
+          this.gaps.notRead(home, "a table function handed to other code", at)
+        }
+      }
+    }
   }
 
   /** Code that names a declared table uses it. */
@@ -1442,10 +1491,18 @@ class Assembly {
    */
   private mentionedFiles(): Set<string> {
     const words = new Set<string>()
-    for (const m of this.packages) {
-      for (const script of Object.values(m.scripts)) {
-        for (const w of script.split(/[\s"'=]+/)) if (namesFile(w)) words.add(w)
+    for (const [path, text] of this.files) {
+      // Tables, and where a package keeps its own files, start nothing.
+      if (
+        this.facts.has(path) ||
+        /\.(sql|prisma)$|[tj]sconfig[^/]*$/.test(path)
+      ) {
+        continue
       }
+      const said = /(^|\/)package\.json$/.test(path)
+        ? JSON.stringify({ ...parseJson(text), ...OWN_FILES })
+        : text
+      filesIn(said.replaceAll('\\"', '"')).forEach((w) => words.add(w))
     }
     for (const [p, f] of this.facts) {
       if (!this.runs(p)) continue
@@ -1485,7 +1542,9 @@ class Assembly {
       [...this.edges.values()].filter((e) => e.kind === "uses").map((e) => e.to)
     )
     const closed =
-      this.units.some((u) => u.kind === "app") && !this.gaps.leavesDoubt()
+      !this.broken.length &&
+      this.units.some((u) => u.kind === "app") &&
+      !this.gaps.leavesDoubt()
     const aside = closed ? this.mentionedFiles() : new Set<string>()
     for (const n of this.nodes.values()) {
       if ((n.kind === "service" || n.kind === "database") && !used.has(n.id)) {

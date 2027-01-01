@@ -18,7 +18,8 @@ export type Value =
   | { is: "module"; spec: string; file?: string }
   | { is: "member"; of: Value; name: string }
   | Call
-  | { is: "record"; entries: Entry[]; spreads: Value[] }
+  /** `spreadAt`: before which entry each spread stands; 0 when absent. */
+  | { is: "record"; entries: Entry[]; spreads: Value[]; spreadAt?: number[] }
   | { is: "list"; items: Value[] }
   /** `a || b`, `a ?? b`, `c ? a : b`: it is one of these. */
   | { is: "either"; options: Value[] }

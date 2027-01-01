@@ -200,16 +200,21 @@ function value(raw: Node, scope: Scope, r: Reader): Value | undefined {
     case "dictionary": {
       const entries: Entry[] = []
       const spreads: Value[] = []
+      const spreadAt: number[] = []
       for (const p of kids(n)) {
+        if (p.type !== "pair") spreadAt.push(entries.length)
         const key = p.type === "pair" && r.read(child(p, "key"), scope)
         if (key && key.is === "text") {
           const value = r.read(child(p, "value"), scope)
           entries.push({ key: key.text, value, line: lineOf(p) })
         } else if (p.type === "dictionary_splat") {
           spreads.push(r.read(kids(p)[0], scope))
-        } else spreads.push({ is: "opaque", what: "a computed name" })
+        } else if (p.type === "pair") {
+          spreads.push({ is: "opaque", what: "a computed name" })
+          spreadAt.push(entries.length)
+        }
       }
-      return { is: "record", entries, spreads }
+      return { is: "record", entries, spreads, spreadAt }
     }
     case "list":
     case "tuple":

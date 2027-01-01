@@ -30,6 +30,8 @@ export type Snapshot = {
   /** When the scan finished, and how long it took. */
   at: number
   took: number
+  /** Why the last scan gave no map; the one here is then older. */
+  failed: string | null
   saved: Saved
 }
 

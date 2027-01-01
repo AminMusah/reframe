@@ -44,6 +44,7 @@ export async function serve(o: Options) {
   let map: ArchMap
   let at = 0
   let took = 0
+  let failed: string | null = null
   /** Recent maps by scan time, so "seen" means the one on screen. */
   const recent = new Map<number, ArchMap>()
 
@@ -52,6 +53,7 @@ export async function serve(o: Options) {
     map,
     at,
     took,
+    failed,
     saved,
   })
   const send = (res: ServerResponse) =>
@@ -83,12 +85,16 @@ export async function serve(o: Options) {
     const started = performance.now()
     try {
       const next = await project.scan()
-      if (JSON.stringify(next) !== JSON.stringify(map)) {
-        keep(next, started)
+      const news = JSON.stringify(next) !== JSON.stringify(map)
+      if (news) keep(next, started)
+      if (news || failed) {
+        failed = null
         clients.forEach(send)
       }
     } catch (e) {
-      o.onError?.(e instanceof Error ? e.message : String(e))
+      failed = e instanceof Error ? e.message : String(e)
+      clients.forEach(send)
+      o.onError?.(failed)
     }
     busy = false
     if (again) {

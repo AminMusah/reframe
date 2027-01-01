@@ -84,18 +84,32 @@ export const namesFile = (word: string) =>
   /^[\w@./-]+\.[cm]?[jt]sx?$/.test(word) ||
   /^[\w@.][\w@.-]*\/[\w@./-]+$/.test(word)
 
+/** Words in a script or a settings file that could be files. */
+export const filesIn = (text: string) => [
+  ...text.split(/[\s"'`=;,()[\]{}]+/).filter(namesFile),
+  // `node worker`
+  ...[
+    ...text.matchAll(
+      /\b(?:node|tsx|ts-node|bun|deno run|python3?)\s+([\w-]+)(?=\s|$|["';)&|])/g
+    ),
+  ].map((m) => `./${m[1]}`),
+]
+
+/** Has nothing of its own: on `{}`, "constructor" would already be there. */
+const names = <T>(): Record<string, T> => Object.create(null)
+
 export const emptyFacts = (path: string, broken: boolean): FileFacts => ({
   path,
   broken,
-  imports: {},
+  imports: names(),
   bare: [],
   specs: [],
   computed: [],
   mentions: [],
   reexports: [],
-  exports: {},
-  decls: {},
-  values: {},
+  exports: names(),
+  decls: names(),
+  values: names(),
 })
 
 export const declIn = (facts: FileFacts, name: string, line: number): Decl =>

@@ -63,18 +63,24 @@ export const kids = (n: Node | null | undefined): Node[] =>
 
 const require = createRequire(import.meta.url)
 const parsers = new Map<string, TreeParser>()
+const loading = new Map<string, Promise<void>>()
+let started: Promise<void> | undefined
 
-/** Parsers are loaded once, and only for languages a project has. */
-export async function loadParser(name: string) {
-  if (parsers.has(name)) return
-  const lib = require("@vscode/tree-sitter-wasm")
-  await lib.Parser.init()
-  const file = require.resolve(
-    `@vscode/tree-sitter-wasm/wasm/tree-sitter-${name}.wasm`
-  )
-  const parser: TreeParser = new lib.Parser()
-  parser.setLanguage(await lib.Language.load(await readFile(file)))
-  parsers.set(name, parser)
+/** Each parser is loaded once, however many scans ask for it at a time. */
+export function loadParser(name: string): Promise<void> {
+  const load = async () => {
+    const lib = require("@vscode/tree-sitter-wasm")
+    await (started ??= lib.Parser.init())
+    const file = require.resolve(
+      `@vscode/tree-sitter-wasm/wasm/tree-sitter-${name}.wasm`
+    )
+    const parser: TreeParser = new lib.Parser()
+    parser.setLanguage(await lib.Language.load(await readFile(file)))
+    parsers.set(name, parser)
+  }
+  const now = loading.get(name) ?? load()
+  loading.set(name, now)
+  return now
 }
 
 /** `a.b.c` → root a, path [b, c]; null when it does not start at a name. */

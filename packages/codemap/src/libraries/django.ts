@@ -3,7 +3,7 @@ import type { Member, Shape, Value } from "../syntax/value"
 import { sqlEngine, type Library, type Ref } from "./library"
 
 /** What Django's own user classes bring along. */
-const BUILT_IN: Record<string, string[]> = {
+const BUILT_IN: Partial<Record<string, string[]>> = {
   AbstractBaseUser: ["password", "last_login"],
   PermissionsMixin: ["is_superuser"],
   AbstractUser: [
@@ -70,7 +70,9 @@ export const django: Library = {
       const refs: Ref[] = []
       const given = link
         .marks(shape.bases, file)
-        .flatMap(({ origin: o }) => BUILT_IN[o.path.at(-1) ?? ""] ?? [])
+        .map(({ origin: o }) => BUILT_IN[o.path.at(-1) ?? ""])
+        .filter((names) => names !== undefined)
+        .flat()
       const fields = members.flatMap((m) => {
         if (!m.value) return []
         const made = link
