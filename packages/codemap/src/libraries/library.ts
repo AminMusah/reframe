@@ -36,6 +36,6 @@ export type Library = {
    * Things that only matter as part of a table. One that no table turned out
    * to use is reported, in these words.
    */
-  parts?: { is: (o: Origin) => boolean; called: string }
+  parts?: { is: (o: Origin) => boolean; called: string }[]
   read: (call: Call, file: string, link: Linker) => (TableClaim | Unreadable)[]
 }

@@ -59,6 +59,15 @@ export class Linker {
         })
         return inside.length ? inside : [{ value, file }]
       }
+      case "call": {
+        // `dated()`, where `const dated = () => ({ … })`, is what it gives.
+        const given = this.values(value.callee, file, depth + 1).flatMap((f) =>
+          f.value.is === "function" && f.value.gives
+            ? this.values(f.value.gives, f.file, depth + 1)
+            : []
+        )
+        return given.length ? given : [{ value, file }]
+      }
       default:
         return [{ value, file }]
     }

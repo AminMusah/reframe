@@ -650,7 +650,12 @@ class Assembly {
   private addDeclaredTables() {
     const byCall = new Map<Call, string>()
     const byDecl = new Map<string, string>()
-    const loose: { call: Call; file: string; library: Library }[] = []
+    const loose: {
+      call: Call
+      file: string
+      library: Library
+      called: string
+    }[] = []
     const later: { id: string; db: string; ref: Ref; at: Evidence }[] = []
     for (const [p, f] of this.facts) {
       // Nothing from a library can be used without naming it somewhere.
@@ -667,23 +672,22 @@ class Assembly {
             this.addDeclared(library, call, p, decl, byCall, byDecl, later)
             continue
           }
-          const whose =
-            origin &&
-            this.libraries.find(
-              (l) => l.modules.test(origin.module) && l.parts?.is(origin)
-            )
-          if (whose) loose.push({ call, file: p, library: whose })
+          for (const l of this.libraries) {
+            if (!origin || !l.modules.test(origin.module)) continue
+            const part = l.parts?.find((x) => x.is(origin))
+            if (part) loose.push({ call, file: p, library: l, ...part })
+          }
         }
       }
     }
-    for (const { call, file, library } of loose) {
+    for (const { call, file, library, called } of loose) {
       if (this.link.reached.has(call)) continue
       const at = { file, line: call.line }
       const db =
         library.database === "sql"
           ? this.sqlDatabase()
           : this.database(DATABASES[library.database], at)
-      this.gaps.notRead(db ?? PROJECT, library.parts!.called, at)
+      this.gaps.notRead(db ?? PROJECT, called, at)
     }
     for (const { id, db, ref, at } of later) {
       const to =

@@ -28,6 +28,15 @@ export default db.model("Order", new db.Schema(${FIELDS}))`,
 export default mongoose.model<IOrder>("Order", s)`,
   "fields in a variable": `${ESM}const fields = ${FIELDS}
 export default mongoose.model("Order", new mongoose.Schema(fields))`,
+  "fields from a helper": `${ESM}const fields = () => (${FIELDS})
+export default mongoose.model("Order", new mongoose.Schema(fields()))`,
+  "a helper that makes the schema": `${ESM}const make = () => { return new mongoose.Schema(${FIELDS}) }
+export default mongoose.model("Order", make())`,
+  "another connection": `${ESM}const other = mongoose.createConnection(url)
+export default other.model("Order", new mongoose.Schema(${FIELDS}))`,
+  "assigned later": `${ESM}let Order
+Order = mongoose.model("Order", new mongoose.Schema(${FIELDS}))
+export default Order`,
   "reload guard": `${ESM}export default mongoose.models.Order || mongoose.model("Order", new mongoose.Schema(${FIELDS}))`,
   "module.exports": `${CJS}const s = new mongoose.Schema(${FIELDS})
 module.exports = mongoose.model("Order", s)`,
@@ -67,6 +76,41 @@ function collection(source: string) {
       .map((n) => [n.name, n.fields?.map((f) => f.name)]),
   }
 }
+
+/** Not readable yet. Each must say so, next to a collection that is readable. */
+const NOT_YET: Record<string, string> = {
+  "a name worked out": `${ESM}for (const n of names) mongoose.model(n, new mongoose.Schema(${FIELDS}))`,
+  "a connection handed in": `${ESM}export default (db) => db.model("Order", new mongoose.Schema(${FIELDS}))`,
+  "made inside a function": `${ESM}export function make() {
+  const s = new mongoose.Schema(${FIELDS})
+  return mongoose.model("Order", s)
+}`,
+  discriminator: `${ESM}export default Base.discriminator("Order", new mongoose.Schema(${FIELDS}))`,
+  "fields added later": `${ESM}const s = new mongoose.Schema(${FIELDS})
+s.add({ paid: Boolean })
+export default mongoose.model("Order", s)`,
+}
+
+test.each(Object.keys(NOT_YET))(
+  "%s: the map says it may be missing",
+  (name) => {
+    const map = scan(
+      new Map([
+        [
+          "package.json",
+          JSON.stringify({ name: "shop", dependencies: { mongoose: "1" } }),
+        ],
+        ["src/main.ts", `import "./order"\nimport "./user"`],
+        ["src/user.ts", SPELLINGS.new.replace("Order", "User")],
+        ["src/order.ts", NOT_YET[name]],
+      ]),
+      "shop"
+    )
+    expect(map.gaps.map((g) => g.says).join()).toMatch(
+      /could not be read|Could not read/
+    )
+  }
+)
 
 describe("one collection, many spellings", () => {
   for (const [name, source] of Object.entries(SPELLINGS)) {

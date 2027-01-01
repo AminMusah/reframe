@@ -42,10 +42,16 @@ export const mongoose: Library = {
   // `mongoose.model`, `connection.model`; not `model("X").findOne`.
   declares: (o) =>
     o.path.at(-1) === "model" && !o.path.some((p) => p === "model()"),
-  parts: {
-    is: (o) => isSchema(o.path),
-    called: "a schema that no model was found for",
-  },
+  parts: [
+    {
+      is: (o) => isSchema(o.path),
+      called: "a schema that no model was found for",
+    },
+    {
+      is: (o) => o.path.join(".").endsWith("Schema().add"),
+      called: "fields that are added to a schema later",
+    },
+  ],
   read: (call, file, link) => {
     // `mongoose.model("Order")` asks for a model that is declared elsewhere.
     if (call.args.length < 2) return []

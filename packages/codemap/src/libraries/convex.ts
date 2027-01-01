@@ -31,7 +31,16 @@ function table(
 ): TableClaim {
   const made = link.madeBy(value, file, isTable)
   const at = { file: made?.file ?? file, line: made?.call.line ?? line }
-  const body = made && link.record(made.call.args[0], made.file)
+  const given = made?.call.args[0]
+  // `defineTable(v.object({ … }))`
+  const object = link.madeBy(
+    given,
+    made?.file ?? file,
+    (o) => o.module === "convex/values" && o.path.join(".") === "v.object"
+  )
+  const body = object
+    ? link.record(object.call.args[0], object.file)
+    : link.record(given, made?.file ?? file)
   if (!body) return { name, fields: null, refs: [], at }
   const refs: Ref[] = []
   const fields = body.entries.map((e) => {
