@@ -1,0 +1,246 @@
+{
+  "mongoose-commonjs": {
+    "tables": 2,
+    "found": 2,
+    "withFields": 0,
+    "missed": [],
+    "invented": []
+  },
+  "prisma-next": {
+    "tables": 5,
+    "found": 5,
+    "withFields": 5,
+    "missed": [],
+    "invented": []
+  },
+  "drizzle-next": {
+    "tables": 7,
+    "found": 7,
+    "withFields": 7,
+    "missed": [],
+    "invented": []
+  },
+  "typeorm-nest": {
+    "tables": 5,
+    "found": 0,
+    "withFields": 0,
+    "missed": [
+      "article",
+      "comment",
+      "follows",
+      "tag",
+      "user"
+    ],
+    "invented": []
+  },
+  "sequelize": {
+    "tables": 3,
+    "found": 0,
+    "withFields": 0,
+    "missed": [
+      "instrument",
+      "orchestra",
+      "user"
+    ],
+    "invented": []
+  },
+  "django": {
+    "tables": 5,
+    "found": 0,
+    "withFields": 0,
+    "missed": [
+      "Article|articles_article",
+      "Comment|articles_comment",
+      "Tag|articles_tag",
+      "User|authentication_user",
+      "Profile|profiles_profile"
+    ],
+    "invented": []
+  },
+  "fastapi-sqlmodel": {
+    "tables": 2,
+    "found": 0,
+    "withFields": 0,
+    "missed": [
+      "User",
+      "Item"
+    ],
+    "invented": []
+  },
+  "go-gorm": {
+    "tables": 7,
+    "found": 0,
+    "withFields": 0,
+    "missed": [
+      "ArticleModel",
+      "TagModel",
+      "FavoriteModel",
+      "ArticleUserModel",
+      "CommentModel",
+      "UserModel",
+      "FollowModel"
+    ],
+    "invented": []
+  },
+  "rails": {
+    "tables": 7,
+    "found": 0,
+    "withFields": 0,
+    "missed": [
+      "articles",
+      "comments",
+      "favorites",
+      "follows",
+      "taggings",
+      "tags",
+      "users"
+    ],
+    "invented": []
+  },
+  "laravel": {
+    "tables": 7,
+    "found": 0,
+    "withFields": 0,
+    "missed": [
+      "users",
+      "articles",
+      "comments",
+      "tags",
+      "article_tag",
+      "favorites",
+      "follows"
+    ],
+    "invented": []
+  },
+  "spring-jpa": {
+    "tables": 6,
+    "found": 0,
+    "withFields": 0,
+    "missed": [
+      "owners",
+      "pets",
+      "types|PetType",
+      "visits",
+      "specialties",
+      "vets"
+    ],
+    "invented": []
+  },
+  "dotnet-ef": {
+    "tables": 7,
+    "found": 0,
+    "withFields": 0,
+    "missed": [
+      "Articles",
+      "Comments",
+      "Persons",
+      "Tags",
+      "ArticleTags",
+      "ArticleFavorites",
+      "FollowedPeople"
+    ],
+    "invented": []
+  },
+  "rust-sqlx": {
+    "tables": 5,
+    "found": 0,
+    "withFields": 0,
+    "missed": [
+      "user",
+      "follow",
+      "article",
+      "article_favorite",
+      "article_comment"
+    ],
+    "invented": []
+  },
+  "django-auth": {
+    "tables": 1,
+    "found": 0,
+    "withFields": 0,
+    "missed": [
+      "CustomUser|accounts_customuser"
+    ],
+    "invented": []
+  },
+  "dotnet-clean": {
+    "tables": 2,
+    "found": 0,
+    "withFields": 0,
+    "missed": [
+      "TodoLists",
+      "TodoItems"
+    ],
+    "invented": []
+  },
+  "flask-sqlalchemy": {
+    "tables": 8,
+    "found": 0,
+    "withFields": 0,
+    "missed": [
+      "favoritor_assoc",
+      "tag_assoc",
+      "Tags",
+      "Comment",
+      "Article",
+      "followers_assoc",
+      "UserProfile",
+      "User"
+    ],
+    "invented": []
+  },
+  "prisma-express": {
+    "tables": 4,
+    "found": 4,
+    "withFields": 4,
+    "missed": [],
+    "invented": []
+  },
+  "spring-mybatis": {
+    "tables": 7,
+    "found": 0,
+    "withFields": 0,
+    "missed": [
+      "users",
+      "articles",
+      "article_favorites",
+      "follows",
+      "tags",
+      "article_tags",
+      "comments"
+    ],
+    "invented": []
+  },
+  "nest-two-stores": {
+    "tables": 8,
+    "found": 0,
+    "withFields": 0,
+    "missed": [
+      "role",
+      "status",
+      "file",
+      "user",
+      "session",
+      "FileSchemaClass|files",
+      "SessionSchemaClass|sessions",
+      "UserSchemaClass|users"
+    ],
+    "invented": []
+  },
+  "spring-rest": {
+    "tables": 8,
+    "found": 0,
+    "withFields": 0,
+    "missed": [
+      "owners",
+      "pets",
+      "types|PetType",
+      "visits",
+      "specialties",
+      "vets",
+      "users",
+      "roles"
+    ],
+    "invented": []
+  }
+}

@@ -21,3 +21,15 @@ Convex agent skills for common tasks can be installed by running
 `npx convex ai-files install`.
 
 <!-- convex-ai-end -->
+
+# Checks
+
+`pnpm check` is what GitHub runs: types, lint with no warnings, tests, and the scanner's scored run over public projects. Run it before you push.
+
+Each rule here has something that fails when it is broken. Add a rule only together with its check.
+
+| Rule | Enforced by |
+| --- | --- |
+| The scanner reads meaning, not spelling: the same code written another way gives the same map | `packages/codemap/test/spellings.test.ts` |
+| A table the scanner finds today is still found tomorrow, and none are invented | `pnpm corpus`, against `packages/codemap/corpus/scores.json` |
+| Known answers (`corpus/projects.ts`, `test/history.expected.ts`) come from the projects, never from scanner output | Review: a change to either needs its source in the PR |
