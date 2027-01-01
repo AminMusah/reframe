@@ -69,8 +69,15 @@ export function Details({
         <>
           <div>
             <p className="text-xs text-muted-foreground">
-              {box.unknown ? "Unknown service" : KIND[box.kind]}
-              {box.detail && box.kind !== "group" && ` · ${box.detail}`}
+              {box.unknown
+                ? "Unknown service"
+                : box.id.startsWith("table:mongodb/")
+                  ? "Collection"
+                  : KIND[box.kind]}
+              {box.detail &&
+                box.kind !== "group" &&
+                !box.unknown &&
+                ` · ${box.detail}`}
             </p>
             <h2 className="mt-0.5 text-base font-semibold break-words">
               {box.name}

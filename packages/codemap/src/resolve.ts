@@ -244,7 +244,8 @@ export function definition(
     const hit = t ? definition(facts, resolver, t, name, seen) : []
     if (hit.length) return hit
   }
-  return []
+  // `const Order = require("./order")`: `Order.find` is a member of the whole.
+  return f.whole ? local_(facts, resolver, f, f.whole, seen) : []
 }
 
 function local_(

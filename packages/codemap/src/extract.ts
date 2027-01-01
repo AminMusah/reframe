@@ -66,6 +66,8 @@ export type FileFacts = {
   specs: { spec: string; line: number; typeOnly: boolean }[]
   reexports: { spec: string; name: string; as: string; line: number }[]
   exports: Record<string, string>
+  /** `module.exports = X`: whatever is asked of this file, it gives X. */
+  whole?: string
   decls: Record<string, Decl>
   /** Tables by the local name they are bound to, or "" when inline. */
   tables: (TableFact & { local: string })[]
@@ -195,10 +197,75 @@ export function extract(path: string, text: string): FileFacts {
       readTable("default", value, facts, lineOf, sf)
       continue
     }
+    const shared = commonExport(st)
+    if (shared) {
+      const give = (name: string, value: ts.Expression) => {
+        const v = unwrap(value)
+        const spec = requireSpec(v)
+        if (spec) {
+          facts.specs.push({ spec, line: lineOf(st), typeOnly: false })
+          facts.reexports.push(
+            name === "default"
+              ? { spec, name: "*", as: "*", line: lineOf(st) }
+              : { spec, name: "*", as: name, line: lineOf(st) }
+          )
+          return
+        }
+        if (ts.isIdentifier(v)) {
+          facts.exports[name] = v.text
+          return
+        }
+        facts.exports[name] = name
+        walk(decl(name, v), v)
+        readTable(name, v, facts, lineOf, sf)
+      }
+      const value = unwrap(shared.value)
+      if (shared.name) give(shared.name, value)
+      else if (ts.isObjectLiteralExpression(value)) {
+        for (const p of value.properties) {
+          const key = p.name && keyText(p.name)
+          if (ts.isPropertyAssignment(p) && key) give(key, p.initializer)
+          else if (ts.isShorthandPropertyAssignment(p) && key) {
+            facts.exports[key] = key
+          } else if (ts.isMethodDeclaration(p) && key) {
+            facts.exports[key] = key
+            walk(decl(key, p), p)
+          } else walk(decl(MODULE, st), p)
+        }
+      } else {
+        give("default", value)
+        facts.whole = facts.exports.default
+      }
+      continue
+    }
     walk(decl(MODULE, st), st)
   }
   readSchemas(sf, facts, lineOf, sf)
   return facts
+}
+
+/** `module.exports = X`, `exports.a = X` and `module.exports.a = X`. */
+function commonExport(
+  st: ts.Statement
+): { name: string | null; value: ts.Expression } | null {
+  if (!ts.isExpressionStatement(st)) return null
+  let value: ts.Expression = st.expression
+  let name: string | null | undefined
+  while (
+    ts.isBinaryExpression(value) &&
+    value.operatorToken.kind === ts.SyntaxKind.EqualsToken
+  ) {
+    const to = memberChain(value.left)
+    const path =
+      to?.root === "module" ? to.path : ["exports", ...(to?.path ?? [])]
+    if (!to || !/^(module|exports)$/.test(to.root) || path[0] !== "exports") {
+      return null
+    }
+    if (path.length > 2) return null
+    name = path[1] ?? name ?? null
+    value = value.right
+  }
+  return name === undefined ? null : { name, value }
 }
 
 const imp = (
@@ -290,7 +357,7 @@ type Ctx = {
 }
 
 function visit(node: ts.Node, ctx: Ctx): void {
-  const { owner, lineOf, facts } = ctx
+  const { owner, lineOf } = ctx
   // Types do not run. A class's `extends X` is the exception.
   if (ts.isHeritageClause(node)) {
     if (node.token === ts.SyntaxKind.ExtendsKeyword) {
@@ -431,11 +498,6 @@ function visit(node: ts.Node, ctx: Ctx): void {
       ts.isParameter(node)) &&
     node.initializer
   ) {
-    const spec = requireSpec(node.initializer)
-    if (spec) {
-      facts.bare.push({ spec, line: lineOf(node) })
-      facts.specs.push({ spec, line: lineOf(node), typeOnly: false })
-    }
     visit(node.initializer, ctx)
     return
   }
@@ -483,6 +545,13 @@ function readCall(node: ts.CallExpression | ts.NewExpression, ctx: Ctx) {
       facts.bare.push({ spec: a.text, line: lineOf(node) })
       facts.specs.push({ spec: a.text, line: lineOf(node), typeOnly: false })
     }
+    return
+  }
+  // `require("./connect")` on its own, or inside something else.
+  const required = requireSpec(node)
+  if (required) {
+    facts.bare.push({ spec: required, line: lineOf(node) })
+    facts.specs.push({ spec: required, line: lineOf(node), typeOnly: false })
     return
   }
   const options = node.arguments?.[0]
@@ -678,6 +747,15 @@ function readTable(
   sf: ts.SourceFile
 ) {
   const line = lineOf(value)
+  // `models.Order || model("Order", schema)`, so a reload does not redefine it.
+  const either = unwrap(value)
+  if (
+    ts.isBinaryExpression(either) &&
+    /^(\|\||\?\?)$/.test(either.operatorToken.getText(sf))
+  ) {
+    readTable(local, either.right, facts, lineOf, sf)
+    return
+  }
   const convex = convexTable(value, sf)
   if (convex) {
     facts.tables.push({ ...convex, local, name: local, line })
@@ -753,8 +831,13 @@ function mongooseSchema(value: ts.Expression | undefined, sf: ts.SourceFile) {
   return objectFields(
     arg,
     sf,
-    (x) =>
-      short(/\btype:\s*([\w.]+)/.exec(x.getText(sf))?.[1] ?? x.getText(sf)),
+    (x) => {
+      const text = x.getText(sf)
+      const named = /\btype:\s*([\w.]+)/.exec(text)?.[1] ?? text
+      // `mongoose.Schema.Types.ObjectId` says no more than its last word.
+      const type = /^[\w.]+$/.test(named) ? named.split(".").pop()! : named
+      return short(text.startsWith("[") && type !== text ? `${type}[]` : type)
+    },
     (t) => /\bref:\s*["'`]([^"'`]+)/.exec(t)?.[1] ?? null
   )
 }
