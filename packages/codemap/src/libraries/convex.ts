@@ -57,16 +57,18 @@ function table(
 export const convex: Library = {
   name: "Convex",
   modules: /^convex\/server$/,
-  database: "convex",
-  declares: (o) => o.path.join() === "defineSchema",
-  read: (call, file, link) => {
-    const body = link.record(call.args[0], file)
-    if (!body) return [{ unreadable: "the schema" }]
-    return [
-      ...body.entries.map((e) => table(e.key, e.value, e.line, e.file, link)),
-      ...(body.whole
-        ? []
-        : [{ unreadable: "tables added with ... in the schema" }]),
-    ]
+  database: () => "convex",
+  calls: {
+    declares: (o) => o.path.join() === "defineSchema",
+    read: (call, file, link) => {
+      const body = link.record(call.args[0], file)
+      if (!body) return [{ unreadable: "the schema" }]
+      return [
+        ...body.entries.map((e) => table(e.key, e.value, e.line, e.file, link)),
+        ...(body.whole
+          ? []
+          : [{ unreadable: "tables added with ... in the schema" }]),
+      ]
+    },
   },
 }

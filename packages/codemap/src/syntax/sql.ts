@@ -1,4 +1,4 @@
-import type { Field } from "./types"
+import type { Field } from "../types"
 
 /**
  * Just enough SQL to replay a migrations folder: tables and columns as they

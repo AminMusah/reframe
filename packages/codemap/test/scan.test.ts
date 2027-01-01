@@ -453,12 +453,10 @@ export default mongoose.model("Order", new mongoose.Schema(fields))`,
 
   test("a library that defines tables its own way", () => {
     const m = map(
-      server(
-        `import { Entity } from "typeorm"\n@Entity() export class Order {}`
-      )
+      server(`import { Entity } from "knex"\n@Entity() export class Order {}`)
     )
     expect(says(m)).toContain(
-      "Uses TypeORM, which Reframe cannot read yet. Its tables are missing."
+      "Uses knex, which Reframe cannot read yet. Its tables are missing."
     )
   })
 

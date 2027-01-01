@@ -179,7 +179,7 @@ export class Gaps {
     )
   }
 
-  noDatabase(library: string, at: Evidence) {
+  noClient(library: string, at: Evidence) {
     this.add(
       "nothing-found",
       PROJECT,
@@ -187,19 +187,7 @@ export class Gaps {
       library,
       at,
       () =>
-        `${library} tables are declared, but no code was found that connects to a database, so they are not shown.`
-    )
-  }
-
-  otherModels(database: string, at: Evidence) {
-    this.add(
-      "nothing-found",
-      database,
-      "models",
-      at.file,
-      at,
-      (files) =>
-        `The models in ${files.join(", ")} are not shown: only the Prisma file that names the database is read.`
+        `${library} tables are declared, but no code was found that connects to their database.`
     )
   }
 

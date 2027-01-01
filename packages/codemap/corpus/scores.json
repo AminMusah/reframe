@@ -35,24 +35,24 @@
     "invented": []
   },
   "typeorm-nest": {
-    "found": {},
-    "missed": [
-      "article",
-      "comment",
-      "follows",
-      "tag",
-      "user"
-    ],
+    "found": {
+      "article": 10,
+      "comment": 3,
+      "follows": 3,
+      "tag": 2,
+      "user": 6
+    },
+    "missed": [],
     "silent": [],
     "invented": []
   },
   "sequelize": {
-    "found": {},
-    "missed": [
-      "instrument",
-      "orchestra",
-      "user"
-    ],
+    "found": {
+      "instrument": 3,
+      "orchestra": 2,
+      "user": 2
+    },
+    "missed": [],
     "silent": [],
     "invented": []
   },
@@ -216,17 +216,17 @@
     "invented": []
   },
   "nest-two-stores": {
-    "found": {},
-    "missed": [
-      "role",
-      "status",
-      "file",
-      "user",
-      "session",
-      "FileSchemaClass|files (documents)",
-      "SessionSchemaClass|sessions (documents)",
-      "UserSchemaClass|users (documents)"
-    ],
+    "found": {
+      "role": 2,
+      "status": 2,
+      "file": 2,
+      "user": 13,
+      "session": 6,
+      "FileSchemaClass|files (documents)": 1,
+      "SessionSchemaClass|sessions (documents)": 5,
+      "UserSchemaClass|users (documents)": 12
+    },
+    "missed": [],
     "silent": [],
     "invented": []
   },

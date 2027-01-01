@@ -4,6 +4,7 @@ import { posix } from "node:path"
 import {
   DATABASES,
   databaseForImport,
+  driverFor,
   hasClient,
   FRAMEWORKS,
   isHelper,
@@ -32,8 +33,16 @@ import {
   type Files,
   type Manifest,
 } from "./resolve"
-import { LIBRARIES, type Library, type Ref } from "./libraries"
-import { Linker, type Target } from "./link"
+import {
+  LIBRARIES,
+  sqlEngine,
+  type Engine,
+  type Library,
+  type Ref,
+  type TableClaim,
+  type Unreadable,
+} from "./libraries"
+import { Linker, type Origin, type Target } from "./link"
 import { parseJson } from "./syntax/json"
 import {
   extract,
@@ -42,8 +51,9 @@ import {
   type Decl,
   type FileFacts,
 } from "./syntax/javascript"
-import type { Call } from "./syntax/value"
-import { mentioned, replay, type SqlTable } from "./sql"
+import type { Call, Shape } from "./syntax/value"
+import { mentioned, replay, type SqlTable } from "./syntax/sql"
+import { parsePrisma } from "./syntax/prisma"
 import {
   edgeKey,
   type ArchMap,
@@ -488,6 +498,7 @@ class Assembly {
         this.findAddresses(path, name, d, f)
       }
     }
+    this.findLibraryCalls()
     this.findConvexData()
     this.findPrisma()
   }
@@ -659,93 +670,151 @@ class Assembly {
   /** Read in full, so having no fields is a fact and not a miss. */
   private fieldsKnown = new Set<string>()
 
+  /** Every call to something from a library that can declare tables. */
+  private libraryCalls: {
+    call: Call
+    file: string
+    decl: string
+    library: Library
+    origin: Origin
+  }[] = []
+  /** The database a library was seen to connect to. */
+  private connected = new Map<Library, string>()
+
+  private libraryOf(o: Origin | null) {
+    return o && this.libraries.find((l) => l.modules.test(o.module))
+  }
+
+  private findLibraryCalls() {
+    const used = this.libraries.filter((l) =>
+      this.packages.some((m) => [...m.named].some((d) => l.modules.test(d)))
+    )
+    const seen = new Set<Call>()
+    for (const [file, f] of this.facts) {
+      const all = Object.entries(f.decls).flatMap(([decl, d]) =>
+        d.calls.map((call) => ({ call, decl }))
+      )
+      for (const { call } of all) {
+        const { callee, args } = call
+        if (callee.is !== "member" || callee.of.is !== "name") continue
+        if (!callee.of.local || callee.of.means) continue
+        for (const l of used) {
+          const is = l.handed?.(callee.name, args)
+          if (is) this.link.suppose(callee.of.name, file, is)
+        }
+      }
+      for (const { call, decl } of all) {
+        if (seen.has(call)) continue
+        seen.add(call)
+        const origin = this.link.origin(call.callee, file)
+        const library = this.libraryOf(origin)
+        if (!origin || !library) continue
+        this.libraryCalls.push({ call, file, decl, library, origin })
+        const to = library.connects?.(call, origin, file, this.link)
+        if (!to) continue
+        const at = { file, line: call.line }
+        const db =
+          to === "unknown"
+            ? this.installedDatabase(at)
+            : this.database(DATABASES[to], at)
+        this.connected.set(library, db)
+        this.use(file, decl, db, call.line)
+      }
+    }
+  }
+
+  /** The one engine there is a driver for, else an SQL database as such. */
+  private installedDatabase(at: Evidence): string {
+    const engines = new Set(
+      this.packages
+        .flatMap((m) => [...m.deps].map(driverFor))
+        .filter((e): e is Engine => !!e && DATABASES[e].sql)
+    )
+    const [only] = engines
+    return this.database(DATABASES[engines.size === 1 ? only : "sql"], at)
+  }
+
+  /** Where a library's tables are, connected to or not. */
+  private homeOf(library: Library, origin: Origin, at: Evidence): string {
+    const engine = library.database(origin)
+    if (!DATABASES[engine].sql) return this.database(DATABASES[engine], at)
+    const open = this.connected.get(library) ?? this.sqlDatabase()
+    if (open && open !== "database:sql") return open
+    if (!open) this.gaps.noClient(library.name, at)
+    return engine === "sql"
+      ? (open ?? this.installedDatabase(at))
+      : this.database(DATABASES[engine], at)
+  }
+
   /** Tables that a library declares in code, each linked to its own file. */
   private addDeclaredTables() {
-    const byCall = new Map<Call, string>()
+    const made = new Map<Call | Shape, string>()
     const byDecl = new Map<string, string>()
-    const loose: {
-      call: Call
-      file: string
-      library: Library
-      called: string
-    }[] = []
     const later: { id: string; db: string; ref: Ref; at: Evidence }[] = []
-    for (const [p, f] of this.facts) {
-      // Nothing from a library can be used without naming it somewhere.
+    const claim = (
+      found: (TableClaim | Unreadable)[],
+      db: string,
+      by: Call | Shape,
+      here: Evidence,
+      decl: string
+    ) => {
+      for (const t of found) {
+        if ("unreadable" in t) {
+          this.gaps.notRead(db, t.unreadable, here)
+          continue
+        }
+        const at = t.at ?? here
+        this.prove(db, at)
+        if (DATABASES[db.slice("database:".length) as Engine].sql) {
+          this.codeTables = true
+        }
+        const id = this.addTable(db, t.name, at, t.fields ?? [])
+        if (t.fields && !t.partial) this.fieldsKnown.add(id)
+        if (t.partial) this.gaps.someFields(db, t.name, at)
+        made.set(by, id)
+        if (!t.at) byDecl.set(`${here.file}\0${decl}`, id)
+        this.edge(`file:${at.file}`, id, "code", at)
+        later.push(...t.refs.map((ref) => ({ id, db, ref, at })))
+      }
+    }
+    for (const { call, file, decl, library, origin } of this.libraryCalls) {
+      if (!library.calls?.declares(origin)) continue
+      const at = { file, line: call.line }
+      const found = library.calls.read(call, file, this.link)
+      if (found.length) {
+        claim(found, this.homeOf(library, origin, at), call, at, decl)
+      }
+    }
+    for (const [file, f] of this.facts) {
       for (const [decl, d] of Object.entries(f.decls)) {
-        for (const call of d.calls) {
-          if (byCall.has(call)) continue
-          const origin = this.link.origin(call.callee, p)
-          const library =
-            origin &&
-            this.libraries.find(
-              (l) => l.modules.test(origin.module) && l.declares(origin)
-            )
-          if (library) {
-            this.addDeclared(library, call, p, decl, byCall, byDecl, later)
-            continue
-          }
-          for (const l of this.libraries) {
-            if (!origin || !l.modules.test(origin.module)) continue
-            const part = l.parts?.find((x) => x.is(origin))
-            if (part) loose.push({ call, file: p, library: l, ...part })
+        for (const shape of d.classes) {
+          const on = this.link.marks([...shape.marks, ...shape.bases], file)
+          for (const by of on) {
+            const classes = this.libraryOf(by.origin)?.classes
+            if (!classes?.declares(by.origin)) continue
+            const library = this.libraryOf(by.origin)!
+            const at = { file, line: shape.line }
+            const found = classes.read(shape, file, this.link, by)
+            claim(found, this.homeOf(library, by.origin, at), shape, at, decl)
+            break
           }
         }
       }
     }
-    for (const { call, file, library, called } of loose) {
-      if (this.link.reached.has(call)) continue
+    for (const { call, file, library, origin } of this.libraryCalls) {
+      const part = library.parts?.find((x) => x.is(origin))
+      if (!part || this.link.reached.has(call)) continue
       const at = { file, line: call.line }
-      const db =
-        library.database === "sql"
-          ? this.sqlDatabase()
-          : this.database(DATABASES[library.database], at)
-      this.gaps.notRead(db ?? PROJECT, called, at)
+      this.gaps.notRead(this.homeOf(library, origin, at), part.called, at)
     }
     for (const { id, db, ref, at } of later) {
       const to =
-        "call" in ref.to
-          ? byCall.get(ref.to.call)
+        "made" in ref.to
+          ? made.get(ref.to.made)
           : `table:${db.slice("database:".length)}/${ref.to.name}`
       if (to && this.nodes.has(to)) this.edge(id, to, "ref", at, ref.field)
     }
     if (byDecl.size) this.useTables(byDecl)
-  }
-
-  private addDeclared(
-    library: Library,
-    call: Call,
-    file: string,
-    decl: string,
-    byCall: Map<Call, string>,
-    byDecl: Map<string, string>,
-    later: { id: string; db: string; ref: Ref; at: Evidence }[]
-  ) {
-    const here = { file, line: call.line }
-    const db =
-      library.database === "sql"
-        ? this.sqlDatabase()
-        : this.database(DATABASES[library.database], here)
-    if (!db) {
-      this.gaps.noDatabase(library.name, here)
-      return
-    }
-    for (const t of library.read(call, file, this.link)) {
-      if ("unreadable" in t) {
-        this.gaps.notRead(db, t.unreadable, here)
-        continue
-      }
-      const at = t.at ?? here
-      if (library.database !== "sql") this.prove(db, at)
-      else this.codeTables = true
-      const id = this.addTable(db, t.name, at, t.fields ?? [])
-      if (t.fields && !t.partial) this.fieldsKnown.add(id)
-      if (t.partial) this.gaps.someFields(db, t.name, at)
-      byCall.set(call, id)
-      if (!t.at) byDecl.set(`${file}\0${decl}`, id)
-      this.edge(`file:${at.file}`, id, "code", at)
-      later.push(...t.refs.map((ref) => ({ id, db, ref, at })))
-    }
   }
 
   /** Code that names a declared table uses it. */
@@ -763,82 +832,63 @@ class Assembly {
     }
   }
 
-  /** Prisma's own schema names the database and every table. */
+  /** Prisma's own files name the database and every table. */
   private findPrisma() {
-    const drawn = new Map<string, string>()
-    const declared = [...this.files].filter(
-      ([p, text]) => p.endsWith(".prisma") && /^model\s/m.test(text)
-    )
+    const groups = new Map<string, [string, ReturnType<typeof parsePrisma>][]>()
     for (const [path, text] of this.files) {
       if (!path.endsWith(".prisma")) continue
-      const provider = /datasource\s+\w+\s*\{[^}]*?provider\s*=\s*"(\w+)"/.exec(
-        text
-      )?.[1]
-      const key = (
-        {
-          postgresql: "postgres",
-          cockroachdb: "postgres",
-          mysql: "mysql",
-          sqlite: "sqlite",
-          sqlserver: "mssql",
-          mongodb: "mongodb",
-        } as const
-      )[provider ?? ""]
-      if (!key) continue
-      const users: [string, string, number][] = []
-      for (const [p, f] of this.facts) {
-        for (const [name, d] of Object.entries(f.decls)) {
-          const r = d.refs.find((x) => {
-            const i = Object.hasOwn(f.imports, x.root) && f.imports[x.root]
-            return i && !i.typeOnly && i.name === "PrismaClient"
-          })
-          if (r) users.push([p, name, r.line])
-        }
+      const home = this.packages.find(
+        (m) => m.dir === "" || path.startsWith(`${m.dir}/`)
+      )
+      const group = groups.get(home?.dir ?? "") ?? []
+      groups.set(home?.dir ?? "", group)
+      group.push([path, parsePrisma(text)])
+    }
+    const users: [string, string, number][] = []
+    for (const [p, f] of groups.size ? this.facts : []) {
+      for (const [name, d] of Object.entries(f.decls)) {
+        const r = d.refs.find((x) => {
+          const i = Object.hasOwn(f.imports, x.root) && f.imports[x.root]
+          if (!i || i.typeOnly) return false
+          const whole = i.spec === "@prisma/client" && x.path[0]
+          return (whole || i.name) === "PrismaClient"
+        })
+        if (r) users.push([p, name, r.line])
       }
-      if (!users.length) continue
-      const db = this.database(DATABASES[key], {
-        file: path,
-        line: this.lineIn(path, /provider\s*=\s*"(?!prisma)/),
-      })
-      drawn.set(path, db)
+    }
+    for (const files of groups.values()) {
+      if (!files.some(([, f]) => f.models.length)) continue
+      const [file, { provider }] = files.find(([, f]) => f.provider) ?? files[0]
+      const at = { file, line: provider?.line ?? 1 }
+      const engine = sqlEngine(provider?.name) ?? "sql"
+      const db = this.database(DATABASES[engine], at)
       for (const [p, name, line] of users) {
         this.prove(db, { file: p, line })
         this.use(p, name, db, line)
       }
-      this.codeTables = true
-      const models = [...text.matchAll(/^model\s+(\w+)\s*\{([\s\S]*?)^\}/gm)]
-      const names = new Set(models.map((m) => m[1]))
-      const refs: [string, string, Evidence, string][] = []
+      if (!users.length) this.gaps.noClient("Prisma", at)
+      if (DATABASES[engine].sql) this.codeTables = true
+      const models = files.flatMap(([file, f]) =>
+        f.models.map((m) => ({ ...m, at: { file, line: m.line } }))
+      )
+      const names = new Set(models.map((m) => m.name))
+      const ids = new Map(
+        models.map((m) => [
+          m.name,
+          this.addTable(
+            db,
+            m.name,
+            m.at,
+            m.fields.filter((f) => !names.has(f.type.replace(/[[\]?]/g, "")))
+          ),
+        ])
+      )
       for (const m of models) {
-        const line = text.slice(0, m.index).split("\n").length
-        const fields = m[2]
-          .split("\n")
-          .map((l) => /^\s*(\w+)\s+([\w[\]?]+)/.exec(l))
-          .filter((x) => x !== null)
-        const e = { file: path, line }
-        const id = this.addTable(
-          db,
-          m[1],
-          e,
-          fields
-            .filter((x) => !names.has(x[2].replace(/[[\]?]/g, "")))
-            .map((x) => ({ name: x[1], type: x[2] }))
-        )
-        for (const l of m[2].split("\n")) {
-          const r =
-            /^\s*\w+\s+(\w+)\??\s.*@relation\(.*fields:\s*\[([^\]]+)/.exec(l)
-          if (r) refs.push([id, `table:${key}/${r[1]}`, e, r[2]])
+        for (const r of m.refs) {
+          const to = ids.get(r.to)
+          if (to) this.edge(ids.get(m.name)!, to, "ref", m.at, r.field)
         }
       }
-      for (const [a, b, e, field] of refs) {
-        if (this.nodes.has(b)) this.edge(a, b, "ref", e, field)
-      }
-    }
-    const [db] = drawn.values()
-    for (const [file] of declared) {
-      if (drawn.has(file)) continue
-      if (db) this.gaps.otherModels(db, { file, line: 1 })
-      else this.gaps.noDatabase("Prisma", { file, line: 1 })
     }
   }
 
@@ -1167,8 +1217,13 @@ class Assembly {
           ? null
           : storeOf(s.spec)
         if (store) this.gaps.unreadable(on, store, at)
-        else if (isBuiltin(s.spec) || this.known(s.spec)) continue
         else if (
+          isBuiltin(s.spec) ||
+          this.known(s.spec) ||
+          this.libraries.some((l) => l.modules.test(s.spec))
+        ) {
+          continue
+        } else if (
           !ours.has(packageOf(s.spec)) &&
           (installed.has(packageOf(s.spec)) || /^[a-z][\w+.-]+:/.test(s.spec))
         ) {

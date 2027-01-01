@@ -1,6 +1,6 @@
 import ts from "typescript"
 
-import type { Call, Value } from "./value"
+import { showType, type Call, type Shape, type Type, type Value } from "./value"
 
 /**
  * What one file states, and nothing about what it means. Everything is kept
@@ -43,6 +43,8 @@ export type Decl = {
   models: { fn: string; model: Value; line: number }[]
   /** Every call it makes to something that is not its own local. */
   calls: Call[]
+  /** Classes, wherever in it they are written. */
+  classes: Shape[]
   /** First line that uses Convex's `ctx.storage`. */
   storage?: number
 }
@@ -119,10 +121,11 @@ export function extract(path: string, text: string): FileFacts {
           sql: [],
           models: [],
           calls: [],
+          classes: [],
         })
 
   const read = valueReader(lineOf)
-  const NONE: ReadonlySet<string> = new Set()
+  const NONE: Scope = []
 
   const walk = (owner: Decl, node: ts.Node) =>
     visit(node, { facts, owner, lineOf, sf, read, shadow: [], called: false })
@@ -166,6 +169,9 @@ export function extract(path: string, text: string): FileFacts {
       const name = st.name?.text ?? "default"
       if (exported) facts.exports[isDefault ? "default" : name] = name
       walk(decl(name, st), st)
+      if (ts.isClassDeclaration(st) || ts.isFunctionDeclaration(st)) {
+        facts.values[name] ??= read(st, NONE)
+      }
       continue
     }
     if (ts.isVariableStatement(st)) {
@@ -361,7 +367,7 @@ type Ctx = {
   sf: ts.SourceFile
   read: Reader
   /** Names a surrounding function redefines; they are not the module's. */
-  shadow: Set<string>[]
+  shadow: Scope
   called: boolean
 }
 
@@ -383,26 +389,14 @@ function visit(node: ts.Node, ctx: Ctx): void {
   }
 
   if (ts.isFunctionLike(node)) {
-    const names = new Set<string>()
-    for (const p of node.parameters) {
-      for (const n of bindingNames(p.name)) names.add(n)
-    }
-    ctx = { ...ctx, shadow: [...ctx.shadow, names], called: false }
+    ctx = { ...ctx, shadow: [...ctx.shadow, parameters(node)], called: false }
   } else if (ts.isBlock(node)) {
-    const names = new Set<string>()
-    for (const s of node.statements) {
-      if (ts.isVariableStatement(s)) {
-        for (const d of s.declarationList.declarations) {
-          for (const n of bindingNames(d.name)) names.add(n)
-        }
-      } else if (
-        (ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s)) &&
-        s.name
-      ) {
-        names.add(s.name.text)
-      }
-    }
+    const names = declared(node)
     if (names.size) ctx = { ...ctx, shadow: [...ctx.shadow, names] }
+  }
+  if (ts.isClassLike(node)) {
+    const made = ctx.read(node, ctx.shadow)
+    if (made.is === "class") owner.classes.push(made.shape)
   }
 
   if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
@@ -611,11 +605,13 @@ function readCall(node: ts.CallExpression | ts.NewExpression, ctx: Ctx) {
     facts.specs.push({ spec: required, line: lineOf(node), typeOnly: false })
     return
   }
-  const local = new Set(ctx.shadow.flatMap((s) => [...s]))
-  const made = ctx.read(node, local)
+  const made = ctx.read(node, ctx.shadow)
   if (made.is !== "call") return
-  if (!startsLocally(made)) owner.calls.push(made)
   const { callee, line } = made
+  // `db.model(…)` on a parameter: a library may still recognise it.
+  const onLocal =
+    callee.is === "member" && callee.of.is === "name" && !callee.of.means
+  if (onLocal || !startsLocally(made)) owner.calls.push(made)
   const options = made.args[0]
   if (callee.is === "name" && options?.is === "record") {
     const model = options.entries.find((e) => e.key === "model")
@@ -646,7 +642,9 @@ function startsLocally(v: Value): boolean {
   for (;;) {
     if (v.is === "call") v = v.callee
     else if (v.is === "member") v = v.of
-    else return v.is === "name" ? !!v.local : v.is !== "module"
+    else if (v.is === "name" && v.means) v = v.means
+    else if (v.is === "name") return !!v.local
+    else return v.is !== "module" && v.is !== "class"
   }
 }
 
@@ -728,23 +726,128 @@ const keyText = (n: ts.PropertyName) =>
     ? n.text
     : null
 
+/** `string | null` is a string that may be missing. */
+function typeOf(t: ts.TypeNode): Type {
+  if (ts.isArrayTypeNode(t)) return { name: "[]", of: [typeOf(t.elementType)] }
+  if (ts.isParenthesizedTypeNode(t)) return typeOf(t.type)
+  if (ts.isTypeReferenceNode(t)) {
+    const name = ts.isIdentifier(t.typeName) ? t.typeName : t.typeName.right
+    return { name: name.text, of: (t.typeArguments ?? []).map(typeOf) }
+  }
+  if (ts.isUnionTypeNode(t)) {
+    const parts = t.types
+      .map(typeOf)
+      .filter((x) => !/^(null|undefined)$/.test(x.name))
+    return parts.length === 1
+      ? parts[0]
+      : { name: parts.map(showType).join(" | "), of: [] }
+  }
+  if (ts.isTypeLiteralNode(t)) return { name: "object", of: [] }
+  return { name: t.getText().replace(/\s+/g, " "), of: [] }
+}
+
 /** One per file: the same expression is always the same Value. */
-type Reader = (n: ts.Expression, local: ReadonlySet<string>) => Value
+type Readable = ts.Expression | ts.ClassDeclaration | ts.FunctionDeclaration
+type Reader = (n: Readable, local: Scope) => Value
+
+/** The names of surrounding functions and blocks, and what each was given. */
+type Scope = readonly ReadonlyMap<string, Readable | null>[]
+
+function parameters(f: ts.SignatureDeclaration) {
+  const names = new Map<string, null>()
+  for (const p of f.parameters) {
+    for (const n of bindingNames(p.name)) names.set(n, null)
+  }
+  return names
+}
+
+function declared(block: ts.Block) {
+  const names = new Map<string, Readable | null>()
+  for (const s of block.statements) {
+    if (ts.isVariableStatement(s)) {
+      const fixed = s.declarationList.flags & ts.NodeFlags.Const
+      for (const d of s.declarationList.declarations) {
+        for (const n of bindingNames(d.name)) names.set(n, null)
+        if (fixed && ts.isIdentifier(d.name) && d.initializer) {
+          names.set(d.name.text, d.initializer)
+        }
+      }
+    } else if (ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s)) {
+      if (s.name) names.set(s.name.text, s)
+    }
+  }
+  return names
+}
+
+/** What a function gives back, if there is only one thing it can be. */
+function given(body: ts.Block): ts.Expression | null {
+  const last = body.statements.at(-1)
+  const plain = body.statements
+    .slice(0, -1)
+    .every(
+      (s) =>
+        ts.isVariableStatement(s) ||
+        ts.isExpressionStatement(s) ||
+        ts.isFunctionDeclaration(s) ||
+        ts.isClassDeclaration(s)
+    )
+  return plain && last && ts.isReturnStatement(last)
+    ? (last.expression ?? null)
+    : null
+}
 
 function valueReader(lineOf: (n: ts.Node) => number): Reader {
   const known = new Map<ts.Node, Value>()
   const read: Reader = (node, local) => {
-    const n = unwrap(node)
+    const n =
+      ts.isClassDeclaration(node) || ts.isFunctionDeclaration(node)
+        ? node
+        : unwrap(node as ts.Expression)
     let v = known.get(n)
     if (!v) known.set(n, (v = make(n, local)))
     return v
   }
-  const make = (n: ts.Expression, local: ReadonlySet<string>): Value => {
+  const marks = (n: ts.Node, local: Scope) =>
+    ts.canHaveDecorators(n)
+      ? (ts.getDecorators(n) ?? []).map((d) => read(d.expression, local))
+      : []
+  const shape = (n: ts.ClassLikeDeclaration, local: Scope) => ({
+    name: n.name?.text ?? "",
+    line: lineOf(n.name ?? n),
+    bases: (n.heritageClauses ?? [])
+      .filter((h) => h.token === ts.SyntaxKind.ExtendsKeyword)
+      .flatMap((h) => h.types.map((t) => read(t.expression, local))),
+    marks: marks(n, local),
+    members: n.members.flatMap((m) => {
+      const name = m.name && keyText(m.name as ts.PropertyName)
+      if (!name || !ts.isPropertyDeclaration(m)) return []
+      return [
+        {
+          name,
+          line: lineOf(m.name),
+          type: m.type ? typeOf(m.type) : null,
+          marks: marks(m, local),
+          value: m.initializer ? read(m.initializer, local) : null,
+        },
+      ]
+    }),
+  })
+  const make: Reader = (n, local): Value => {
+    if (ts.isClassDeclaration(n) || ts.isClassExpression(n)) {
+      return { is: "class", shape: shape(n, local) }
+    }
     if (ts.isStringLiteralLike(n)) return { is: "text", text: n.text }
     if (ts.isIdentifier(n)) {
-      return local.has(n.text)
-        ? { is: "name", name: n.text, local: true }
-        : { is: "name", name: n.text }
+      for (let i = local.length - 1; i >= 0; i--) {
+        const was = local[i].get(n.text)
+        if (was === undefined) continue
+        const v: Value = { is: "name", name: n.text, local: true }
+        // Set after `v` is known, so a name that leads to itself ends here.
+        known.set(n, v)
+        if (was) v.means = read(was, local.slice(0, i + 1))
+        return v
+      }
+      return { is: "name", name: n.text }
     }
     if (ts.isPropertyAccessExpression(n)) {
       return { is: "member", of: read(n.expression, local), name: n.name.text }
@@ -815,16 +918,21 @@ function valueReader(lineOf: (n: ts.Node) => number): Reader {
         options: [read(n.whenTrue, local), read(n.whenFalse, local)],
       }
     }
-    if (ts.isArrowFunction(n) || ts.isFunctionExpression(n)) {
-      const names = new Set(local)
-      for (const p of n.parameters) {
-        for (const x of bindingNames(p.name)) names.add(x)
+    if (
+      ts.isArrowFunction(n) ||
+      ts.isFunctionExpression(n) ||
+      ts.isFunctionDeclaration(n)
+    ) {
+      const inside = [...local, parameters(n)]
+      if (!n.body) return { is: "function", gives: null }
+      if (!ts.isBlock(n.body)) {
+        return { is: "function", gives: read(n.body, inside) }
       }
-      if (!ts.isBlock(n.body))
-        return { is: "function", gives: read(n.body, names) }
-      const only = n.body.statements.length === 1 ? n.body.statements[0] : null
-      const given = only && ts.isReturnStatement(only) ? only.expression : null
-      return { is: "function", gives: given ? read(given, names) : null }
+      const gives = given(n.body)
+      return {
+        is: "function",
+        gives: gives && read(gives, [...inside, declared(n.body)]),
+      }
     }
     if (ts.isNumericLiteral(n) || ts.isRegularExpressionLiteral(n)) {
       return { is: "literal", text: n.text }

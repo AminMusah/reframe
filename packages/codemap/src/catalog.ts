@@ -142,12 +142,11 @@ export function serviceForPackage(spec: string): ServiceInfo | null {
 
 /** They define tables in ways nothing here reads yet. */
 const STORES: [RegExp, string][] = [
-  [/^mongoose$/, "Mongoose"],
+  [/^(@nestjs\/)?mongoose$/, "Mongoose"],
   [/^drizzle-orm\/[a-z]+-core$/, "Drizzle"],
   [/^convex\/server$/, "Convex"],
   [/^(@nestjs\/)?typeorm$/, "TypeORM"],
   [/^(@nestjs\/)?sequelize(-typescript)?$/, "Sequelize"],
-  [/^@nestjs\/mongoose$/, "Mongoose through NestJS"],
   [/^@mikro-orm\//, "MikroORM"],
   [/^(objection|knex|bookshelf|kysely|waterline)$/, "$&"],
   [/^@typegoose\/typegoose$/, "Typegoose"],
@@ -250,6 +249,8 @@ export const DATABASES = {
   redis: db("redis", "Redis", false, "key"),
   supabase: db("supabase", "Supabase", true),
   convex: db("convex", "Convex database", false),
+  /** Tables are declared, and nothing says for which engine. */
+  sql: db("sql", "SQL database", true),
 } as const
 
 /** The export that opens a connection. Error classes and types do not count. */
@@ -273,6 +274,19 @@ const CLIENTS: Record<string, [keyof typeof DATABASES, RegExp]> = {
   "@upstash/redis": ["redis", /^Redis$/],
   "@supabase/supabase-js": ["supabase", /^createClient$/],
   "@supabase/ssr": ["supabase", /^create(Browser|Server)Client$/],
+}
+
+/** Drivers that an ORM loads by itself, so no code imports them. */
+const DRIVERS: Record<string, keyof typeof DATABASES> = {
+  sqlite3: "sqlite",
+  "sql.js": "sqlite",
+  mariadb: "mysql",
+  tedious: "mssql",
+  "pg-native": "postgres",
+}
+export function driverFor(pkg: string): keyof typeof DATABASES | null {
+  if (Object.hasOwn(DRIVERS, pkg)) return DRIVERS[pkg]
+  return Object.hasOwn(CLIENTS, pkg) ? CLIENTS[pkg][0] : null
 }
 
 export const hasClient = (spec: string) =>

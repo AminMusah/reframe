@@ -9,8 +9,11 @@ export type Value =
   | { is: "joined"; parts: Value[] }
   /** A number, a boolean, a pattern: shown, never followed. */
   | { is: "literal"; text: string }
-  /** `local` names belong to a surrounding function, not to the file. */
-  | { is: "name"; name: string; local?: true }
+  /**
+   * `local` names belong to a surrounding function, not to the file. `means`
+   * is what one was given there; a parameter has none.
+   */
+  | { is: "name"; name: string; local?: true; means?: Value }
   /** A whole module: `require("x")`. `file` once it is known to be ours. */
   | { is: "module"; spec: string; file?: string }
   | { is: "member"; of: Value; name: string }
@@ -20,10 +23,35 @@ export type Value =
   /** `a || b`, `a ?? b`, `c ? a : b`: it is one of these. */
   | { is: "either"; options: Value[] }
   | { is: "function"; gives: Value | null }
+  | { is: "class"; shape: Shape }
   /** Something with no meaning here. It can be named in a gap, never ignored. */
   | { is: "opaque"; what: string }
 
 export type Call = { is: "call"; callee: Value; args: Value[]; line: number }
+/** A class, and what is written on it: decorators, annotations, attributes. */
+export type Shape = {
+  name: string
+  line: number
+  bases: Value[]
+  marks: Value[]
+  members: Member[]
+}
+export type Member = {
+  name: string
+  line: number
+  type: Type | null
+  marks: Value[]
+  value: Value | null
+}
+/** `Order[]` is a "[]" of Order; `Ref<Order>` is a Ref of Order. */
+export type Type = { name: string; of: Type[] }
+
+export function showType(t: Type | null): string {
+  if (!t) return ""
+  if (t.name === "[]") return `${showType(t.of[0] ?? null)}[]`
+  return t.of.length ? `${t.name}<${t.of.map(showType).join(", ")}>` : t.name
+}
+
 export type Entry = { key: string; value: Value; line: number }
 
 /** A few words for the screen. Nothing may be decided by reading them. */
@@ -56,6 +84,8 @@ export function show(v: Value): string {
       return v.options.map(show).join(" | ")
     case "function":
       return "function"
+    case "class":
+      return v.shape.name
     case "opaque":
       return "…"
   }
