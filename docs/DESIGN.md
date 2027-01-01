@@ -4,7 +4,7 @@ _Agreed 2026-09-12. Reframe turns a freeform diagram into a coding-agent prompt 
 
 ## Product loop
 
-1. User draws in Excalidraw. That is the only input — no intent field, no diagram-type picker.
+1. User draws in Excalidraw. That is the only input — no intent field, no diagram-type picker. (The live map, below, is a second and separate one: it reads code, and never mixes with drawings.)
 2. User clicks **Reframe**. The client exports a PNG and a compacted scene graph; both go to the model.
 3. The model **interviews** the user one question at a time. Each question has options plus a free-text "something else" escape hatch. The model decides when it has enough; the user can also end it at any point with a quiet **"Enough — write the brief"** link under the options (no model round-trip). There is no hard cap on turns.
 4. A separate call writes a **brief** (streamed) in a fixed structure, ready to paste into Claude Code or Cursor.
@@ -243,6 +243,20 @@ Deleting a node deletes the arrows bound to it (and their labels); a one-ended a
 The canvas is the input, so the interviewer handles this itself — but it asks first: when the canvas is essentially a picture of a diagram, its first question offers "Redraw it as editable shapes" / "Interview me from the picture as it is"; only when the author picks the redraw (or asks in their own words) does the model return a **`sketch` turn** `{ text, instruction, mode: add|replace }` instead of a question. The client then, behind the scenes: exports the canvas PNG → `sketchActions.fromReference` (Node, stores nothing, deletes the PNG after reading) asks a vision model for `{ canvas: {w,h}, nodes: [{ref,type,label,x,y,w,h}], arrows: [{from,to,label,bidirectional}] }` on a grid whose longer side is 100 (`lib/llm/sketch.ts`) → `lib/edits/sketch-apply.ts` lays it out and builds shapes via `convertToExcalidrawElements` plus hand-bound arrows (`buildArrow`, shared with edits). The card shows progress, then the same **Accept / Undo** as an edit; Accept rebases the interview onto the sketched drawing. `replace` deletes non-image, non-frame elements and places the sketch under the pictures; `add` goes below everything.
 
 Layout is corrected client-side because the model cannot be trusted with it: every box is at least wide/tall enough for its label (~11 px per character, 28 px per line, plus padding); the whole sketch (positions and sizes together, so containers keep containing) is scaled up until no two boxes are within 32 px — or, for boxes joined by a labelled arrow, within the label's width — capped at 2×; container-ish pairs (much larger box holding ≥ 50 % of the smaller) are not crowding. Arrows sharing a pair of boxes (one each way) attach at offset points so they run side by side. Sketches are ≥ 1100 px wide. Text nodes that duplicate an arrow's label are dropped, and the sketch prompt keeps arrow labels to a few words. There is no manual "sketch" box in the UI (tried, removed: it made the author do the deciding).
+
+### Live map — stage 1 built on branch `live-map` (2027-01-01)
+
+A map of a real codebase, kept in step with it while you or an agent work. `pnpm map <folder>` scans the project, opens `/map` and watches until stopped. Development only: production shows one line of text there.
+
+- **Scanner** (`packages/codemap`): a pure `scan(files, name)` over the TypeScript syntax tree. No AI model, nothing in the project is run, env **names** are read but never values. Knows TS/JS with Convex, Postgres (SQL migrations) and MongoDB. Every box and line carries the file and line that prove it. What it cannot identify is "Unknown service", dotted, never a guess. Fix general rules; never special-case a project, and never edit `test/history.expected.ts` to match the output.
+- **Local program**: reads the project and never writes to it. Listens on 127.0.0.1 only, accepts Reframe's origin and a token made fresh each run. Nothing about the project goes to Convex. Layout, corrections and the last map seen are in `~/.reframe/maps`.
+- **Levels**: the top shows only what runs or stores data; three or more services of one kind are grouped. Opening an app shows its folders and shared packages; opening a database shows its tables. Another app that only shares a package is left out.
+- **Changes** stay marked (new / changed / removed) until **Mark as seen**; a change further in marks the box that holds it. Formatting and edits inside functions are not changes. A file with a syntax error keeps what it last said.
+- **Layout**: a box that has a place keeps it; only new ones are placed.
+- **Corrections** (rename, hide, group) change the map only, can be undone, and ask for a second look when the code they were based on changes. No adding boxes by hand.
+- Client code imports `view`, `protocol` and `types` directly, not the package index, which would pull in the TypeScript compiler.
+
+Agreed, not built: **stage 2**, edits on the map become dashed *proposals*; "Make this change in the codebase?" is asked once per set; the agent collects the approved task over MCP (copy/paste as fallback) and works on its own git branch; a proposal turns solid only when the scanner finds it in the code. The program itself never changes code or starts agents. Also later: a switcher for agent worktrees, and testing the deployed site's connection to a local program before any public release.
 
 ## Open items (decide when reached)
 

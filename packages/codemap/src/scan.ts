@@ -1,0 +1,1100 @@
+import { posix } from "node:path"
+
+import {
+  DATABASES,
+  databaseForImport,
+  FRAMEWORKS,
+  isPlaceholderHost,
+  serviceForHost,
+  serviceForPackage,
+  signInForEnv,
+  titleOf,
+  type DatabaseInfo,
+  type ServiceInfo,
+} from "./catalog"
+import { extract, MODULE, type Decl, type FileFacts } from "./extract"
+import {
+  definition,
+  manifests,
+  parseJson,
+  Resolver,
+  toSource,
+  type Files,
+  type Manifest,
+  type Target,
+} from "./resolve"
+import { mentioned, replay, type SqlTable } from "./sql"
+import {
+  edgeKey,
+  type ArchMap,
+  type Evidence,
+  type MapEdge,
+  type MapNode,
+} from "./types"
+
+/**
+ * Files in, architecture out. No disk, no clock, no network, no model: the
+ * same files always give the same map.
+ */
+
+const CODE = /\.[cm]?[jt]sx?$/
+const SKIP =
+  /(^|\/)(node_modules|dist|build|out|coverage|vendor|_generated|generated|__generated__|\.[^/]+)\//
+const TEST =
+  /(^|\/)(tests?|__tests__|__mocks__|e2e|cypress|playwright|fixtures|__fixtures__|testing|examples?|stories)\/|[.-](test|spec|stories|e2e|bench)\.[^/]+$|[./-]test-(support|utils?|helpers?|server)\.[^/]+$/
+const CONFIG = /(^|\/)[^/]+\.config\.[^/]+$|(^|\/)\.[^/]+$/
+const DTS = /\.d\.[cm]?ts$/
+
+/** Files the map is made from. Tests describe the system; they are not it. */
+export const isSource = (p: string) =>
+  CODE.test(p) &&
+  !SKIP.test(p) &&
+  !TEST.test(p) &&
+  !CONFIG.test(p) &&
+  !DTS.test(p)
+
+/** Everything worth reading, and the only things ever read. Never `.env`. */
+export const isRelevant = (p: string) =>
+  isSource(p) ||
+  (!SKIP.test(p) &&
+    !TEST.test(p) &&
+    /(^|\/)(package\.json|[tj]sconfig[^/]*\.json|convex\.json|vercel\.json|pnpm-workspace\.yaml|fly\.toml|wrangler\.(toml|jsonc?)|(docker-)?compose[^/]*\.ya?ml)$|\.(sql|prisma)$/.test(
+      p
+    ))
+
+/** Parses survive between scans; a file is read again only when it changes. */
+export type Cache = Map<string, { text: string; facts: FileFacts }>
+
+/** One kind of thing that runs, or a shared package. */
+type Unit = {
+  id: string
+  dir: string
+  kind: "app" | "package"
+  name: string
+  tech?: string
+  convex?: boolean
+  manifest?: Manifest
+  evidence: Evidence[]
+  files: string[]
+}
+
+type Use = {
+  node: string
+  file: string
+  line: number
+  unsure?: boolean
+  /** A query's text names a table; only a client proves the connection. */
+  textOnly?: boolean
+}
+
+/** Constants that hold an address the program itself talks to. */
+const ENDPOINT =
+  /(api|base|auth|authorize|authorization|token|oauth|endpoint|origin|webhook|gateway)s?[_-]?(url|uri|host|origin|base|endpoint)?$|(api|base|auth|oauth|token|webhook)[_-]?\w*(url|uri|host|origin|endpoint)$/i
+
+/** Clients that talk to an app built on the same framework. */
+const PEERS: Record<string, string> = { "eve/client": "eve" }
+
+export function scan(
+  files: Files,
+  projectName: string,
+  cache: Cache = new Map()
+): ArchMap {
+  const broken: string[] = []
+  const facts = new Map<string, FileFacts>()
+  for (const [path, text] of files) {
+    if (!isSource(path)) continue
+    const old = cache.get(path)
+    let f = old?.text === text ? old.facts : null
+    if (!f) {
+      f = extract(path, text)
+      // Half-typed code: keep what the file last said, and say so.
+      if (f.broken && old && !old.facts.broken) {
+        broken.push(path)
+        facts.set(path, old.facts)
+        continue
+      }
+      cache.set(path, { text, facts: f })
+    }
+    if (f.broken) broken.push(path)
+    facts.set(path, f)
+  }
+  for (const p of cache.keys()) if (!files.has(p)) cache.delete(p)
+  return new Assembly(files, facts, projectName, broken.sort()).map()
+}
+
+class Assembly {
+  private nodes = new Map<string, MapNode>()
+  private edges = new Map<string, MapEdge>()
+  private notes: string[] = []
+  private packages: Manifest[]
+  private resolver: Resolver
+  private units: Unit[] = []
+  private unitOf = new Map<string, Unit>()
+  /** Outside things each declaration touches: "file\0decl" → uses. */
+  private uses = new Map<string, Use[]>()
+  private reached = new Set<string>()
+
+  constructor(
+    private files: Files,
+    private facts: Map<string, FileFacts>,
+    private projectName: string,
+    private broken: string[]
+  ) {
+    this.packages = manifests(files)
+    this.resolver = new Resolver(files, this.packages)
+  }
+
+  map(): ArchMap {
+    this.findUnits()
+    this.addTree()
+    this.findUses()
+    this.addTables()
+    this.addCodeEdges()
+    const packages = this.follow()
+    this.markUnused()
+    const byId = <T extends { id: string }>(a: T, b: T) =>
+      a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+    return {
+      name: this.projectName,
+      nodes: [...this.nodes.values()].sort(byId),
+      edges: [...this.edges.entries()]
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([, e]) => e),
+      packages,
+      broken: this.broken,
+      notes: this.notes,
+    }
+  }
+
+  /* ---------- what runs ---------- */
+
+  private findUnits() {
+    const sources = [...this.facts.keys()]
+    const inDir = (dir: string) => (p: string) =>
+      dir === "" || p.startsWith(`${dir}/`)
+
+    for (const m of this.packages) {
+      const at = posix.join(m.dir, "package.json")
+      const own = sources.filter(
+        (p) =>
+          inDir(m.dir)(p) &&
+          !this.packages.some(
+            (o) => o !== m && o.dir.length > m.dir.length && inDir(o.dir)(p)
+          )
+      )
+      if (!own.length) continue
+      const fw = FRAMEWORKS.find(([re]) => [...m.deps].some((d) => re.test(d)))
+      const vite = !fw && m.deps.has("vite") && m.deps.has("react")
+      // What the script ends in is what stays running; a library's "dev"
+      // usually ends in a compiler.
+      const starts = ["start", "dev", "serve"].some((s) => {
+        const last = m.scripts[s]?.split("&&").at(-1)
+        return (
+          !!last &&
+          !/\b(tsc|tsup|turbo|nx|rollup|unbuild|tsdown|storybook)\b/.test(last)
+        )
+      })
+      const eve =
+        m.deps.has("eve") &&
+        ["start", "dev"].some((s) => /\beve\b/.test(m.scripts[s] ?? ""))
+      // The root of a monorepo only holds the others.
+      const holder = m.workspaces && !fw && this.packages.length > 1
+      if (holder) continue
+      const single = this.packages.filter((p) => !p.workspaces).length <= 1
+      const alone = m.dir === "" || single
+      // A UI kit depends on Next.js too; only something that starts is an app.
+      const runs = starts
+      this.units.push({
+        id: `${runs || alone ? "app" : "package"}:${m.dir || "."}`,
+        dir: m.dir,
+        kind: runs || alone ? "app" : "package",
+        name:
+          alone && (fw || vite)
+            ? (fw?.[2] ?? "Frontend")
+            : m.dir
+              ? sentence(posix.basename(m.dir))
+              : sentence(m.name.replace(/^@[^/]+\//, "")),
+        tech: fw?.[1] ?? (vite ? "React" : eve ? "eve" : undefined),
+        manifest: m,
+        evidence: [{ file: at, line: this.lineIn(at, /"name"/) }],
+        files: [],
+      })
+    }
+    if (!this.units.some((u) => u.dir === "") && !this.packages.length) {
+      if (sources.length)
+        this.units.push({
+          id: "app:.",
+          dir: "",
+          kind: "app",
+          name: sentence(this.projectName),
+          evidence: [{ file: sources[0], line: 1 }],
+          files: [],
+        })
+    }
+    this.findConvex(sources)
+    this.units.sort((a, b) => b.dir.length - a.dir.length)
+    for (const p of sources) {
+      const u = this.units.find((x) => inDir(x.dir)(p))
+      if (!u) continue
+      u.files.push(p)
+      this.unitOf.set(p, u)
+    }
+    this.units = this.units.filter((u) => u.files.length)
+  }
+
+  /** A Convex functions folder is a deployment of its own. */
+  private findConvex(sources: string[]) {
+    for (const m of this.packages) {
+      if (!m.deps.has("convex")) continue
+      const cfg = parseJson(this.files.get(posix.join(m.dir, "convex.json")))
+      const dir = posix
+        .join(
+          m.dir,
+          typeof cfg?.functions === "string" ? cfg.functions : "convex"
+        )
+        .replace(/\/$/, "")
+      const proof = sources.find(
+        (p) =>
+          p.startsWith(`${dir}/`) &&
+          Object.values(this.facts.get(p)!.imports).some((i) =>
+            /(_generated\/server|^convex\/server)$/.test(i.spec)
+          )
+      )
+      if (!proof) continue
+      const others = this.units.some((u) => u.name === "Backend")
+      this.units.push({
+        id: `app:${dir}`,
+        dir,
+        kind: "app",
+        name: others ? "Convex backend" : "Backend",
+        tech: "Convex",
+        convex: true,
+        evidence: [{ file: proof, line: 1 }],
+        files: [],
+      })
+    }
+  }
+
+  private lineIn(file: string, re: RegExp): number {
+    const lines = (this.files.get(file) ?? "").split("\n")
+    return (
+      Math.max(
+        0,
+        lines.findIndex((l) => re.test(l))
+      ) + 1
+    )
+  }
+
+  /* ---------- folders and files ---------- */
+
+  private addTree() {
+    for (const u of this.units) {
+      this.nodes.set(u.id, {
+        id: u.id,
+        kind: u.kind,
+        name: u.name,
+        tech: u.tech,
+        evidence: u.evidence,
+      })
+      // `src` on its own says nothing; start below it.
+      const inside = (p: string) => (u.dir ? p.slice(u.dir.length + 1) : p)
+      const allSrc = u.files.every((p) => inside(p).startsWith("src/"))
+      for (const p of u.files) {
+        const parts = inside(p).split("/")
+        let parent = u.id
+        for (let i = 1; i < parts.length; i++) {
+          if (allSrc && i === 1) continue
+          const dir = posix.join(u.dir, ...parts.slice(0, i))
+          const id = `folder:${dir}`
+          if (!this.nodes.has(id)) {
+            this.nodes.set(id, {
+              id,
+              kind: "folder",
+              name: parts[i - 1],
+              parent,
+              evidence: [{ file: p, line: 1 }],
+            })
+          }
+          parent = id
+        }
+        this.nodes.set(`file:${p}`, {
+          id: `file:${p}`,
+          kind: "file",
+          name: parts[parts.length - 1],
+          parent,
+          route: u.tech === "Next.js" ? nextRoute(inside(p)) : undefined,
+          evidence: [{ file: p, line: 1 }],
+        })
+      }
+    }
+  }
+
+  /* ---------- databases and services ---------- */
+
+  private use(
+    file: string,
+    decl: string,
+    node: string,
+    line: number,
+    { unsure, textOnly }: Pick<Use, "unsure" | "textOnly"> = {}
+  ) {
+    const k = `${file}\0${decl}`
+    const list = this.uses.get(k) ?? []
+    if (!list.some((u) => u.node === node && u.line === line)) {
+      list.push({ node, file, line, unsure, textOnly })
+      this.uses.set(k, list)
+    }
+  }
+
+  private service(info: ServiceInfo, unknown = false): string {
+    const id = `service:${info.id}`
+    if (!this.nodes.has(id)) {
+      this.nodes.set(id, {
+        id,
+        kind: "service",
+        name: info.name,
+        category: info.category,
+        unknown: unknown || undefined,
+        evidence: [],
+      })
+    }
+    return id
+  }
+
+  private database(info: DatabaseInfo): string {
+    const id = `database:${info.id}`
+    if (!this.nodes.has(id)) {
+      this.nodes.set(id, {
+        id,
+        kind: "database",
+        name: info.name,
+        evidence: [],
+      })
+    }
+    return id
+  }
+
+  private prove(id: string, e: Evidence) {
+    const list = this.nodes.get(id)!.evidence
+    if (!list.some((x) => x.file === e.file && x.line === e.line)) list.push(e)
+  }
+
+  private findUses() {
+    for (const [path, f] of this.facts) {
+      for (const [name, d] of Object.entries(f.decls)) {
+        for (const r of d.refs) {
+          const i = Object.hasOwn(f.imports, r.root) ? f.imports[r.root] : null
+          if (!i || i.typeOnly || this.resolver.resolve(i.spec, path)) continue
+          // `import * as pg` / default: the member says what is used.
+          const member =
+            (i.name === "*" || i.name === "default") && r.path[0]
+              ? r.path[0]
+              : i.name
+          const base = databaseForImport(i.spec, member)
+          const info = base ? null : serviceForPackage(i.spec)
+          const id = base
+            ? this.database(base)
+            : info
+              ? this.service(info)
+              : null
+          if (!id) continue
+          this.prove(id, { file: path, line: r.line })
+          this.use(path, name, id, r.line)
+        }
+        for (const r of d.refs) {
+          const i = Object.hasOwn(f.imports, r.root) ? f.imports[r.root] : null
+          const framework = i && !i.typeOnly ? PEERS[i.spec] : undefined
+          if (!framework) continue
+          const peers = this.units.filter((u) => u.tech === framework)
+          for (const p of peers) {
+            this.use(path, name, p.id, r.line, { unsure: peers.length > 1 })
+          }
+        }
+        for (const m of d.models) {
+          // The AI SDK and eve send a bare "provider/model" to the gateway.
+          const i = Object.hasOwn(f.imports, m.fn) ? f.imports[m.fn] : null
+          const model = m.model.startsWith("$")
+            ? this.constant(f, m.model.slice(1))
+            : m.model
+          if (!i || !/^(ai|eve)$/.test(i.spec)) continue
+          if (!model || !/^[a-z0-9-]+\/[\w.:-]+$/i.test(model)) continue
+          const id = this.service(serviceForPackage("@ai-sdk/gateway")!)
+          this.prove(id, { file: path, line: m.line })
+          this.use(path, name, id, m.line)
+        }
+        for (const e of d.env) {
+          const info = signInForEnv(e.name)
+          if (!info) continue
+          const id = this.service(info)
+          this.prove(id, { file: path, line: e.line })
+          this.use(path, name, id, e.line)
+        }
+        this.findAddresses(path, name, d, f)
+      }
+    }
+    this.findConvexData()
+    this.findPrisma()
+  }
+
+  /** Plain web addresses count only where the code really calls them. */
+  private findAddresses(path: string, name: string, d: Decl, f: FileFacts) {
+    const value = Object.hasOwn(f.strings, name) ? f.strings[name] : null
+    const host =
+      value && ENDPOINT.test(name)
+        ? /^(?:(?:https?|wss?):\/\/)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)(?=[/:]|$)/i.exec(
+            value
+          )?.[1]
+        : undefined
+    const urls = [...d.urls]
+    if (host && (/^(https?|wss?):/.test(value!) || serviceForHost(host))) {
+      urls.push({ host: host.toLowerCase(), line: d.line, called: true })
+    }
+    for (const u of urls) {
+      const requested =
+        u.called ||
+        (u.host !== null && (d.requests || this.requestedVia(path, name, f)))
+      if (!requested) continue
+      let id: string | null = null
+      if (u.host === null) {
+        id = this.addressFromEnv(u.env!)
+      } else if (!isPlaceholderHost(u.host)) {
+        const known = serviceForHost(u.host)
+        id = known
+          ? this.service(known)
+          : this.service(
+              {
+                id: `host-${u.host}`,
+                name: u.host,
+                category: "unknown",
+              },
+              true
+            )
+      }
+      if (!id) continue
+      if (!id.startsWith("app:")) this.prove(id, { file: path, line: u.line })
+      this.use(path, name, id, u.line)
+    }
+  }
+
+  /** `SEARCH_AGENT_URL` names the app in `search-agent`, if there is one. */
+  private addressFromEnv(env: string): string | null {
+    const slug = env
+      .toLowerCase()
+      .replace(/^(next_public|vite|expo_public)_/, "")
+      .replace(
+        /_(api|base|server|service|host|origin|endpoint|url|uri)(?=_|$)/g,
+        ""
+      )
+      .replaceAll("_", "-")
+    if (!slug || slug === env.toLowerCase().replaceAll("_", "-")) return null
+    const app = this.units.find(
+      (u) => u.kind === "app" && posix.basename(u.dir) === slug
+    )
+    if (app) return app.id
+    return this.service(
+      { id: `env-${slug}`, name: sentence(slug), category: "unknown" },
+      true
+    )
+  }
+
+  /** A constant address, used in the same file by something that requests. */
+  private requestedVia(path: string, name: string, f: FileFacts): boolean {
+    // A function that builds a link is not a request, whoever calls it.
+    if (!Object.hasOwn(f.strings, name)) return false
+    for (const [g, facts] of this.facts) {
+      const local =
+        g === path
+          ? name
+          : Object.entries(facts.imports).find(
+              ([, i]) =>
+                !i.typeOnly &&
+                Object.entries(f.exports).some(
+                  ([as, l]) => l === name && as === i.name
+                ) &&
+                this.resolver.resolve(i.spec, g) === path
+            )?.[0]
+      if (!local) continue
+      for (const d of Object.values(facts.decls)) {
+        if (d.requests && d.refs.some((r) => r.root === local)) return true
+      }
+    }
+    return false
+  }
+
+  private findConvexData() {
+    for (const u of this.units) {
+      if (!u.convex) continue
+      for (const p of u.files) {
+        for (const [name, d] of Object.entries(this.facts.get(p)!.decls)) {
+          const first = d.tableCalls.find((c) => c.viaDb)
+          if (first) {
+            const id = this.database(DATABASES.convex)
+            this.prove(id, { file: p, line: first.line })
+            this.use(p, name, id, first.line)
+          }
+          if (d.storage) this.storage(p, name, d.storage)
+        }
+      }
+    }
+  }
+
+  private storage(file: string, decl: string, line: number) {
+    const db = this.database(DATABASES.convex)
+    const id = "storage:convex"
+    if (!this.nodes.has(id)) {
+      this.nodes.set(id, {
+        id,
+        kind: "storage",
+        name: "File storage",
+        parent: db,
+        evidence: [],
+      })
+    }
+    this.prove(id, { file, line })
+    this.use(file, decl, id, line)
+  }
+
+  /* ---------- tables ---------- */
+
+  private addTable(
+    db: string,
+    name: string,
+    evidence: Evidence,
+    fields: MapNode["fields"]
+  ): string {
+    const id = `table:${db.slice("database:".length)}/${name}`
+    const old = this.nodes.get(id)
+    if (old) {
+      if (fields?.length && !old.fields?.length) old.fields = fields
+      this.prove(id, evidence)
+    } else {
+      this.nodes.set(id, {
+        id,
+        kind: "table",
+        name,
+        parent: db,
+        fields,
+        evidence: [evidence],
+      })
+    }
+    return id
+  }
+
+  private addTables() {
+    this.addConvexTables()
+    this.addOrmTables()
+    this.addSqlTables()
+    this.addCollections()
+  }
+
+  private addConvexTables() {
+    for (const u of this.units) {
+      if (!u.convex) continue
+      const refs: { from: string; field: string; to: string; e: Evidence }[] =
+        []
+      for (const p of u.files) {
+        const f = this.facts.get(p)!
+        const rows = f.tables.filter((t) => t.source === "convex" && !t.local)
+        const named = f.schemaRefs.flatMap((r) => {
+          const hit = this.tableBehind(f, r.local)
+          if (!hit) {
+            this.notes.push(
+              r.name === "*"
+                ? `${p} adds tables from ${r.local || "elsewhere"} that could not be followed`
+                : `${p}: the definition of table "${r.name}" could not be followed`
+            )
+            if (r.name === "*") return []
+          }
+          return [{ t: hit, name: r.name, file: hit?.file ?? p }]
+        })
+        const all = [
+          ...rows.map((t) => ({ t, name: t.name, file: p })),
+          ...named,
+        ]
+        if (!all.length) continue
+        const db = this.database(DATABASES.convex)
+        for (const { t, name, file } of all) {
+          const e = { file, line: t?.line ?? 1 }
+          this.prove(db, e)
+          const id = this.addTable(db, name, e, t?.fields ?? [])
+          for (const r of t?.refs ?? []) {
+            if (r.table === "_storage") continue
+            refs.push({ from: id, field: r.field, to: r.table, e })
+          }
+        }
+      }
+      for (const r of refs) {
+        const to = `table:convex/${r.to}`
+        if (this.nodes.has(to)) this.edge(r.from, to, "ref", r.e, r.field)
+      }
+    }
+  }
+
+  private tableBehind(f: FileFacts, local: string) {
+    const own = f.tables.find((t) => t.local === local)
+    if (own) return { ...own, file: f.path }
+    const i = Object.hasOwn(f.imports, local) ? f.imports[local] : null
+    const file = i && this.resolver.resolve(i.spec, f.path)
+    if (!file) return null
+    for (const d of definition(this.facts, this.resolver, file, i.name)) {
+      const t = this.facts.get(d.file)!.tables.find((x) => x.local === d.name)
+      if (t) return { ...t, file: d.file }
+    }
+    return null
+  }
+
+  private sqlDatabase(): string | null {
+    for (const d of Object.values(DATABASES)) {
+      if (d.sql && this.nodes.has(`database:${d.id}`)) return `database:${d.id}`
+    }
+    return null
+  }
+
+  private codeTables = false
+
+  private addOrmTables() {
+    const drizzle = new Map<string, string>()
+    const later: (() => void)[] = []
+    for (const [p, f] of this.facts) {
+      for (const t of f.tables) {
+        if (t.source === "convex") continue
+        const db =
+          t.source === "mongoose"
+            ? this.nodes.has("database:mongodb")
+              ? "database:mongodb"
+              : null
+            : this.sqlDatabase()
+        if (!db) continue
+        const e = { file: p, line: t.line }
+        const id = this.addTable(db, t.name, e, t.fields)
+        if (t.source === "drizzle") {
+          this.codeTables = true
+          drizzle.set(t.local, id)
+        }
+        later.push(() => {
+          for (const r of t.refs) {
+            const to = r.table.startsWith("$")
+              ? drizzle.get(r.table.slice(1))
+              : `table:${db.slice("database:".length)}/${r.table}`
+            if (to && this.nodes.has(to)) this.edge(id, to, "ref", e, r.field)
+          }
+        })
+      }
+    }
+    later.forEach((fn) => fn())
+  }
+
+  /** Prisma's own schema names the database and every table. */
+  private findPrisma() {
+    for (const [path, text] of this.files) {
+      if (!path.endsWith(".prisma")) continue
+      const provider = /datasource\s+\w+\s*\{[^}]*?provider\s*=\s*"(\w+)"/.exec(
+        text
+      )?.[1]
+      const key = (
+        {
+          postgresql: "postgres",
+          cockroachdb: "postgres",
+          mysql: "mysql",
+          sqlite: "sqlite",
+          sqlserver: "mssql",
+          mongodb: "mongodb",
+        } as const
+      )[provider ?? ""]
+      if (!key) continue
+      const users: [string, string, number][] = []
+      for (const [p, f] of this.facts) {
+        for (const [name, d] of Object.entries(f.decls)) {
+          const r = d.refs.find((x) => {
+            const i = Object.hasOwn(f.imports, x.root) && f.imports[x.root]
+            return i && !i.typeOnly && i.name === "PrismaClient"
+          })
+          if (r) users.push([p, name, r.line])
+        }
+      }
+      if (!users.length) continue
+      const db = this.database(DATABASES[key])
+      this.prove(db, {
+        file: path,
+        line: this.lineIn(path, /provider\s*=\s*"(?!prisma)/),
+      })
+      for (const [p, name, line] of users) {
+        this.prove(db, { file: p, line })
+        this.use(p, name, db, line)
+      }
+      this.codeTables = true
+      const models = [...text.matchAll(/^model\s+(\w+)\s*\{([\s\S]*?)^\}/gm)]
+      const names = new Set(models.map((m) => m[1]))
+      const refs: [string, string, Evidence, string][] = []
+      for (const m of models) {
+        const line = text.slice(0, m.index).split("\n").length
+        const fields = m[2]
+          .split("\n")
+          .map((l) => /^\s*(\w+)\s+([\w[\]?]+)/.exec(l))
+          .filter((x) => x !== null)
+        const e = { file: path, line }
+        const id = this.addTable(
+          db,
+          m[1],
+          e,
+          fields
+            .filter((x) => !names.has(x[2].replace(/[[\]?]/g, "")))
+            .map((x) => ({ name: x[1], type: x[2] }))
+        )
+        for (const l of m[2].split("\n")) {
+          const r =
+            /^\s*\w+\s+(\w+)\??\s.*@relation\(.*fields:\s*\[([^\]]+)/.exec(l)
+          if (r) refs.push([id, `table:${key}/${r[1]}`, e, r[2]])
+        }
+      }
+      for (const [a, b, e, field] of refs) {
+        if (this.nodes.has(b)) this.edge(a, b, "ref", e, field)
+      }
+    }
+  }
+
+  private addSqlTables() {
+    const db = this.sqlDatabase()
+    // A migrations folder left behind by a database nobody uses is history.
+    if (!db || this.codeTables) return
+    const files = [...this.files]
+      .filter(
+        ([p]) =>
+          p.endsWith(".sql") &&
+          !/(^|[./_-])(down|rollback|seeds?)([./_-]|$)/i.test(p)
+      )
+      .sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true }))
+      .map(([file, text]) => ({ file, text, line: 1 }))
+    const inline = [...this.facts].flatMap(([file, f]) =>
+      Object.values(f.decls).flatMap((d) =>
+        d.sql
+          .filter((s) => /\bcreate\s+table\b/i.test(s.text))
+          .map((s) => ({ file, text: s.text, line: s.line }))
+      )
+    )
+    const tables: SqlTable[] = replay([...files, ...inline])
+    for (const t of tables) {
+      this.addTable(db, t.name, { file: t.file, line: t.line }, t.fields)
+    }
+    const prefix = `table:${db.slice("database:".length)}/`
+    for (const t of tables) {
+      for (const r of t.refs) {
+        if (!this.nodes.has(prefix + r.table)) continue
+        this.edge(
+          prefix + t.name,
+          prefix + r.table,
+          "ref",
+          { file: t.file, line: t.line },
+          r.field
+        )
+      }
+    }
+  }
+
+  /** `.collection("orders")`, and which code touches which table. */
+  private addCollections() {
+    const mongo = this.nodes.has("database:mongodb")
+    const sql = this.sqlDatabase()
+    for (const [p, f] of this.facts) {
+      const unit = this.unitOf.get(p)
+      for (const [name, d] of Object.entries(f.decls)) {
+        for (const c of d.tableCalls) {
+          const table = c.table.startsWith("$")
+            ? this.constant(f, c.table.slice(1))
+            : c.table
+          if (!table) continue
+          if (mongo && c.method === "collection") {
+            const id = this.addTable(
+              "database:mongodb",
+              table,
+              { file: p, line: c.line },
+              []
+            )
+            this.use(p, name, id, c.line)
+          } else if (sql === "database:supabase" && c.method === "from") {
+            const id = this.addTable(sql, table, { file: p, line: c.line }, [])
+            this.use(p, name, id, c.line)
+          } else if (unit?.convex && c.viaDb) {
+            const id = `table:convex/${table}`
+            if (this.nodes.has(id)) this.use(p, name, id, c.line)
+          }
+        }
+        if (!sql) continue
+        for (const s of d.sql) {
+          for (const t of mentioned(s.text)) {
+            const id = `table:${sql.slice("database:".length)}/${t}`
+            if (this.nodes.has(id)) {
+              this.use(p, name, id, s.line, { textOnly: true })
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private constant(f: FileFacts, local: string): string | null {
+    if (Object.hasOwn(f.strings, local)) return f.strings[local]
+    const i = Object.hasOwn(f.imports, local) ? f.imports[local] : null
+    const file = i && this.resolver.resolve(i.spec, f.path)
+    if (!file) return null
+    for (const d of definition(this.facts, this.resolver, file, i.name)) {
+      const v = this.facts.get(d.file)!.strings[d.name]
+      if (v) return v
+    }
+    return null
+  }
+
+  /* ---------- connections ---------- */
+
+  private edge(
+    from: string,
+    to: string,
+    kind: MapEdge["kind"],
+    e: Evidence,
+    name?: string,
+    unsure?: boolean
+  ) {
+    if (from === to && kind !== "ref") return
+    const key = edgeKey({ from, to, kind })
+    let edge = this.edges.get(key)
+    if (!edge) {
+      edge = { from, to, kind, evidence: [] }
+      if (unsure) edge.unknown = true
+      this.edges.set(key, edge)
+    } else if (!unsure) delete edge.unknown
+    if (!edge.evidence.some((x) => x.file === e.file && x.line === e.line)) {
+      edge.evidence.push(e)
+    }
+    if (name && !edge.names?.includes(name)) {
+      edge.names = [...(edge.names ?? []), name].sort()
+    }
+  }
+
+  /** The project declarations a reference in a file leads to. */
+  private follow1(f: FileFacts, root: string, path: string[]): Target[] {
+    if (Object.hasOwn(f.decls, root)) return [{ file: f.path, name: root }]
+    const i = Object.hasOwn(f.imports, root) ? f.imports[root] : null
+    if (!i || i.typeOnly) return []
+    const file = this.resolver.resolve(i.spec, f.path)
+    if (!file) return []
+    const name = i.name === "*" && path[0] ? path[0] : i.name
+    return definition(this.facts, this.resolver, file, name)
+  }
+
+  /** `api.projects.get` → the function in the Convex folder. */
+  private convexCall(f: FileFacts, root: string, path: string[]) {
+    const i = Object.hasOwn(f.imports, root) ? f.imports[root] : null
+    if (!i || i.typeOnly || !/(^|\/)_generated\/api(\.js)?$/.test(i.spec)) {
+      return null
+    }
+    if (!/^(api|internal)$/.test(i.name) || path.length < 2) return null
+    const near = posix.join(posix.dirname(f.path), i.spec)
+    const unit =
+      this.units.find((u) => u.convex && near.startsWith(`${u.dir}/`)) ??
+      this.units.find((u) => u.convex)
+    if (!unit) return null
+    const file = toSource(
+      this.files,
+      posix.join(unit.dir, ...path.slice(0, -1))
+    )
+    return file && this.facts.has(file)
+      ? { unit, file, name: path[path.length - 1] }
+      : null
+  }
+
+  private addCodeEdges() {
+    for (const [p, f] of this.facts) {
+      const from = `file:${p}`
+      if (!this.nodes.has(from)) continue
+      for (const [name, d] of Object.entries(f.decls)) {
+        for (const r of d.refs) {
+          const call = this.convexCall(f, r.root, r.path)
+          if (call) {
+            this.edge(
+              from,
+              `file:${call.file}`,
+              "code",
+              { file: p, line: r.line },
+              call.name
+            )
+            continue
+          }
+          for (const t of this.follow1(f, r.root, r.path)) {
+            if (t.file === p) continue
+            this.edge(from, `file:${t.file}`, "code", { file: p, line: r.line })
+          }
+        }
+        for (const u of this.uses.get(`${p}\0${name}`) ?? []) {
+          this.edge(
+            from,
+            u.node,
+            "code",
+            { file: p, line: u.line },
+            undefined,
+            u.unsure
+          )
+        }
+      }
+      for (const b of f.bare) {
+        const t = this.resolver.resolve(b.spec, p)
+        if (t) this.edge(from, `file:${t}`, "code", { file: p, line: b.line })
+      }
+    }
+  }
+
+  private entries(u: Unit): string[] {
+    const rel = (p: string) => (u.dir ? p.slice(u.dir.length + 1) : p)
+    if (u.convex) return u.files
+    if (u.tech === "Next.js") {
+      return u.files.filter((p) =>
+        /^(src\/)?(app\/(.*\/)?(page|layout|route|template|loading|error|global-error|not-found|default|sitemap|robots|manifest|icon|apple-icon|opengraph-image|twitter-image)\.[jt]sx?|pages\/.+|(middleware|proxy|instrumentation|instrumentation-client)\.[jt]s)$/.test(
+          rel(p)
+        )
+      )
+    }
+    const m = u.manifest
+    const named = new Set<string>()
+    const add = (path: string) => {
+      const hit = toSource(this.files, posix.join(u.dir, path))
+      if (hit && u.files.includes(hit)) named.add(hit)
+    }
+    for (const s of ["start", "dev", "serve"]) {
+      for (const word of (m?.scripts[s] ?? "").split(/[\s"'=]+/)) {
+        if (/^[\w./@-]+\.[cm]?[jt]sx?$/.test(word)) add(word)
+      }
+    }
+    m?.bin.forEach(add)
+    if (!named.size) m?.main.forEach(add)
+    if (!named.size) {
+      for (const n of ["main", "index", "server", "app", "worker", "cli"]) {
+        add(`src/${n}`)
+        add(n)
+        if (named.size) break
+      }
+    }
+    // A framework with its own conventions: take the package at its word.
+    return named.size ? [...named] : u.files
+  }
+
+  /** Walk from each app's entry points through the code they really use. */
+  private follow(): Record<string, string[]> {
+    const packages: Record<string, string[]> = {}
+    for (const u of this.units) {
+      if (u.kind !== "app") continue
+      const seen = new Set<string>()
+      const ran = new Set<string>()
+      const queue: Target[] = []
+      const env = new Set<string>()
+      const push = (t: Target) => {
+        const k = `${t.file}\0${t.name}`
+        if (!seen.has(k)) {
+          seen.add(k)
+          queue.push(t)
+        }
+      }
+      for (const p of this.entries(u)) {
+        for (const name of Object.keys(this.facts.get(p)!.decls)) {
+          push({ file: p, name })
+        }
+        push({ file: p, name: MODULE })
+      }
+      for (let t; (t = queue.pop());) {
+        const f = this.facts.get(t.file)!
+        if (!ran.has(t.file)) {
+          // Using any part of a file runs its top-level statements.
+          ran.add(t.file)
+          push({ file: t.file, name: MODULE })
+          for (const b of f.bare) {
+            const file = this.resolver.resolve(b.spec, t.file)
+            if (!file) continue
+            push({ file, name: MODULE })
+            for (const d of definition(this.facts, this.resolver, file, "*")) {
+              push(d)
+            }
+          }
+        }
+        const d = Object.hasOwn(f.decls, t.name) ? f.decls[t.name] : null
+        if (!d) continue
+        this.reached.add(`${t.file}\0${t.name}`)
+        for (const e of d.env) env.add(e.name)
+        for (const r of d.refs) {
+          const call = this.convexCall(f, r.root, r.path)
+          if (call) {
+            // Over the network: it connects the two, it does not merge them.
+            if (call.unit !== u) {
+              this.edge(
+                u.id,
+                call.unit.id,
+                "uses",
+                { file: t.file, line: r.line },
+                `${posix.basename(call.file).replace(CODE, "")}.${call.name}`
+              )
+            }
+            continue
+          }
+          for (const n of this.follow1(f, r.root, r.path)) {
+            const other = this.unitOf.get(n.file)
+            // Importing another deployment's source is not running it.
+            if (other?.convex && other !== u) continue
+            push(n)
+          }
+        }
+        for (const use of this.uses.get(`${t.file}\0${t.name}`) ?? []) {
+          if (use.textOnly) continue
+          const n = this.nodes.get(use.node)
+          const to =
+            n?.kind === "table" || n?.kind === "storage" ? n.parent : use.node
+          if (!to) continue
+          this.edge(
+            u.id,
+            to,
+            "uses",
+            { file: use.file, line: use.line },
+            undefined,
+            use.unsure
+          )
+        }
+      }
+      const node = this.nodes.get(u.id)!
+      if (env.size) node.env = [...env].sort()
+      packages[u.id] = [
+        ...new Set(
+          [...ran]
+            .map((p) => this.unitOf.get(p))
+            .filter((x) => x?.kind === "package")
+            .map((x) => x!.id)
+        ),
+      ].sort()
+    }
+    return packages
+  }
+
+  private markUnused() {
+    const used = new Set(
+      [...this.edges.values()].filter((e) => e.kind === "uses").map((e) => e.to)
+    )
+    for (const n of this.nodes.values()) {
+      if ((n.kind === "service" || n.kind === "database") && !used.has(n.id)) {
+        n.unused = true
+      }
+    }
+  }
+}
+
+const sentence = (slug: string) => {
+  const t = titleOf(slug).toLowerCase()
+  return t ? t[0].toUpperCase() + t.slice(1) : slug
+}
+
+function nextRoute(path: string): string | undefined {
+  const app = /^(?:src\/)?app\/(?:(.*)\/)?(page|route)\.[jt]sx?$/.exec(path)
+  if (app) {
+    const parts = (app[1] ?? "")
+      .split("/")
+      .filter((x) => x && !/^\(.*\)$/.test(x) && !x.startsWith("@"))
+    return `/${parts.join("/")}`
+  }
+  const page = /^(?:src\/)?pages\/(.+)\.[jt]sx?$/.exec(path)?.[1]
+  if (!page || /^_/.test(posix.basename(page))) return undefined
+  return `/${page.replace(/(^|\/)index$/, "")}`
+}

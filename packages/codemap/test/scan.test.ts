@@ -1,0 +1,304 @@
+import { describe, expect, test } from "vitest"
+
+import { isRelevant, scan, type Cache } from "../src"
+import { summary } from "./history"
+
+const files = (o: Record<string, string>) =>
+  new Map(Object.entries(o).filter(([p]) => isRelevant(p)))
+const map = (o: Record<string, string>, cache?: Cache) =>
+  scan(files(o), "demo", cache)
+
+const pkg = (name: string, deps: string[], scripts = {}, more = {}) =>
+  JSON.stringify({
+    name,
+    dependencies: Object.fromEntries(deps.map((d) => [d, "1"])),
+    scripts,
+    ...more,
+  })
+
+const server = (body: string, deps: string[] = []) => ({
+  "package.json": pkg("shop", ["express", ...deps], {
+    start: "tsx src/main.ts",
+  }),
+  "src/main.ts": body,
+})
+
+describe("databases", () => {
+  const postgres = {
+    ...server(
+      `import express from "express"\nimport { listOrders } from "./orders"\nexpress().get("/", listOrders)`,
+      ["pg", "mongodb"]
+    ),
+    "src/orders.ts": `import { Pool } from "pg"
+const pool = new Pool()
+export const listOrders = () => pool.query("select * from orders join customers on true")`,
+    "migrations/001.sql": `create table customers (id uuid primary key);
+create table orders (id uuid, customer_id uuid references customers(id), total numeric(10, 2));`,
+  }
+  const mongo = `import { MongoClient } from "mongodb"
+const client = new MongoClient(process.env.MONGODB_URL!)
+export const listOrders = () => client.db("shop").collection("orders").find().toArray()`
+
+  test("an installed package is not a database", () => {
+    const s = summary(map(postgres))
+    expect(s.databases).toEqual(["PostgreSQL"])
+    expect(s.tables).toEqual(["customers", "orders"])
+    expect(s.edges).toEqual(["Backend -> PostgreSQL"])
+  })
+
+  test("both show while both are in use", () => {
+    const s = summary(
+      map({
+        ...postgres,
+        "src/main.ts": `import { listOrders } from "./orders"\nimport { listOrders as next } from "./orders-mongo"\nlistOrders(); next()`,
+        "src/orders-mongo.ts": mongo,
+      })
+    )
+    expect(s.databases).toEqual(["MongoDB", "PostgreSQL"])
+  })
+
+  test("after the move only MongoDB is left, old migrations or not", () => {
+    const s = summary(map({ ...postgres, "src/orders.ts": mongo }))
+    expect(s.databases).toEqual(["MongoDB"])
+    expect(s.tables).toEqual(["orders"])
+    expect(s.edges).toEqual(["Backend -> MongoDB"])
+  })
+
+  test("old query text left behind is not a connection", () => {
+    const m = map({
+      ...postgres,
+      "src/orders.ts": `${mongo}\nexport const old = "select * from customers"`,
+      "src/main.ts": `import { listOrders, old } from "./orders"\nlistOrders(); console.log(old)`,
+      "scripts/migrate.ts": `import { Pool } from "pg"\nnew Pool()`,
+    })
+    expect(summary(m).edges).toEqual(["Backend -> MongoDB"])
+    expect(m.nodes.find((n) => n.name === "PostgreSQL")?.unused).toBe(true)
+  })
+
+  test("a client nothing runs is shown as unused, without an arrow", () => {
+    const m = map({ ...postgres, "src/orders-mongo.ts": mongo })
+    expect(m.nodes.find((n) => n.name === "MongoDB")?.unused).toBe(true)
+    expect(summary(m).edges).toEqual(["Backend -> PostgreSQL"])
+  })
+
+  test("importing only a type or an error class connects nothing", () => {
+    const s = summary(
+      map(
+        server(
+          `import type { Pool } from "pg"\nimport { DatabaseError } from "pg"\nexport const f = (p: Pool, e: unknown) => e instanceof DatabaseError`,
+          ["pg"]
+        )
+      )
+    )
+    expect(s.databases).toEqual([])
+  })
+
+  test("migrations are replayed in order", () => {
+    const m = map({
+      ...postgres,
+      "migrations/002.sql": `-- create table ghost (id int);
+alter table orders rename to purchases;
+alter table purchases add column note text, drop column total;
+create table tmp (id int); drop table tmp;
+create function f() returns void as $$ create table inner_one (id int); $$ language sql;
+insert into customers values ('create table nope (x int);');`,
+    })
+    expect(summary(m).tables).toEqual(["customers", "purchases"])
+    expect(
+      m.nodes.find((n) => n.name === "purchases")?.fields?.map((f) => f.name)
+    ).toEqual(["id", "customer_id", "note"])
+    expect(m.edges.filter((e) => e.kind === "ref").map((e) => e.to)).toEqual([
+      "table:postgres/customers",
+    ])
+  })
+
+  test("drizzle, prisma and mongoose declare their own tables", () => {
+    const drizzle = map({
+      ...server(
+        `import { drizzle } from "drizzle-orm/node-postgres"\nimport { Pool } from "pg"\nimport { users } from "./schema"\ndrizzle(new Pool()).select().from(users)`,
+        ["pg", "drizzle-orm"]
+      ),
+      "src/schema.ts": `import { pgTable, uuid, text } from "drizzle-orm/pg-core"
+export const users = pgTable("users", { id: uuid("id").primaryKey(), email: text("email") })
+export const posts = pgTable("posts", { author: uuid("author").references(() => users.id) })`,
+    })
+    expect(summary(drizzle).tables).toEqual(["posts", "users"])
+    expect(drizzle.edges.some((e) => e.kind === "ref")).toBe(true)
+
+    const prisma = map({
+      ...server(
+        `import { PrismaClient } from "@prisma/client"\nnew PrismaClient()`,
+        ["@prisma/client"]
+      ),
+      "prisma/schema.prisma": `generator client {\n  provider = "prisma-client-js"\n}\ndatasource db {\n  provider = "postgresql"\n}\nmodel User {\n  id Int @id\n  posts Post[]\n}\nmodel Post {\n  id Int @id\n  authorId Int\n  author User @relation(fields: [authorId], references: [id])\n}\n`,
+    })
+    expect(summary(prisma).databases).toEqual(["PostgreSQL"])
+    expect(summary(prisma).tables).toEqual(["Post", "User"])
+    expect(prisma.edges.filter((e) => e.kind === "ref")).toHaveLength(1)
+
+    const mongoose = map(
+      server(
+        `import mongoose from "mongoose"\nconst Order = mongoose.model("Order", new mongoose.Schema({ total: Number }))\nmongoose.connect("x"); Order.find()`,
+        ["mongoose"]
+      )
+    )
+    expect(summary(mongoose).databases).toEqual(["MongoDB"])
+    expect(summary(mongoose).tables).toEqual(["Order"])
+  })
+})
+
+describe("services", () => {
+  test("only the part of a shared file that runs counts", () => {
+    const s = summary(
+      map({
+        ...server(`import { price } from "./lib"\nprice()`, [
+          "stripe",
+          "resend",
+        ]),
+        "src/lib.ts": `export * from "./pay"\nexport * from "./mail"`,
+        "src/pay.ts": `import Stripe from "stripe"\nconst stripe = new Stripe("k")\nexport const price = () => stripe.prices.list()`,
+        "src/mail.ts": `import { Resend } from "resend"\nexport const send = () => new Resend("k").emails.send({})`,
+      })
+    )
+    expect(s.edges).toEqual(["Backend -> Stripe"])
+  })
+
+  test("links, docs and placeholder hosts are not services", () => {
+    const s = summary(
+      map({
+        ...server(
+          `import { Page, postUrl } from "./page"\nPage(); postUrl("1"); fetch("https://api.example.com/x"); fetch("http://localhost:3000")`
+        ),
+        "src/page.tsx": `// fetch("https://api.comment.com")
+export const DOCS = "https://docs.vendor.com/start"
+export const postUrl = (id: string) => \`https://x.com/i/status/\${id}\`
+export const Page = () => <a href="https://stripe.com">Stripe {DOCS}</a>`,
+      })
+    )
+    expect(s.services).toEqual([])
+  })
+
+  test("a called address is a service, unknown when nobody knows it", () => {
+    const m = map(
+      server(
+        `const API_BASE = "https://api.weather-thing.io"\nexport const a = () => fetch(\`\${API_BASE}/now\`)\nfetch("https://api.stripe.com/v1/prices"); a()`
+      )
+    )
+    expect(summary(m).services).toEqual(["Stripe", "api.weather-thing.io"])
+    expect(
+      m.nodes.find((n) => n.name === "api.weather-thing.io")?.unknown
+    ).toBe(true)
+  })
+
+  test("a gateway model string counts only when it is sent", () => {
+    const call = `import { generateText } from "ai"\nconst M = "anthropic/claude-x"\ngenerateText({ model: M, prompt: "hi" })`
+    expect(summary(map(server(call, ["ai"]))).services).toEqual([
+      "Vercel AI Gateway",
+    ])
+    const label = `const model = { model: "anthropic/claude-x" }\nconsole.log(model)`
+    expect(summary(map(server(label, ["ai"]))).services).toEqual([])
+  })
+})
+
+describe("apps", () => {
+  const mono = {
+    "package.json": pkg(
+      "root",
+      [],
+      { dev: "turbo dev" },
+      { workspaces: ["*"] }
+    ),
+    "apps/web/package.json": pkg("@m/web", ["next", "@m/data"], {
+      dev: "next dev",
+    }),
+    "apps/web/app/shop/[id]/page.tsx": `import { find } from "@m/data"\nexport default () => find()`,
+    "apps/jobs/package.json": pkg("@m/jobs", ["@m/data"], {
+      start: "tsc && node dist/main.js",
+    }),
+    "apps/jobs/src/main.ts": `import { clean } from "@m/data"\nclean()\nfetch(process.env.WEB_URL + "/revalidate")`,
+    "packages/data/package.json": pkg(
+      "@m/data",
+      ["pg"],
+      { dev: "tsc -w" },
+      {
+        exports: {
+          ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
+        },
+      }
+    ),
+    "packages/data/src/index.ts": `export { find } from "./find.js"\nexport { clean } from "./clean.js"`,
+    "packages/data/src/find.ts": `import { Pool } from "pg"\nexport const find = () => new Pool().query("select 1 from a")`,
+    "packages/data/src/clean.ts": `export const clean = () => 1`,
+    "packages/ui/package.json": pkg("@m/ui", ["next"]),
+    "packages/ui/src/index.ts": `export const x = 1`,
+  }
+
+  test("what starts is an app, the rest is shared code", () => {
+    const m = map(mono)
+    expect(summary(m).apps).toEqual(["Jobs", "Web"])
+    expect(m.packages).toEqual({
+      "app:apps/jobs": ["package:packages/data"],
+      "app:apps/web": ["package:packages/data"],
+    })
+    expect(summary(m).edges).toEqual(["Jobs -> Web", "Web -> PostgreSQL"])
+    expect(m.nodes.find((n) => n.route)?.route).toBe("/shop/[id]")
+  })
+
+  test("a client with several possible apps says it is unsure", () => {
+    const agent = (n: string) => ({
+      [`apps/${n}/package.json`]: pkg(n, ["eve"], { start: "eve start" }),
+      [`apps/${n}/agent/agent.ts`]: `import { defineAgent } from "eve"\nexport default defineAgent({ model: "openai/gpt" })`,
+    })
+    const host = {
+      "package.json": pkg("root", [], {}, { workspaces: ["*"] }),
+      "apps/host/package.json": pkg("host", ["eve"], {
+        start: "node src/main.js",
+      }),
+      "apps/host/src/main.ts": `import { Client } from "eve/client"\nnew Client({ host: process.env.X })`,
+    }
+    const links = (o: Record<string, string>) =>
+      map(o).edges.filter((e) => e.kind === "uses" && e.to.startsWith("app:"))
+    expect(links({ ...host, ...agent("one") })).toMatchObject([
+      { to: "app:apps/one" },
+    ])
+    expect(links({ ...host, ...agent("one") })[0].unknown).toBeUndefined()
+    expect(
+      links({ ...host, ...agent("one"), ...agent("two") }).map((e) => e.unknown)
+    ).toEqual([true, true])
+  })
+})
+
+describe("living with half-written code", () => {
+  const good = server(`import Stripe from "stripe"\nnew Stripe("k")`, [
+    "stripe",
+  ])
+
+  test("a file that stops parsing keeps its last good meaning", () => {
+    const cache: Cache = new Map()
+    const before = map(good, cache)
+    const during = map(
+      { ...good, "src/main.ts": `import Stripe from "str` },
+      cache
+    )
+    expect(during.broken).toEqual(["src/main.ts"])
+    expect({ ...during, broken: [] }).toEqual(before)
+    expect(map(good, cache)).toEqual(before)
+  })
+
+  test("formatting moves lines, never the architecture", () => {
+    const bare = (o: Record<string, string>) =>
+      JSON.parse(JSON.stringify(map(o), (k, v) => (k === "evidence" ? 0 : v)))
+    expect(
+      bare({
+        ...good,
+        "src/main.ts": `// a comment\n\nimport   Stripe   from 'stripe';\n\n\nnew Stripe(\n  "k",\n);\n`,
+      })
+    ).toEqual(bare(good))
+  })
+})
+
+test("environment files are never read", () => {
+  for (const p of [".env", ".env.local", "apps/web/.env.production"]) {
+    expect(isRelevant(p)).toBe(false)
+  }
+})

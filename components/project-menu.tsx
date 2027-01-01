@@ -19,6 +19,7 @@ import { Input } from "@/components/ui/input"
 import { api } from "@/convex/_generated/api"
 import type { Id } from "@/convex/_generated/dataModel"
 import { useGoHome } from "@/hooks/use-go-home"
+import { savedLink } from "@/lib/map/connection"
 import { clearMirror } from "@/lib/scene-store"
 import { cn } from "@/lib/utils"
 
@@ -45,6 +46,11 @@ export function DrawingsList({
     name: string
   } | null>(null)
 
+  // The live map of a code project, once `pnpm map` has opened one here.
+  const [liveMap] = React.useState(() =>
+    process.env.NODE_ENV === "development" ? savedLink() : null
+  )
+
   const openProject = (id: Id<"projects">) => {
     onClose()
     router.push(`/?p=${id}`)
@@ -59,6 +65,18 @@ export function DrawingsList({
           there is one.
         </p>
         <ul className="-mx-2 flex flex-col gap-0.5">
+          {liveMap && (
+            <li>
+              <button
+                type="button"
+                onClick={() => router.push("/map")}
+                className="pressable w-full truncate rounded-md px-2 py-1.5 text-left text-sm hover:bg-accent"
+              >
+                {liveMap.name ?? "Your project"}{" "}
+                <span className="text-muted-foreground">(live map)</span>
+              </button>
+            </li>
+          )}
           {projects?.map((p) => (
             <li key={p._id} className="group flex items-center gap-1">
               <button

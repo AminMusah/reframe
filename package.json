@@ -14,7 +14,8 @@
     "test:watch": "vitest",
     "dump-graph": "tsx scripts/dump-graph.ts",
     "convex": "convex dev",
-    "eval": "tsx scripts/eval.ts"
+    "eval": "tsx scripts/eval.ts",
+    "map": "tsx packages/codemap/src/cli.ts"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.53",
