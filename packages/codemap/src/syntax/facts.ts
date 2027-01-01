@@ -176,6 +176,9 @@ export function startsLocally(v: Value): boolean {
 }
 
 /** Keeps a call if something may be known about it later. */
+/** Which classes are meant, said by what they are built on. */
+export const CHECKS_TYPE = /^(IsSubclassOf|IsAssignableFrom|IsAssignableTo)$/
+
 export function noteCall(call: Call, owner: Decl) {
   const { callee } = call
   // `db.model(…)` on a parameter, `this.db.model(…)`, or `model(…)` when that
@@ -183,5 +186,6 @@ export function noteCall(call: Call, owner: Decl) {
   const on = callee.is === "member" ? callee.of : callee
   const root = on.is === "member" ? on.of : on
   const onLocal = root.is === "name" && !!root.local
-  if (onLocal || !startsLocally(call)) owner.calls.push(call)
+  const asks = callee.is === "member" && CHECKS_TYPE.test(callee.name)
+  if (onLocal || asks || !startsLocally(call)) owner.calls.push(call)
 }

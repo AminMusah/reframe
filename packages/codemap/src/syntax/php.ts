@@ -170,7 +170,15 @@ function value(n: Node, scope: Scope, r: Reader): Value | undefined {
     case "string":
     case "encapsed_string":
     case "heredoc":
-      return pieces(n, /content$|escape/, /^heredoc_(start|end)$/, scope, r)
+    case "nowdoc":
+    case "nowdoc_body":
+      return pieces(
+        n,
+        /content$|escape|nowdoc_(body|string)$/,
+        /^heredoc_(start|end)$/,
+        scope,
+        r
+      )
     case "name":
       return { is: "name", name: n.text }
     case "variable_name":
@@ -278,7 +286,7 @@ export const php: Grammar = {
   names:
     /^(name|variable_name|qualified_name|member_access_expression|class_constant_access_expression)$/,
   classes: TYPE,
-  strings: /^(string|encapsed_string|heredoc)$/,
+  strings: /^(string|encapsed_string|heredoc|nowdoc)$/,
   skip: /^(comment|php_tag|namespace_use_declaration|text)$/,
   requests: /^(GuzzleHttp|Symfony\\.*HttpClient)(\\|$)/,
   env: (v) => {

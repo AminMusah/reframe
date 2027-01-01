@@ -1,5 +1,11 @@
 import { spacePath, type Resolver } from "./resolve"
-import { emptyFacts, MODULE, type FileFacts, type Import } from "./syntax/facts"
+import {
+  CHECKS_TYPE,
+  emptyFacts,
+  MODULE,
+  type FileFacts,
+  type Import,
+} from "./syntax/facts"
 import {
   called,
   clip,
@@ -415,6 +421,18 @@ export class Linker {
   /** Something a library works out once about the whole project. */
   about<T>(key: string, work: (link: Linker) => T): T {
     return this.once<T>("about", key, null as T, () => work(this))
+  }
+
+  /** What one function asks about types: `type.IsSubclassOf(typeof(Entity))`. */
+  checksIn(file: string, by: string | undefined): Call[] {
+    return Object.values(this.facts.get(file)?.decls ?? {}).flatMap((d) =>
+      d.calls.filter(
+        (c) =>
+          c.by === by &&
+          c.callee.is === "member" &&
+          CHECKS_TYPE.test(c.callee.name)
+      )
+    )
   }
 
   /** Every call to something from these modules. */
@@ -845,6 +863,16 @@ export class Linker {
     }
     if (f.loose) return [{ file: f.path, value: { is: "module", spec: name } }]
     const spec = beyond.find(this.claimed) ?? beyond.find((s) => s !== f.space)
+    // In PHP a name without a namespace around it is one of everybody's.
+    if (
+      !spec &&
+      f.space === "" &&
+      /^[A-Z]\w*$/.test(name) &&
+      f.path.endsWith(".php")
+    ) {
+      const of: Value = { is: "module", spec: "\\" }
+      return [{ file: f.path, value: { is: "member", of, name } }]
+    }
     if (!spec || !/^[A-Z]/.test(name)) return []
     const of: Value = { is: "module", spec }
     return [{ file: f.path, value: { is: "member", of, name } }]

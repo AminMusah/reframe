@@ -507,6 +507,81 @@ describe("Entity Framework", () => {
     expect(m.tables).toEqual({ Orders: "Id Note" })
   })
 
+  test("a part with a table of its own, and no type written", () => {
+    const m = ef(
+      "public class Play { public int Id { get; set; } public Anchor Anchor { get; set; } }\npublic class Anchor { public string At { get; set; } }",
+      'public DbSet<Play> Plays { get; set; } protected override void OnModelCreating(ModelBuilder model) { model.Entity<Play>().OwnsOne(p => p.Anchor).ToTable("PlayAnchor"); }'
+    )
+    expect(m.tables).toEqual({ Plays: "Id", PlayAnchor: "At" })
+  })
+
+  test("a join with a class of its own is not made up as well", () => {
+    const m = ef(
+      "public class Post { public int Id { get; set; } public List<Tag> Tags { get; set; } }\npublic class Tag { public int Id { get; set; } public List<Post> Posts { get; set; } }\npublic class Tagging { public int PostId { get; set; } public int TagId { get; set; } }",
+      "public DbSet<Post> Posts { get; set; } public DbSet<Tag> Tags { get; set; } protected override void OnModelCreating(ModelBuilder model) { model.Entity<Post>().HasMany(x => x.Tags).WithMany(x => x.Posts).UsingEntity<Tagging>(j => j.HasOne<Tag>().WithMany(), j => j.HasOne<Post>().WithMany()); }"
+    )
+    expect(Object.keys(m.tables).sort()).toEqual(["Posts", "Tagging", "Tags"])
+  })
+
+  test("a class that is called Collection is not a list", () => {
+    const m = ef(
+      "public class Order { public int Id { get; set; } public List<Line> Lines { get; set; } public Collection Collection { get; set; } }\npublic class Line { public int Id { get; set; } public Order Order { get; set; } }\npublic class Collection { public int Id { get; set; } public List<Order> Orders { get; set; } }"
+    )
+    expect(Object.keys(m.tables).sort()).toEqual([
+      "Collection",
+      "Line",
+      "Orders",
+    ])
+  })
+
+  test("a second context without sets does not draw them again", () => {
+    const m = ef(
+      "public abstract class Plugin<T> : DbContext { }\npublic class Store { public int Id { get; set; } }\npublic class Order { public int Id { get; set; } }\npublic class Extra { public int Id { get; set; } public Store Store { get; set; } }",
+      "public DbSet<Store> Stores { get; set; } protected override void OnModelCreating(ModelBuilder model) { model.Entity<Extra>(); }"
+    )
+    expect(m.tables).toEqual({ Stores: "Id", Extra: "Id" })
+    expect(m.refs).toEqual(["Extra → Stores"])
+  })
+
+  test("a context built on the project's own identity context", () => {
+    const m = look({
+      "Shop.csproj": `<Project Sdk="Microsoft.NET.Sdk.Web"><PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" /></Project>`,
+      "Data.cs":
+        'using Microsoft.AspNetCore.Identity;\nusing Microsoft.AspNetCore.Identity.EntityFrameworkCore;\nusing Microsoft.EntityFrameworkCore;\nnamespace Shop.Data;\npublic class Ctx : IdentityUserContext<User, int> { protected override void OnModelCreating(ModelBuilder model) { model.Entity<User>().ToTable("Users"); } }\npublic class User : IdentityUser<int> { }',
+      "Pg.cs": "namespace Shop.Pg;\npublic class PgCtx : Shop.Data.Ctx { }",
+    })
+    expect(Object.keys(m.tables).sort()).toEqual([
+      "AspNetUserClaims",
+      "AspNetUserLogins",
+      "AspNetUserTokens",
+      "Users",
+    ])
+  })
+
+  const added = (body: string) =>
+    ef(
+      "public abstract class Base { public int Id { get; set; } }\npublic class Order { public int Id { get; set; } }\npublic class Cart : Base { }\npublic abstract class Half : Base { }",
+      configure(body)
+    )
+  test("every class built on another one is added while running", () => {
+    const m = added(
+      "foreach (var type in all.Where(x => x.GetTypeInfo().IsSubclassOf(typeof(Base)))) { model.Entity(type); }"
+    )
+    expect(m.tables).toEqual({ Orders: "Id", Cart: "Id" })
+    expect(m.gaps).toBe("")
+  })
+  test("classes that cannot be told are not left out in silence", () => {
+    const m = added("foreach (var type in Find()) { model.Entity(type); }")
+    expect(m.tables).toEqual({ Orders: "Id" })
+    expect(m.gaps).toContain("classes that are added while running")
+  })
+  test("going through what is there already says nothing", () => {
+    const m = added(
+      "foreach (var type in model.Model.GetEntityTypes()) { model.Entity(type.ClrType); }"
+    )
+    expect(m.gaps).toBe("")
+  })
+
   test("a context on a base that is not known here", () => {
     const m = look({
       "Shop.csproj": `<Project Sdk="Microsoft.NET.Sdk.Web"><PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" /><PackageReference Include="Volo.Abp.EntityFrameworkCore" /></Project>`,
@@ -581,6 +656,29 @@ describe("Laravel", () => {
     )
     expect(m.tables).toEqual({ a: "id" })
     expect(m.gaps).toMatch(/\ba may have more fields than shown/)
+  })
+
+  test("what a tool writes for editors does not stand in for Laravel", () => {
+    const m = look({
+      "composer.json": `{ "require": { "laravel/framework": "*", "ext-pgsql": "*" } }`,
+      "_ide_helper.php":
+        "<?php\nnamespace { class Schema { static function create($a, $b) {} } }",
+      "database/migrations/2020_1.php":
+        "<?php\nclass A { function up() { Schema::create('a', function ($t) { $t->id(); }); } }",
+    })
+    expect(m.tables).toEqual({ a: "id" })
+  })
+
+  test("its short names need no import outside a namespace", () => {
+    const m = look({
+      "composer.json": `{ "require": { "laravel/framework": "*", "ext-pgsql": "*" } }`,
+      "database/migrations/2020_1.php":
+        "<?php\nclass A { function up() { Schema::create('a', function ($t) { $t->id(); }); } }",
+      "app/Models/Mount.php":
+        "<?php\nnamespace App\\Models;\nuse Illuminate\\Database\\Eloquent\\Model;\nuse Illuminate\\Database\\Eloquent\\Attributes\\Table;\n#[Table(name: 'a')]\nclass Mount extends Model {}",
+    })
+    expect(m.tables).toEqual({ a: "id" })
+    expect(m.gaps).toBe("")
   })
 
   test("the order is by name, whichever folder", () => {
@@ -772,4 +870,65 @@ test("Java: a package may be named like a folder that is left out", () => {
       "package shop.adapter.out;\nimport jakarta.persistence.*;\n@Entity class Order { @Id Long id; }",
   })
   expect(Object.keys(m.tables)).toEqual(["order"])
+})
+
+test("Doctrine: migrations in every kind of text, and a new name", () => {
+  const migration = (up: string) =>
+    `<?php\nnamespace M;\nclass V extends \\Doctrine\\Migrations\\AbstractMigration { function mySQLUp() { ${up} } function mySQLDown() { $this->addSql('DROP TABLE client'); } }`
+  const m = look({
+    "composer.json": `{ "require": { "doctrine/orm": "*", "ext-pgsql": "*" } }`,
+    "migrations/Version2.php": migration(
+      "$this->addSql('ALTER TABLE old RENAME TO fresh');"
+    ),
+    "migrations/Version1.php": migration(
+      "$this->addSql(<<<'SQL'\nCREATE TABLE client (id INT, name TEXT)\nSQL); $this->addSql('CREATE TABLE old (id INT)');"
+    ),
+  })
+  expect(m.tables).toEqual({ client: "id name", fresh: "id" })
+})
+
+test("SQL in code: a table that the same function drops is a trial", () => {
+  const m = look({
+    "requirements.txt": "psycopg2",
+    "main.py":
+      'import psycopg2\nc = psycopg2.connect("x")\ndef probe():\n    c.execute("CREATE TABLE trial (id int)")\n    c.execute("DROP TABLE trial")\ndef setup():\n    c.execute("DROP TABLE IF EXISTS kept")\n    c.execute("CREATE TABLE kept (id int)")\ndef reset():\n    c.execute("DROP TABLE kept")\n    c.execute("CREATE TABLE sqlite_sequence (x int)")',
+  })
+  expect(m.tables).toEqual({ kept: "id" })
+})
+
+test("XORM: names from tags, its key, and what is not a table", () => {
+  const go = (name: string, body: string) => `package ${name}\n${body}`
+  const m = look({
+    "go.mod": "module shop\n\nrequire xorm.io/xorm v1.0.0",
+    "main.go": go(
+      "main",
+      'import ("xorm.io/xorm"; _ "shop/entity")\nfunc main() { xorm.NewEngine("postgres", x) }'
+    ),
+    "entity/a.go": go(
+      "entity",
+      `type Order struct {
+  ID string \`xorm:"not null pk autoincr BIGINT(20) id"\`
+  Note string \`xorm:"not null default '' VARCHAR(50) 'remark'"\`
+  Count int
+  Skip int \`xorm:"-"\`
+}
+func (Order) TableName() string { return "orders" }
+type UserLog struct { ID int64; Name string \`xorm:"index unique(a_b)"\`; At Times \`xorm:"extends"\` }
+type Times struct { Made int \`xorm:"created"\` }
+type Tag struct { ID int64 \`xorm:"pk autoincr"\`; UserID int64 }
+type Found struct { Order \`xorm:"extends"\`; Sum int \`xorm:"sum"\` }
+type Partly struct { Text string \`xorm:"text"\` }`
+    ),
+    "migrations/v1.go": go(
+      "migrations",
+      'type Old struct { ID int64 `xorm:"pk"` }'
+    ),
+  })
+  expect(m.tables).toMatchObject({
+    orders: "id remark count",
+    tag: "id user_id",
+  })
+  expect(Object.keys(m.tables)).not.toContain("found")
+  expect(Object.keys(m.tables)).not.toContain("old")
+  expect(Object.keys(m.tables)).not.toContain("partly")
 })

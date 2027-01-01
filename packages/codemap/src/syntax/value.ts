@@ -47,6 +47,8 @@ export type Shape = {
   members: Member[]
   /** An enum or an interface: a class that holds no data of its own. */
   kind?: "enum" | "interface"
+  /** Only there to be built on. */
+  abstract?: true
   /** Other files may hold more of it. */
   partial?: true
 }
