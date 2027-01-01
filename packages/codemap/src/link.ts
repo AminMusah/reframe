@@ -1,5 +1,5 @@
 import type { Resolver } from "./resolve"
-import { MODULE, type FileFacts } from "./syntax/javascript"
+import { MODULE, type FileFacts, type Import } from "./syntax/facts"
 import {
   clip,
   show,
@@ -67,10 +67,12 @@ export class Linker {
             const e = f.value.entries.find((x) => x.key === value.name)
             return e ? this.values(e.value, f.file, depth + 1) : []
           }
-          if (f.value.is === "module") {
-            if (f.value.file) {
-              return this.exported(value.name, f.value.file, depth + 1)
-            }
+          if (f.value.is === "module" && f.value.file) {
+            return this.exported(value.name, f.value.file, depth + 1)
+          }
+          if (f.value.is === "class") {
+            const m = f.value.shape.members.find((x) => x.name === value.name)
+            return m?.value ? this.values(m.value, f.file, depth + 1) : []
           }
           return []
         })
@@ -177,9 +179,17 @@ export class Linker {
    * The functions behind what is written on a class or a field, also when the
    * project wraps them: `@Money()` may be a `Column("decimal")`.
    */
-  marks(marks: Value[], file: string): { origin: Origin; call: Call | null }[] {
+  marks(
+    marks: Value[],
+    file: string,
+    depth = 0
+  ): { origin: Origin; call: Call | null }[] {
     return marks.flatMap((mark) =>
       this.values(mark, file).flatMap(({ value, file }) => {
+        // Everything a class is, through all its parents.
+        if (value.is === "class" && depth < DEEP) {
+          return this.marks(value.shape.bases, file, depth + 1)
+        }
         const call = value.is === "call" ? value : null
         const origin = this.origin(call ? call.callee : value, file)
         return origin ? [{ origin, call }] : []
@@ -201,7 +211,7 @@ export class Linker {
         const up = this.members(parent.shape, parent.file, depth + 1)
         whole &&= up.whole
         for (const m of up.members) found.set(m.name, m)
-      } else if (!this.origin(b, file)) whole = false
+      } else if (b.is !== "record" && !this.origin(b, file)) whole = false
     }
     for (const m of shape.members) found.set(m.name, { ...m, file })
     return { members: [...found.values()], whole }
@@ -214,6 +224,18 @@ export class Linker {
     if (value.is === "member") return value.name
     if (value.is === "call") return this.word(value.callee, file)
     return this.text(value, file) ?? clip(show(value))
+  }
+
+  /** A text as far as it is known: `postgres://${host}` is "postgres://". */
+  parts(value: Value | undefined, file: string): string {
+    if (!value) return ""
+    for (const f of this.values(value, file)) {
+      if (f.value.is === "text") return f.value.text
+      if (f.value.is === "joined") {
+        return f.value.parts.map((p) => this.parts(p, f.file)).join("")
+      }
+    }
+    return ""
   }
 
   text(value: Value | undefined, file: string): string | null {
@@ -261,7 +283,7 @@ export class Linker {
   targets(f: FileFacts, root: string, path: string[]): Target[] {
     if (root === "exports" && path[0]) return this.definition(f.path, path[0])
     if (Object.hasOwn(f.decls, root)) return [{ file: f.path, name: root }]
-    const i = Object.hasOwn(f.imports, root) ? f.imports[root] : null
+    const i = this.importOf(f, root)
     if (!i || i.typeOnly) return []
     const file = this.resolver.resolve(i.spec, f.path)
     if (!file) return []
@@ -279,7 +301,7 @@ export class Linker {
     seen.add(key)
     const own = (local: string): Target[] => {
       if (Object.hasOwn(f.decls, local)) return [{ file, name: local }]
-      const i = Object.hasOwn(f.imports, local) ? f.imports[local] : null
+      const i = this.importOf(f, local)
       return i && !i.typeOnly ? from(i.spec, i.name) : []
     }
     const from = (spec: string, asked: string) => {
@@ -328,11 +350,19 @@ export class Linker {
     return out
   }
 
+  /** `from app import models` may ask for a file instead of a name in one. */
+  private importOf(f: FileFacts, local: string): Import | null {
+    if (!Object.hasOwn(f.imports, local)) return null
+    const i = f.imports[local]
+    const sub = this.resolver.within(i.spec, i.name, f.path)
+    return sub ? { ...i, spec: sub, name: "*" } : i
+  }
+
   private named(name: string, file: string, depth: number): Found[] {
     const f = this.facts.get(file)
     if (!f) return []
-    if (Object.hasOwn(f.imports, name)) {
-      const i = f.imports[name]
+    const i = this.importOf(f, name)
+    if (i) {
       const to = this.resolver.resolve(i.spec, file)
       if (to) return this.exported(i.name, to, depth)
       const whole: Value = { is: "module", spec: i.spec }
@@ -346,8 +376,12 @@ export class Linker {
         },
       ]
     }
-    return Object.hasOwn(f.values, name)
-      ? this.values(f.values[name], file, depth + 1)
+    if (Object.hasOwn(f.values, name)) {
+      return this.values(f.values[name], file, depth + 1)
+    }
+    // `from x import *`
+    return f.reexports.some((r) => r.as === "*") && !f.whole
+      ? this.exported(name, file, depth + 1)
       : []
   }
 

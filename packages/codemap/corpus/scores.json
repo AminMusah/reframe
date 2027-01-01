@@ -57,23 +57,23 @@
     "invented": []
   },
   "django": {
-    "found": {},
-    "missed": [
-      "Article|articles_article",
-      "Comment|articles_comment",
-      "Tag|articles_tag",
-      "User|authentication_user",
-      "Profile|profiles_profile"
-    ],
+    "found": {
+      "Article|articles_article": 7,
+      "Comment|articles_comment": 5,
+      "Tag|articles_tag": 4,
+      "User|authentication_user": 9,
+      "Profile|profiles_profile": 5
+    },
+    "missed": [],
     "silent": [],
     "invented": []
   },
   "fastapi-sqlmodel": {
-    "found": {},
-    "missed": [
-      "User",
-      "Item"
-    ],
+    "found": {
+      "User": 7,
+      "Item": 5
+    },
+    "missed": [],
     "silent": [],
     "invented": []
   },
@@ -159,10 +159,10 @@
     "invented": []
   },
   "django-auth": {
-    "found": {},
-    "missed": [
-      "CustomUser|accounts_customuser"
-    ],
+    "found": {
+      "CustomUser|accounts_customuser": 10
+    },
+    "missed": [],
     "silent": [],
     "invented": []
   },
@@ -176,17 +176,17 @@
     "invented": []
   },
   "flask-sqlalchemy": {
-    "found": {},
-    "missed": [
-      "favoritor_assoc",
-      "tag_assoc",
-      "Tags",
-      "Comment",
-      "Article",
-      "followers_assoc",
-      "UserProfile",
-      "User"
-    ],
+    "found": {
+      "favoritor_assoc": 2,
+      "tag_assoc": 2,
+      "Tags": 2,
+      "Comment": 6,
+      "Article": 8,
+      "followers_assoc": 2,
+      "UserProfile": 2,
+      "User": 8
+    },
+    "missed": [],
     "silent": [],
     "invented": []
   },

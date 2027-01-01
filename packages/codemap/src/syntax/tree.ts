@@ -1,0 +1,175 @@
+import { readFile } from "node:fs/promises"
+import { createRequire } from "node:module"
+import type {
+  Node,
+  Parser as TreeParser,
+} from "@vscode/tree-sitter-wasm/wasm/web-tree-sitter"
+
+import {
+  declIn,
+  emptyFacts,
+  MODULE,
+  noteCall,
+  noteText,
+  type Decl,
+  type FileFacts,
+} from "./facts"
+import type { Value } from "./value"
+
+/**
+ * Everything languages have in common once they are a syntax tree. A language
+ * adds a Grammar: how its nodes read as Values, and what a file declares.
+ */
+
+export type { Node }
+
+/** The names of surrounding functions, and what each was given there. */
+export type Scope = readonly ReadonlyMap<string, Node | null>[]
+
+export type Reader = {
+  read: (n: Node | null | undefined, scope: Scope) => Value
+  /** Everything a declaration does, found in any part of it. */
+  walk: (owner: string, n: Node | null, scope?: Scope) => void
+  facts: FileFacts
+}
+
+export type Grammar = {
+  /** Name of the parser in `@vscode/tree-sitter-wasm`. */
+  parser: string
+  /** What an expression says; undefined when it has no meaning here. */
+  value: (n: Node, scope: Scope, r: Reader) => Value | undefined
+  /** Node types that `value` is asked about while walking. */
+  calls: RegExp
+  names: RegExp
+  classes: RegExp
+  strings: RegExp
+  /** Types and comments: nothing in them runs. */
+  skip: RegExp
+  /** The names a function brings into scope. */
+  scope: (n: Node) => ReadonlyMap<string, Node | null> | null
+  /** Fills in imports, exports, declarations and values. */
+  file: (root: Node, r: Reader) => void
+  /** `os.environ["KEY"]` → KEY */
+  env: (v: Value) => string | null
+  /** Modules that make web requests. */
+  requests: RegExp
+}
+
+const lineOf = (n: Node) => n.startPosition.row + 1
+export { lineOf }
+
+export const kids = (n: Node | null | undefined): Node[] =>
+  n ? n.namedChildren.filter((c): c is Node => !!c && !c.isExtra) : []
+
+const require = createRequire(import.meta.url)
+const parsers = new Map<string, TreeParser>()
+
+/** Parsers are loaded once, and only for languages a project has. */
+export async function loadParser(name: string) {
+  if (parsers.has(name)) return
+  const lib = require("@vscode/tree-sitter-wasm")
+  await lib.Parser.init()
+  const file = require.resolve(
+    `@vscode/tree-sitter-wasm/wasm/tree-sitter-${name}.wasm`
+  )
+  const parser: TreeParser = new lib.Parser()
+  parser.setLanguage(await lib.Language.load(await readFile(file)))
+  parsers.set(name, parser)
+}
+
+/** `a.b.c` → root a, path [b, c]; null when it does not start at a name. */
+function chain(
+  v: Value
+): { root: Value & { is: "name" }; path: string[] } | null {
+  const path: string[] = []
+  while (v.is === "member") {
+    path.unshift(v.name)
+    v = v.of
+  }
+  return v.is === "name" ? { root: v, path } : null
+}
+
+export function readTree(g: Grammar, path: string, text: string): FileFacts {
+  const parser = parsers.get(g.parser)
+  if (!parser) {
+    throw new Error(
+      `The ${g.parser} parser is not loaded. Call loadLanguages() in syntax/index.ts before scan().`
+    )
+  }
+  const tree = parser.parse(text)!
+  const facts = emptyFacts(path, tree.rootNode.hasError)
+  const known = new Map<number, Value>()
+  const r: Reader = {
+    facts,
+    read: (n, scope) => {
+      if (!n) return { is: "opaque", what: "nothing" }
+      const old = known.get(n.id)
+      if (old) return old
+      const name =
+        g.names.test(n.type) && n.namedChildCount === 0 ? n.text : null
+      for (let i = scope.length - 1; name !== null && i >= 0; i--) {
+        const was = scope[i].get(name)
+        if (was === undefined) continue
+        const v: Value = { is: "name", name, local: true }
+        // Kept first, so that a name that leads to itself ends here.
+        known.set(n.id, v)
+        if (was && was.id !== n.id) v.means = r.read(was, scope.slice(0, i + 1))
+        return v
+      }
+      const v = g.value(n, scope, r) ?? { is: "opaque", what: n.type }
+      known.set(n.id, v)
+      return v
+    },
+    walk: (name, n, scope = []) => {
+      if (n) visit(n, declIn(facts, name, lineOf(n)), scope, false)
+    },
+  }
+  const visit = (n: Node, owner: Decl, scope: Scope, called: boolean) => {
+    if (g.skip.test(n.type)) return
+    const line = lineOf(n)
+    const names = g.scope(n)
+    if (names) {
+      scope = [...scope, names]
+      called = false
+    }
+    if (g.strings.test(n.type)) {
+      const v = r.read(n, scope)
+      const text =
+        v.is === "text"
+          ? v.text
+          : v.is === "joined"
+            ? v.parts.map((p) => (p.is === "text" ? p.text : " ? ")).join("")
+            : ""
+      if (text) noteText(text, line, called, owner, facts)
+    }
+    const isCall = g.calls.test(n.type)
+    if (isCall || g.names.test(n.type)) {
+      const v = r.read(n, scope)
+      const env = g.env(v)
+      if (env !== null) {
+        owner.env.push({ name: env, line })
+        if (called) owner.urls.push({ host: null, env, line, called })
+      }
+      const c = chain(v.is === "call" ? v.callee : v)
+      if (v.is === "call") {
+        noteCall(v, owner)
+        const from = c && !c.root.local && facts.imports[c.root.name]
+        if (from && g.requests.test(from.spec)) owner.requests = called = true
+      } else if (c) {
+        if (!c.root.local) {
+          owner.refs.push({ root: c.root.name, path: c.path, line })
+        }
+        return
+      }
+    }
+    if (g.classes.test(n.type)) {
+      const v = r.read(n, scope)
+      if (v.is === "class") owner.classes.push(v.shape)
+    }
+    for (const c of n.namedChildren) if (c) visit(c, owner, scope, called)
+  }
+  g.file(tree.rootNode, r)
+  declIn(facts, MODULE, 1)
+  tree.delete()
+  return facts
+}

@@ -1,85 +1,16 @@
 import ts from "typescript"
 
+import {
+  declIn,
+  emptyFacts,
+  MODULE,
+  noteCall,
+  noteText,
+  type Decl,
+  type FileFacts,
+  type Import,
+} from "./facts"
 import { showType, type Call, type Shape, type Type, type Value } from "./value"
-
-/**
- * What one file states, and nothing about what it means. Everything is kept
- * per top-level declaration, so a file that exports ten things is not treated
- * as one: using `providerForKey` must not count as using the client next to it.
- */
-
-/** A use of a name: `api.projects.get` is root "api", path ["projects","get"]. */
-export type Ref = {
-  root: string
-  path: string[]
-  line: number
-}
-
-export type UrlUse = {
-  /** Host of a literal address, or null when it comes from the environment. */
-  host: string | null
-  env?: string
-  line: number
-  /** Written directly inside a request call. */
-  called: boolean
-}
-
-export type Decl = {
-  line: number
-  refs: Ref[]
-  urls: UrlUse[]
-  env: { name: string; line: number }[]
-  /** Makes network requests itself. */
-  requests: boolean
-  /** `ctx.db.query("x")`, `.collection("x")`, `.from("x")`. */
-  tableCalls: {
-    method: string
-    table: Value | undefined
-    line: number
-    viaDb: boolean
-  }[]
-  sql: { text: string; line: number }[]
-  /** `generateText({ model: "anthropic/…" })`: who was called, and with what. */
-  models: { fn: string; model: Value; line: number }[]
-  /** Every call it makes to something that is not its own local. */
-  calls: Call[]
-  /** Classes, wherever in it they are written. */
-  classes: Shape[]
-  /** First line that uses Convex's `ctx.storage`. */
-  storage?: number
-}
-
-export type Import = {
-  spec: string
-  /** "default", "*", or the exported name. */
-  name: string
-  typeOnly: boolean
-  line: number
-}
-
-export type FileFacts = {
-  path: string
-  broken: boolean
-  imports: Record<string, Import>
-  /** `import "x"` and `import("x")`: the whole module runs. */
-  bare: { spec: string; line: number }[]
-  /** Every specifier, for the plain import graph. */
-  specs: { spec: string; line: number; typeOnly: boolean }[]
-  /** Imports only known while running, and how what they ask for ends. */
-  computed: { line: number; ends: string }[]
-  /** Texts that could name a file: `"src/worker"`, `"./job.js"`. */
-  mentions: string[]
-  reexports: { spec: string; name: string; as: string; line: number }[]
-  exports: Record<string, string>
-  /** `module.exports = X`: whatever is asked of this file, it gives X. */
-  whole?: string
-  decls: Record<string, Decl>
-  /** What each top-level name is, for following it. */
-  values: Record<string, Value>
-}
-
-/** Statements that run on import belong to the module itself. */
-export const MODULE = ""
 
 const REQUEST = /^(fetch|axios|ky|got|ofetch|request|undici)$/i
 const REQUEST_MEMBER = /(^|[a-z])fetch(er|Fn|Impl)?$/i
@@ -93,36 +24,11 @@ export function extract(path: string, text: string): FileFacts {
   const sf = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, kind)
   const diagnostics = (sf as unknown as { parseDiagnostics?: unknown[] })
     .parseDiagnostics
-  const facts: FileFacts = {
-    path,
-    broken: (diagnostics?.length ?? 0) > 0,
-    imports: {},
-    bare: [],
-    specs: [],
-    computed: [],
-    mentions: [],
-    reexports: [],
-    exports: {},
-    decls: {},
-    values: {},
-  }
+  const facts = emptyFacts(path, (diagnostics?.length ?? 0) > 0)
   const lineOf = (n: ts.Node) =>
     sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1
-  const decl = (name: string, node: ts.Node): Decl =>
-    Object.hasOwn(facts.decls, name)
-      ? facts.decls[name]
-      : (facts.decls[name] = {
-          line: lineOf(node),
-          refs: [],
-          urls: [],
-          env: [],
-          requests: false,
-          tableCalls: [],
-          sql: [],
-          models: [],
-          calls: [],
-          classes: [],
-        })
+  const decl = (name: string, node: ts.Node) =>
+    declIn(facts, name, lineOf(node))
 
   const read = valueReader(lineOf)
   const NONE: Scope = []
@@ -525,11 +431,6 @@ function readEnv(name: string, node: ts.Node, ctx: Ctx) {
     ctx.owner.urls.push({ host: null, env: name, line, called: true })
 }
 
-/** `"/pay"` is an address; `"/pay.js"` and `"src/pay"` could be files. */
-export const namesFile = (word: string) =>
-  /^[\w@./-]+\.[cm]?[jt]sx?$/.test(word) ||
-  /^[\w@.][\w@.-]*\/[\w@./-]+$/.test(word)
-
 /** The last piece of text in `"./x/" + name + ".json"`. */
 function ending(n: ts.Expression): string {
   if (ts.isStringLiteralLike(n)) return n.text
@@ -538,23 +439,7 @@ function ending(n: ts.Expression): string {
 }
 
 function readText(text: string, node: ts.Node, ctx: Ctx) {
-  const line = ctx.lineOf(node)
-  if (text.length < 300) {
-    for (const word of text.split(/\s+/)) {
-      if (namesFile(word)) ctx.facts.mentions.push(word)
-    }
-  }
-  const host = /^(?:https?|wss?):\/\/([^/?#:\s]+)/i.exec(text.trim())?.[1]
-  if (host && /^[a-z0-9.-]+$/i.test(host)) {
-    ctx.owner.urls.push({ host: host.toLowerCase(), line, called: ctx.called })
-  }
-  if (
-    /\bcreate\s+table\b|\bselect\b[\s\S]*\bfrom\b|\binsert\s+into\b|\bupdate\b[\s\S]*\bset\b|\bdelete\s+from\b/i.test(
-      text
-    )
-  ) {
-    ctx.owner.sql.push({ text, line })
-  }
+  noteText(text, ctx.lineOf(node), ctx.called, ctx.owner, ctx.facts)
 }
 
 function readCall(node: ts.CallExpression | ts.NewExpression, ctx: Ctx) {
@@ -608,10 +493,7 @@ function readCall(node: ts.CallExpression | ts.NewExpression, ctx: Ctx) {
   const made = ctx.read(node, ctx.shadow)
   if (made.is !== "call") return
   const { callee, line } = made
-  // `db.model(…)` on a parameter: a library may still recognise it.
-  const onLocal =
-    callee.is === "member" && callee.of.is === "name" && !callee.of.means
-  if (onLocal || !startsLocally(made)) owner.calls.push(made)
+  noteCall(made, owner)
   const options = made.args[0]
   if (callee.is === "name" && options?.is === "record") {
     const model = options.entries.find((e) => e.key === "model")
@@ -635,17 +517,6 @@ const DATA_METHOD =
 function rootName(v: Value): string | null {
   while (v.is === "member") v = v.of
   return v.is === "name" ? v.name : null
-}
-
-/** `this.db.model()`, or a call on a parameter: no import leads there. */
-function startsLocally(v: Value): boolean {
-  for (;;) {
-    if (v.is === "call") v = v.callee
-    else if (v.is === "member") v = v.of
-    else if (v.is === "name" && v.means) v = v.means
-    else if (v.is === "name") return !!v.local
-    else return v.is !== "module" && v.is !== "class"
-  }
 }
 
 /** `const { model: m } = mongoose` gives `m` the value `mongoose.model`. */

@@ -412,12 +412,12 @@ describe("what the map does not know", () => {
 
   test("a language it cannot read", () => {
     const m = scan(files(shop), "demo", undefined, [
-      { path: "billing/models.py", why: "not-wanted" },
-      { path: "billing/tests/test_models.py", why: "not-wanted" },
+      { path: "billing/models.rs", why: "not-wanted" },
+      { path: "billing/tests/test_models.rs", why: "not-wanted" },
       { path: "logo.png", why: "not-wanted" },
     ])
     expect(says(m)).toContain(
-      "1 Python file was not read. Reframe does not understand Python yet, so anything defined there is missing."
+      "1 Rust file was not read. Reframe does not understand Rust yet, so anything defined there is missing."
     )
   })
 

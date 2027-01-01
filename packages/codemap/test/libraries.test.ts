@@ -1,7 +1,10 @@
-import { describe, expect, test } from "vitest"
+import { beforeAll, describe, expect, test } from "vitest"
 
 import { scan, type ArchMap } from "../src"
 import { LIBRARIES } from "../src/libraries"
+import { loadLanguages } from "../src/syntax"
+
+beforeAll(() => loadLanguages(["x.py"]))
 
 /**
  * Every library, in every way its names can reach a file. A new library needs
@@ -9,6 +12,7 @@ import { LIBRARIES } from "../src/libraries"
  * once and then meets every library.
  */
 type Example = {
+  language?: "python"
   module: string
   /** What the program needs besides the tables. */
   deps: string[]
@@ -81,6 +85,58 @@ export default ${n("defineSchema")}(tables)`,
   },
 }
 
+const PYTHON_EXAMPLES: Record<string, Example> = {
+  Django: {
+    language: "python",
+    module: "django.db.models",
+    deps: ["django", "psycopg2-binary"],
+    client: `DATABASES = {"default": {"ENGINE": "django.db.backends.postgresql"}}`,
+    names: ["Model", "CharField", "ForeignKey"],
+    body: (n) => `
+class Base(${n("Model")}):
+    created = ${n("CharField")}(max_length=9)
+    class Meta:
+        abstract = True
+
+class User(Base):
+    email = ${n("CharField")}(max_length=99)
+    class Meta:
+        db_table = "users"
+
+class Order(Base):
+    buyer = ${n("ForeignKey")}("shop.User", on_delete=None)
+    class Meta:
+        db_table = "orders"
+`,
+    tables: { users: ["created", "email"], orders: ["created", "buyer"] },
+  },
+  SQLAlchemy: {
+    language: "python",
+    module: "sqlalchemy.orm",
+    deps: ["sqlalchemy", "psycopg"],
+    client: `from sqlalchemy import create_engine
+engine = create_engine(f"postgresql+psycopg://{host}/shop")`,
+    names: ["DeclarativeBase", "mapped_column"],
+    body: (n) => `
+from sqlalchemy import ForeignKey, String
+class Base(${n("DeclarativeBase")}):
+    pass
+def text(**more):
+    return ${n("mapped_column")}(String(50), **more)
+class Dated(object):
+    created = ${n("mapped_column")}(String)
+class User(Dated, Base):
+    __tablename__ = "users"
+    email = text(nullable=False)
+class Order(Base):
+    __tablename__ = "orders"
+    buyer = ${n("mapped_column")}(ForeignKey("users.id"))
+`,
+    tables: { users: ["created", "email"], orders: ["buyer"] },
+  },
+}
+Object.assign(EXAMPLES, PYTHON_EXAMPLES)
+
 const list = (names: string[], join: string) =>
   names.map((n) => `${n}${join}${n}_`).join(", ")
 const plain = (n: string) => n
@@ -128,8 +184,64 @@ const IMPORTS: Record<
   }),
 }
 
+const PYTHON_IMPORTS: typeof IMPORTS = {
+  named: (e) => ({
+    head: `from ${e.module} import ${e.names.join(", ")}`,
+    name: plain,
+  }),
+  renamed: (e) => ({
+    head: `from ${e.module} import (\n    ${list(e.names, " as ")},\n)`,
+    name: renamed,
+  }),
+  "the whole module": (e) => ({
+    head: `import ${e.module}`,
+    name: (n) => `${e.module}.${n}`,
+  }),
+  "the module, renamed": (e) => ({
+    head: `import ${e.module} as lib`,
+    name: member,
+  }),
+  "the module from its package": (e) => ({
+    head: `from ${e.module.replace(/\.(\w+)$/, " import $1")} as lib`,
+    name: member,
+  }),
+  everything: (e) => ({ head: `from ${e.module} import *`, name: plain }),
+  "inside try": (e) => ({
+    head: `try:\n    from ${e.module} import ${e.names.join(", ")}\nexcept ImportError:\n    pass`,
+    name: plain,
+  }),
+  "another file that passes names on": (e) => ({
+    head: `from .lib import ${e.names.join(", ")}`,
+    name: plain,
+    via: `from ${e.module} import ${e.names.join(", ")}`,
+  }),
+  "another file that gives them other names": (e) => ({
+    head: `from . import lib`,
+    name: (n) => `lib.${n}_`,
+    via: `import ${e.module} as orm\n${e.names.map((n) => `${n}_ = orm.${n}`).join("\n")}`,
+  }),
+}
+const stylesOf = (e: Example) =>
+  e.language === "python" ? PYTHON_IMPORTS : IMPORTS
+
 function map(e: Example, style: string, libraries = LIBRARIES): ArchMap {
-  const { head, name, via = "" } = IMPORTS[style](e)
+  const { head, name, via = "" } = stylesOf(e)[style](e)
+  if (e.language === "python") {
+    return scan(
+      new Map([
+        ["requirements.txt", e.deps.join("==1\n")],
+        ["main.py", "from shop import models, settings\n"],
+        ["shop/__init__.py", ""],
+        ["shop/settings.py", e.client],
+        ["shop/lib.py", via],
+        ["shop/models.py", `${head}\n${e.body(name)}`],
+      ]),
+      "shop",
+      undefined,
+      undefined,
+      libraries
+    )
+  }
   return scan(
     new Map([
       [
@@ -168,7 +280,7 @@ test("every library has an example", () => {
 describe.each(Object.keys(EXAMPLES))("%s", (library) => {
   const e = EXAMPLES[library]
 
-  test.each(Object.keys(IMPORTS))("imported as: %s", (style) => {
+  test.each(Object.keys(stylesOf(e)))("imported as: %s", (style) => {
     const m = map(e, style)
     expect(tablesOf(m)).toEqual(e.tables)
     expect(m.gaps.map((g) => g.says)).toEqual([])
@@ -176,7 +288,7 @@ describe.each(Object.keys(EXAMPLES))("%s", (library) => {
 
   test("the file is connected to the tables it declares", () => {
     const to = map(e, "named")
-      .edges.filter((x) => x.from === "file:convex/schema.ts")
+      .edges.filter((x) => /(schema\.ts|models\.py)$/.test(x.from))
       .map((x) => x.to.split("/").at(-1))
     expect(to).toEqual(expect.arrayContaining(Object.keys(e.tables)))
   })

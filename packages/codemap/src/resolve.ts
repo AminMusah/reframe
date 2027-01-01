@@ -118,8 +118,43 @@ export class Resolver {
     const dir = posix.dirname(from)
     const key = `${dir}\0${spec}`
     let hit = this.cache.get(key)
-    if (hit === undefined) this.cache.set(key, (hit = this.find(spec, dir)))
+    if (hit === undefined) {
+      const py = from.endsWith(".py") ? this.python(spec, from) : null
+      hit = from.endsWith(".py")
+        ? py && this.kept(py)
+          ? py
+          : null
+        : this.find(spec, dir)
+      this.cache.set(key, hit)
+    }
     return hit
+  }
+
+  /** The file `name` inside the package `spec`, as a specifier. */
+  within(spec: string, name: string, from: string): string | null {
+    if (!from.endsWith(".py") || name === "*") return null
+    const sub = spec.endsWith(".") ? spec + name : `${spec}.${name}`
+    return this.resolve(sub, from) ? sub : null
+  }
+
+  private python(spec: string, from: string): string | null {
+    const dots = /^\.*/.exec(spec)![0].length
+    const path = spec.slice(dots).replaceAll(".", "/")
+    const at = (dir: string) =>
+      (path ? [`${posix.join(dir, path)}.py`] : [])
+        .concat(posix.join(dir, path, "__init__.py"))
+        .find((p) => this.files.has(p) && p !== from) ?? null
+    let dir = posix.dirname(from)
+    if (dots) return at(posix.join(dir, ...Array(dots - 1).fill("..")))
+    for (;;) {
+      // Python starts looking where packages start, not inside one.
+      if (!this.files.has(posix.join(dir, "__init__.py"))) {
+        const hit = at(dir) ?? at(posix.join(dir, "src"))
+        if (hit) return hit
+      }
+      if (dir === ".") return null
+      dir = posix.dirname(dir)
+    }
   }
 
   /** A file that is not part of the map must not be an answer either. */

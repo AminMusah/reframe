@@ -5,7 +5,6 @@ export type Unread = { path: string; why: "too-large" | "not-wanted" }
 
 /** Programs in languages nobody reads yet. Pictures and prose are not misses. */
 const LANGUAGES: Record<string, string> = {
-  py: "Python",
   rb: "Ruby",
   php: "PHP",
   go: "Go",

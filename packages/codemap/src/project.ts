@@ -6,6 +6,7 @@ import { promisify } from "node:util"
 
 import type { Unread } from "./gaps"
 import { isRelevant, scan, type Cache } from "./scan"
+import { loadLanguages } from "./syntax"
 import type { ArchMap } from "./types"
 
 const run = promisify(execFile)
@@ -50,6 +51,7 @@ export class Project {
     // Disk order is arbitrary; the map must not be.
     for (const p of [...next.keys()].sort()) files.set(p, next.get(p)!.text)
     this.seen = next
+    await loadLanguages(files.keys())
     return scan(files, this.name, this.cache, unread)
   }
 
