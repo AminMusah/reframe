@@ -346,7 +346,6 @@ const GO: Ecosystem = {
   stores: [
     [/^entgo\.io\/ent$/, "ent"],
     [/^github\.com\/uptrace\/bun$/, "Bun"],
-    [/^xorm\.io\/xorm$/, "XORM"],
     [/^github\.com\/(go-pg\/pg|astaxie\/beego|beego\/beego)/, "$&"],
   ],
   listed:

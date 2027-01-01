@@ -148,6 +148,7 @@ const STORES: [RegExp, string][] = [
   [/^Doctrine\\ORM(\\|$)|^doctrine\/orm$/, "Doctrine"],
   [/^(Npgsql\.|Microsoft\.)?EntityFrameworkCore(\.|$)/, "Entity Framework"],
   [/^(gorm\.io\/gorm|github\.com\/jinzhu\/gorm)$/, "GORM"],
+  [/^(xorm\.io|github\.com\/go-xorm)\/xorm$/, "XORM"],
   [/^(rails|activerecord)$/, "Active Record"],
   [/^Illuminate\\Database(\\|$)/, "Eloquent"],
   [/^(flask_)?sqlalchemy(\.|$)|^sqlmodel$/, "SQLAlchemy"],

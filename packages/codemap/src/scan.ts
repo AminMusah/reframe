@@ -82,7 +82,7 @@ const CODE = /\.\w+$/
 const SKIP =
   /(^|\/)(node_modules|dist|build|out|coverage|vendor|_generated|generated|__generated__|\.[^/]+)\//
 const TEST =
-  /(^|\/)(tests?|__tests__|__mocks__|e2e|cypress|playwright|fixtures|__fixtures__|testing|examples?|stories)\/|[.-](test|spec|stories|e2e|bench)\.[^/]+$|[./-]test-(support|utils?|helpers?|server)\.[^/]+$|(^|\/)(test_[^/]+|conftest|[^/]+_test)\.py$|_test\.go$|_(spec|test)\.rb$|(^|\/)spec\/.*\.rb$|(^|\/)[^/]*\.?Tests?\/.*\.cs$|(^|\/)testFixtures\//
+  /(^|\/)(tests?|__tests__|__mocks__|e2e|cypress|playwright|fixtures|__fixtures__|testing|testdata|examples?|stories)\/|[.-](test|spec|stories|e2e|bench)\.[^/]+$|[./-]test-(support|utils?|helpers?|server)\.[^/]+$|(^|\/)(test_[^/]+|conftest|[^/]+_test)\.py$|_test\.go$|_(spec|test)\.rb$|(^|\/)spec\/.*\.rb$|(^|\/)[^/]*\.?Tests?\/.*\.cs$|(^|\/)testFixtures\//
 const DOTFILE = /(^|\/)\.[^/]+$/
 /** Settings for a tool, unless the project's own code imports them. */
 const CONFIG = /(^|\/)[^/]+\.config\.[^/]+$/
@@ -91,10 +91,26 @@ const SMALL = /\.min\.[cm]?js$/
 const DTS = /\.d\.[cm]?ts$/
 
 /** What a tool writes from other code: EF's snapshots, designers, generators. */
-const WRITTEN = /\.(designer|g|g\.i)\.cs$|ModelSnapshot\.cs$/i
+const WRITTEN =
+  /\.(designer|g|g\.i)\.cs$|ModelSnapshot\.cs$|(^|\/)_ide_helper\w*\.php$/i
 /** `src/main/java/shop/adapter/out/`: below it, folders are package names. */
 const PACKAGES =
   /^(.*?(^|\/)src\/\w+\/(java|kotlin|scala|groovy)\/).*\/([^/]+)$/
+/** In `down`, or `mySQLDown`: runs only when a migration is taken back. */
+const undoes = (x: { by?: string }) => /down$/i.test(x.by ?? "")
+const MIGRATION = /(^|\/)migrations?\//i
+const nameOfFile = (p: string) => p.slice(p.lastIndexOf("/") + 1)
+/** Made and dropped by one function: a place to work, or a trial. */
+const goneAgain = (
+  made: { text: string; by?: string },
+  after: { text: string; by?: string }[]
+) => {
+  const name = /\bcreate\s+table\s+(?:if\s+not\s+exists\s+)?\W?(\w+)/i.exec(
+    made.text
+  )?.[1]
+  const drop = new RegExp(`\\bdrop\\s+table\\b[^;]*\\b${name}\\b`, "i")
+  return !!name && after.some((s) => s.by === made.by && drop.test(s.text))
+}
 const skipped = (p: string) => {
   const where = p.replace(PACKAGES, "$1$4")
   return SKIP.test(where) || TEST.test(where)
@@ -1180,7 +1196,7 @@ class Assembly {
       const ledger = new Ledger()
       const calls = new Map<string, Placed[]>()
       for (const c of this.link.callsTo(library.modules)) {
-        if (c.call.by === "down") continue
+        if (undoes(c.call)) continue
         calls.set(c.file, [...(calls.get(c.file) ?? []), c])
       }
       for (const file of files) {
@@ -1192,7 +1208,7 @@ class Assembly {
         // `execute "create table …"` between the library's own calls.
         const written = Object.values(this.facts.get(file)!.decls)
           .flatMap((d) => d.sql)
-          .filter((s) => s.by !== "down")
+          .filter((s) => !undoes(s))
         for (const c of calls.get(file) ?? []) {
           while (written[0] && written[0].line < c.call.line)
             replay([{ file, ...written.shift()! }], ledger)
@@ -1375,16 +1391,29 @@ class Assembly {
       )
       .sort(([a], [b]) => a.localeCompare(b, "en", { numeric: true }))
       .map(([file, text]) => ({ file, text, line: 1 }))
-    const inline = [...this.facts].flatMap(([file, f]) =>
-      this.replayed.has(file) ||
-      (this.codeTables && /(^|\/)migrations?\//i.test(file))
+    const inFiles = [...this.facts].sort(
+      ([a], [b]) =>
+        +MIGRATION.test(b) - +MIGRATION.test(a) ||
+        (MIGRATION.test(a)
+          ? nameOfFile(a).localeCompare(nameOfFile(b), "en", { numeric: true })
+          : 0)
+    )
+    const inline = inFiles.flatMap(([file, f]) =>
+      this.replayed.has(file) || (this.codeTables && MIGRATION.test(file))
         ? []
         : Object.values(f.decls).flatMap((d) =>
             d.sql
-              .filter((s) => /\bcreate\s+table\b/i.test(s.text))
+              .filter(
+                (s, i) =>
+                  !undoes(s) &&
+                  (MIGRATION.test(file) ||
+                    (/\bcreate\s+table\b/i.test(s.text) &&
+                      !goneAgain(s, d.sql.slice(i + 1))))
+              )
               .map((s) => ({ file, text: s.text, line: s.line }))
           )
     )
+
     const ledger = replay([...files, ...inline])
     // Code is believed first: a table it declares is not drawn again under
     // the name that SQL has for it.
@@ -1396,7 +1425,8 @@ class Assembly {
       )
     )
     const tables = [...ledger.tables.values()].filter(
-      (t) => !known.has(alike(t.name))
+      // SQLite keeps `sqlite_…` for itself.
+      (t) => !known.has(alike(t.name)) && !/^sqlite_/i.test(t.name)
     )
     const [first] = [...tables, ...ledger.lost]
     if (!first) return

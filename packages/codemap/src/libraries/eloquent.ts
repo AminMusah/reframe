@@ -2,7 +2,7 @@ import type { Ledger } from "../ledger"
 import type { Linker, Origin, Placed } from "../link"
 import type { Call, Value } from "../syntax/value"
 import { plural } from "../words"
-import { byNumber, type Library, type Ref } from "./library"
+import { byName, byNumber, type Library, type Ref } from "./library"
 
 /** Laravel splits before every capital: `OAuth` is o_auth. */
 const snake = (name: string) =>
@@ -150,7 +150,12 @@ export const eloquent: Library = {
         .find((m) => last(m.origin) === "Table")
       const name =
         link.text(named?.value ?? undefined, named?.file ?? file) ??
-        link.text(mark?.call?.args[0], mark?.file ?? file)
+        link.text(
+          mark?.call
+            ? (byName(mark.call.args, "name") ?? mark.call.args[0])
+            : undefined,
+          mark?.file ?? file
+        )
       const refs = members.flatMap((m): Ref[] => {
         const call = m.value?.is === "function" ? m.value.gives : null
         for (

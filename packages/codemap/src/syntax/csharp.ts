@@ -113,6 +113,7 @@ function shape(n: Node, scope: Scope, r: Reader): Shape {
     marks: marks(n, scope, r),
     members,
     ...(kind && { kind }),
+    ...(has(n, "abstract") && { abstract: true as const }),
     ...(has(n, "partial") && { partial: true }),
   }
 }

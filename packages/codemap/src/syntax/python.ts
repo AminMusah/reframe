@@ -350,6 +350,8 @@ export const python: Grammar = {
   parser: "python",
   value,
   file,
+  functionName: (n) =>
+    n.type === "function_definition" ? (child(n, "name")?.text ?? null) : null,
   scope: scopeOf,
   calls: /^call$/,
   names: /^(identifier|attribute|subscript)$/,

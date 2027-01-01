@@ -5,6 +5,7 @@ import { drizzle } from "./drizzle"
 import { efcore } from "./efcore"
 import { eloquent } from "./eloquent"
 import { gorm, goSql } from "./gorm"
+import { xorm } from "./xorm"
 import type { Library } from "./library"
 import { mongoose } from "./mongoose"
 import { rails } from "./rails"
@@ -20,6 +21,7 @@ export const LIBRARIES: Library[] = [
   efcore,
   eloquent,
   gorm,
+  xorm,
   goSql,
   jpa,
   mongoose,

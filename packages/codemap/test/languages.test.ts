@@ -14,6 +14,8 @@ type Language = {
   files: Record<string, string>
   spellings: Record<string, Record<string, string>>
   tables: Record<string, string[]>
+  /** It has no way to say that one table points at another. */
+  noRefs?: true
 }
 
 const JPA = "import jakarta.persistence.*;"
@@ -113,6 +115,21 @@ const LANGUAGES: Record<string, Language> = {
     },
     tables: { orders: ["id", "buyer_id"], users: ["id", "email"] },
   },
+  "Go with XORM": {
+    library: "XORM",
+    files: {
+      "go.mod":
+        "module example.com/shop\n\nrequire (\n\txorm.io/xorm v1.3.0\n\tgithub.com/lib/pq v1.10.0\n)",
+      "main.go": `package main\nimport ("xorm.io/xorm"; _ "github.com/lib/pq")\nfunc main() { db, _ := xorm.NewEngine("postgres", dsn); _ = db }`,
+    },
+    spellings: {
+      "names from tags": {
+        "models/a.go": `package models\ntype User struct { ID int64 \`xorm:"pk autoincr 'id'"\`; Mail string \`xorm:"VARCHAR(50) email"\`; Shown string \`xorm:"-"\` }\nfunc (User) TableName() string { return "users" }\ntype Order struct { ID int64 \`xorm:"pk"\`; BuyerID int64 \`xorm:"index"\` }\nfunc (o *Order) TableName() string { return "orders" }`,
+      },
+    },
+    tables: { orders: ["id", "buyer_id"], users: ["id", "email"] },
+    noRefs: true,
+  },
   Ruby: {
     library: "Active Record",
     files: {
@@ -176,7 +193,7 @@ const LANGUAGES: Record<string, Language> = {
 beforeAll(() => loadLanguages(["a.java", "a.cs", "a.go", "a.rb", "a.php"]))
 
 describe.each(Object.keys(LANGUAGES))("%s", (name) => {
-  const { files, spellings, tables, library } = LANGUAGES[name]
+  const { files, spellings, tables, library, noRefs } = LANGUAGES[name]
   const map = (spelling: string, libraries = LIBRARIES) =>
     scan(
       new Map(Object.entries({ ...files, ...spellings[spelling] })),
@@ -201,7 +218,7 @@ describe.each(Object.keys(LANGUAGES))("%s", (name) => {
     const refs = m.edges
       .filter((e) => e.kind === "ref")
       .map((e) => `${byId.get(e.from)} → ${byId.get(e.to)}`)
-    expect(refs).toEqual(["orders → users"])
+    expect(refs).toEqual(noRefs ? [] : ["orders → users"])
     expect(m.gaps.map((g) => g.says)).toEqual([])
     expect(m.nodes.filter((n) => n.unused || n.unclear)).toEqual([])
   })

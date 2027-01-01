@@ -101,24 +101,56 @@ function configured(link: Linker) {
   const split = new Set<Shape>()
   /** Names for tables of classes that are not the project's. */
   const outside = new Map<string, string>()
-  const joins: { name: string; of: Found; via: string }[] = []
+  /** Without a name: the project has a class for it, which is a table itself. */
+  const joins: { name: string | null; of: Found; via: string }[] = []
+  /** Entities that are given as types worked out while running. */
+  let worked = false
+  /** One class kept in a table of its own in several places. */
+  const again: { name: string; part: Found; whole: Shape }[] = []
   /** Parts that are written out separately, and what they are a part of. */
   const owners = new Map<Shape, Shape>()
   const named: Found[] = []
   /** Classes that some context has a set of. */
   const listed = new Set<Shape>()
+  const inParts = new Set<string>()
+  const list = (shape: Shape) => {
+    listed.add(shape)
+    if (shape.partial) inParts.add(shape.name)
+  }
+  const isListed = (shape: Shape) =>
+    listed.has(shape) || (!!shape.partial && inParts.has(shape.name))
 
   // `class OrderMap : IEntityTypeConfiguration<Order>`
   for (const { shape, file } of link.classes()) {
     for (const m of shape.members) {
       const of = SET.test(m.type?.name ?? "") && link.classOfType(m.type, file)
-      if (of) listed.add(of.shape)
+      if (of) list(of.shape)
     }
     for (const m of link.marks(shape.bases, file)) {
+      // ASP.NET's own context has a set of these.
+      if (IDENTITY.some(([cls]) => last(m.origin).replace("()", "") === cls))
+        list(shape)
       if (!/^IEntityTypeConfiguration(\(\))?$/.test(last(m.origin))) continue
       const found = link.classOf(m.call?.types?.[0], m.file)
       if (found) named.push(found)
     }
+  }
+
+  /** `foreach (type in types.Where(x => x.IsSubclassOf(typeof(Entity))))` */
+  const builtOnWhatIsAsked = (file: string, by: string | undefined) => {
+    const bases = link.checksIn(file, by).flatMap((c) => {
+      const on = c.callee.is === "member" ? c.callee.of : undefined
+      const found = link.classOf(c.args[0], file) ?? link.classOf(on, file)
+      return found ? [found.shape] : []
+    })
+    return link
+      .classes()
+      .filter(
+        ({ shape, file }) =>
+          !shape.kind &&
+          !shape.abstract &&
+          link.parents(shape, file).some((p) => bases.includes(p.shape))
+      )
   }
 
   /** The calls that lead to this one, last one first, also around a lambda. */
@@ -149,6 +181,16 @@ function configured(link: Linker) {
         continue
       }
     }
+    if (method === "Entity" && !call.types?.length && call.args[0]) {
+      const type = call.args[0]
+      const found = type.is === "text" ? null : classOf(type)
+      const all = found ? [found] : builtOnWhatIsAsked(file, call.by)
+      named.push(...all)
+      // `model.Entity(known.ClrType)` goes through what is there already.
+      const known = type.is === "member" && /^(ClrType|Name)$/.test(type.name)
+      if (!all.length && !known && type.is !== "text") worked = true
+      continue
+    }
     const steps = stepsOf(call)
     const at = steps.findIndex((s) => s.call.types?.[0] && !WITHIN.test(s.name))
     if (at < 0) continue
@@ -159,9 +201,37 @@ function configured(link: Linker) {
       if (name) outside.set(link.word(type, file), name)
       continue
     }
+    if (steps[at].name === "UsingEntity") {
+      const outer = steps.findIndex(
+        (s, i) => i > at && s.call.types?.[0] && !WITHIN.test(s.name)
+      )
+      const of = classOf(steps[outer]?.call.types?.[0])
+      const between = steps.slice(at, outer < 0 ? undefined : outer)
+      const list = between.find((s) => s.name === "HasMany")
+      const via = field(list?.call.args[0], file, link)
+      if (of && via) joins.push({ name: null, of, via })
+    }
     const inner = steps.slice(0, at)
-    const owned = inner.findLast((s) => /^(Owns|Complex)/.test(s.name))
-    const part = owned ? classOf(owned.call.types?.[0]) : null
+    const ownedAt = inner.findLastIndex((s) => /^(Owns|Complex)/.test(s.name))
+    const owned = ownedAt < 0 ? null : inner[ownedAt]
+    // `OwnsOne(x => x.Anchor)`: the field says of which class the part is.
+    let part: Found | null = null
+    for (const s of inner.slice(0, ownedAt + 1).reverse()) {
+      if (!/^(Owns|Complex)/.test(s.name)) continue
+      const name = field(s.call.args[0], file, link)
+      const around: Found = part ?? whole
+      const m = link
+        .members(around.shape, around.file)
+        .members.find((x) => x.name === name)
+      part =
+        classOf(s.call.types?.[0]) ??
+        (m ? link.classOfType(m.type, m.file) : null)
+      if (!part) break
+    }
+    if (owned && !part) {
+      if (method === "ToTable") worked = true
+      continue
+    }
     const on: Found = part ?? whole
     if (part && part.shape !== whole.shape) owners.set(part.shape, whole.shape)
     if (/^(Entity|UsingEntity)(\(\))?$/.test(method)) named.push(whole)
@@ -184,7 +254,15 @@ function configured(link: Linker) {
       continue
     }
     if (method === "ToTable") {
+      // What is kept in a table of its own is not a field here.
+      if (given && owned)
+        note(without, whole.shape, field(owned.call.args[0], file, link))
       const schema = link.text(call.args[1], file)
+      const before = part && tables.get(on.shape)
+      if (given && part && before && before.name !== given) {
+        again.push({ name: given, part, whole: whole.shape })
+        continue
+      }
       if (given) tables.set(on.shape, { name: given, schema })
       // A part with a table of its own is as good as any other.
       if (given && part) named.push(on)
@@ -227,10 +305,15 @@ function configured(link: Linker) {
     split,
     outside,
     joins,
+    again,
+    worked,
     named,
-    listed,
+    isListed,
   }
 }
+
+/** `List<Order>`; a class of the project may well be called Collection. */
+const isMany = (t: Type | null) => MANY.test(t?.name ?? "") && !!t?.of.length
 
 /** With its schema when another schema has a table of the same name. */
 function unique(
@@ -267,7 +350,15 @@ export const efcore: Library = {
         ? { origin, call: null, file }
         : null
     },
-    read: (context, file, link, by) => {
+    read: (context, file, link, mark) => {
+      // What its topmost parent in the project is built on, and with what.
+      const top = link.parents(context, file).at(-1)
+      const by =
+        (top &&
+          link
+            .marks(top.shape.bases, top.file)
+            .find((m) => isContext(m.origin))) ??
+        mark
       const shown = last(by.origin) === "DbSet"
       // `[DbContext(typeof(Shop))]` is written on a migration.
       if (
@@ -291,7 +382,7 @@ export const efcore: Library = {
         else lost.push(m.name)
       }
       // What another context has a set of is configured for that one.
-      for (const n of told.named) if (!told.listed.has(n.shape)) add(n)
+      for (const n of told.named) if (!told.isListed(n.shape)) add(n)
 
       const claims: TableClaim[] = []
       /** What a class gets from ASP.NET, when it is built on that. */
@@ -301,7 +392,7 @@ export const efcore: Library = {
         const roles = !/^IdentityUserContext/.test(last(by.origin))
         IDENTITY.forEach(([cls, table, fields], i) => {
           if (!roles && /Role/.test(cls)) return
-          const own = link.classOf(types?.[GIVEN.indexOf(i)], file)
+          const own = link.classOf(types?.[GIVEN.indexOf(i)], by.file)
           if (own) {
             sets.set(own.shape, { ...own, name: table })
             brought.set(own.shape, plain(fields))
@@ -337,13 +428,17 @@ export const efcore: Library = {
         const to = link.classOfType(m.type, m.file)
         if (!to || to.shape.kind) return null
         // `Total => a + b` is worked out; a list without a setter is stored.
-        if (m.fixed && !MANY.test(m.type?.name ?? "")) return null
+        if (m.fixed && !isMany(m.type)) return null
         return sets.has(to.shape) || hasKey(to) ? to : null
       }
       // A Map hands out what is added while it is being walked: what an
       // entity holds a list of is an entity too.
       for (const x of sets.values())
-        for (const m of membersOf(x)) add(leads(x, m))
+        for (const m of membersOf(x)) {
+          const to = leads(x, m)
+          // Another context has it, under the name that it has there.
+          if (to && !told.isListed(to.shape)) add(to)
+        }
 
       const topOf = (x: Found) =>
         link
@@ -379,9 +474,8 @@ export const efcore: Library = {
           const marks = link.marks(m.marks, m.file).map((k) => last(k.origin))
           if (marks.some((k) => /^NotMapped/.test(k))) return []
           const to = leads(x, m)
-          if (to && sets.has(to.shape)) {
-            if (MANY.test(m.type?.name ?? ""))
-              lists.push({ name: m.name, to: to.shape })
+          if (to && (sets.has(to.shape) || told.isListed(to.shape))) {
+            if (isMany(m.type)) lists.push({ name: m.name, to: to.shape })
             else refs.push({ field: m.name, to: { made: to.shape } })
             return []
           }
@@ -415,6 +509,7 @@ export const efcore: Library = {
         const other = many.get(of.shape)?.find((x) => x.name === via)?.to
         if (!other) continue
         done.add([of.shape.name, other.name].sort().join("\0"))
+        if (!name) continue
         const refs = point(of.shape, other, [of.shape.name, other.name])
         const fields = refs.map((r) => ({ name: r.field, type: "" }))
         claims.push({ name, fields, refs, joins: true })
@@ -422,7 +517,8 @@ export const efcore: Library = {
       for (const [one, lists] of many) {
         for (const { name, to } of lists) {
           const pair = [one.name, to.name].sort()
-          const back = many.get(to)!.filter((x) => x.to === one)
+          const back = many.get(to)?.filter((x) => x.to === one)
+          if (!back) continue
           const single = [
             [one, to],
             [to, one],
@@ -442,8 +538,24 @@ export const efcore: Library = {
           claims.push({ name: pair.join(""), fields, refs, joins: true })
         }
       }
+      for (const { name, part, whole } of told.again) {
+        const key = `${whole.name}Id`
+        const own = membersOf(part).filter((m) => !m.fixed)
+        claims.push({
+          name,
+          fields: [
+            { name: key, type: "" },
+            ...own.map((m) => ({ name: m.name, type: showType(m.type) })),
+          ],
+          refs: [{ field: key, to: { made: whole } }],
+          joins: true,
+        })
+      }
       return [
         ...claims,
+        ...(told.worked
+          ? [{ unreadable: "classes that are added while running" }]
+          : []),
         ...lost.map((name) => ({ unreadable: `the set ${name}` })),
         ...(shown &&
         context.bases.some((b) => !/^I[A-Z]/.test(baseName(b, file, link)))
