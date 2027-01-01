@@ -64,6 +64,8 @@ export type FileFacts = {
   bare: { spec: string; line: number }[]
   /** Every specifier, for the plain import graph. */
   specs: { spec: string; line: number; typeOnly: boolean }[]
+  /** Lines that import something only known while running. */
+  computed: number[]
   reexports: { spec: string; name: string; as: string; line: number }[]
   exports: Record<string, string>
   /** `module.exports = X`: whatever is asked of this file, it gives X. */
@@ -97,6 +99,7 @@ export function extract(path: string, text: string): FileFacts {
     imports: {},
     bare: [],
     specs: [],
+    computed: [],
     reexports: [],
     exports: {},
     decls: {},
@@ -132,11 +135,18 @@ export function extract(path: string, text: string): FileFacts {
       readExport(st, facts, lineOf)
       continue
     }
-    if (
-      ts.isInterfaceDeclaration(st) ||
-      ts.isTypeAliasDeclaration(st) ||
-      ts.isImportEqualsDeclaration(st)
-    ) {
+    if (ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st)) {
+      continue
+    }
+    if (ts.isImportEqualsDeclaration(st)) {
+      // `import pay = require("./pay")`
+      const r = st.moduleReference
+      if (ts.isExternalModuleReference(r) && ts.isStringLiteral(r.expression)) {
+        const spec = r.expression.text
+        const line = lineOf(st)
+        facts.specs.push({ spec, line, typeOnly: st.isTypeOnly })
+        facts.imports[st.name.text] = imp(spec, "*", st.isTypeOnly, line)
+      }
       continue
     }
     const exported =
@@ -149,7 +159,8 @@ export function extract(path: string, text: string): FileFacts {
     if (
       ts.isFunctionDeclaration(st) ||
       ts.isClassDeclaration(st) ||
-      ts.isEnumDeclaration(st)
+      ts.isEnumDeclaration(st) ||
+      ts.isModuleDeclaration(st)
     ) {
       const name = st.name?.text ?? "default"
       if (exported) facts.exports[isDefault ? "default" : name] = name
@@ -524,6 +535,10 @@ function readEnv(name: string, node: ts.Node, ctx: Ctx) {
 
 function readText(text: string, node: ts.Node, ctx: Ctx) {
   const line = ctx.lineOf(node)
+  // `new Worker("./resize.ts")`, `fork("./job.js")`: naming a file runs it.
+  if (/^\.\.?\/[\w./-]+\.[cm]?[jt]sx?$/.test(text)) {
+    ctx.facts.bare.push({ spec: text, line })
+  }
   const host = /^(?:https?|wss?):\/\/([^/?#:\s]+)/i.exec(text.trim())?.[1]
   if (host && /^[a-z0-9.-]+$/i.test(host)) {
     ctx.owner.urls.push({ host: host.toLowerCase(), line, called: ctx.called })
@@ -544,8 +559,16 @@ function readCall(node: ts.CallExpression | ts.NewExpression, ctx: Ctx) {
     if (a && ts.isStringLiteralLike(a)) {
       facts.bare.push({ spec: a.text, line: lineOf(node) })
       facts.specs.push({ spec: a.text, line: lineOf(node), typeOnly: false })
-    }
+    } else if (a) facts.computed.push(lineOf(node))
     return
+  }
+  if (
+    ts.isIdentifier(node.expression) &&
+    node.expression.text === "require" &&
+    node.arguments?.[0] &&
+    !ts.isStringLiteralLike(node.arguments[0])
+  ) {
+    facts.computed.push(lineOf(node))
   }
   // `require("./connect")` on its own, or inside something else.
   const required = requireSpec(node)
@@ -603,6 +626,12 @@ function memberChain(node: ts.Node): { root: string; path: string[] } | null {
   for (;;) {
     if (ts.isPropertyAccessExpression(n)) {
       path.unshift(n.name.text)
+      n = n.expression
+    } else if (
+      ts.isElementAccessExpression(n) &&
+      ts.isStringLiteralLike(n.argumentExpression)
+    ) {
+      path.unshift(n.argumentExpression.text)
       n = n.expression
     } else if (ts.isNonNullExpression(n) || ts.isParenthesizedExpression(n)) {
       n = n.expression

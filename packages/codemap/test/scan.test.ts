@@ -492,4 +492,170 @@ export default mongoose.model("Order", new mongoose.Schema(fields))`,
     expect(names.sort()).toEqual(["app.config.ts", "main.ts"])
     expect(m.gaps).toEqual([])
   })
+
+  test("settings that import other settings", () => {
+    const m = map({
+      ...server(`import { db } from "./database.config"\nlisten(db)`),
+      "src/database.config.ts": `import { env } from "./env.config"\nexport const db = env.url`,
+      "src/env.config.ts": `export const env = { url: "x" }`,
+      "vite.config.ts": `import { port } from "./ports.config"\nexport default port`,
+      "ports.config.ts": "export const port = 1",
+    })
+    const names = m.nodes.filter((n) => n.kind === "file").map((n) => n.name)
+    expect(names.sort()).toEqual([
+      "database.config.ts",
+      "env.config.ts",
+      "main.ts",
+    ])
+  })
+
+  describe("'not used' is never said of something the program uses", () => {
+    const pay = `import Stripe from "stripe"\nexport const pay = new Stripe(key)`
+    const use = (o: Record<string, string>, unread: string[] = []) => {
+      const all = files({
+        ...server("", ["stripe"]),
+        "src/pay.ts": pay,
+        ...o,
+      })
+      const m = scan(
+        all,
+        "demo",
+        undefined,
+        unread.map((path) => ({
+          path,
+          why: path.endsWith(".js") ? "too-large" : "not-wanted",
+        }))
+      )
+      const n = m.nodes.find((x) => x.id === "service:stripe")!
+      const connected = m.edges.some((e) => e.kind === "uses" && e.to === n.id)
+      return n.unused ? "not used" : connected ? "used" : "unclear"
+    }
+    const main = (text: string) => ({ "src/main.ts": text })
+
+    test("the control: nothing leads to it", () => {
+      expect(use(main("listen()"))).toBe("not used")
+    })
+
+    test.each<[string, Record<string, string>, string[]?]>([
+      [
+        "a Vue file",
+        main(`import App from "./App.vue"\nApp()`),
+        ["src/App.vue"],
+      ],
+      [
+        "a file too large to read",
+        main(`import { go } from "./big.js"\ngo()`),
+        ["src/big.js"],
+      ],
+      [
+        "an alias nobody explains",
+        main(`import { pay } from "@lib/pay"\npay()`),
+      ],
+      ["a computed require", main("require(join(dir, file))")],
+      ["a computed import", main("import(`./${name}.ts`)")],
+      [
+        "another script",
+        {
+          ...main("listen()"),
+          "package.json": pkg("shop", ["express", "stripe"], {
+            start: "tsx src/main.ts",
+            worker: "node src/pay.ts",
+          }),
+        },
+      ],
+    ])("through %s: unclear", (_, o, unread) => {
+      expect(use(o, unread)).toBe("unclear")
+    })
+
+    test.each<[string, Record<string, string>]>([
+      ["import = require", main(`import p = require("./pay")\np.pay()`)],
+      ["a worker", main(`new Worker(new URL("./pay.ts", import.meta.url))`)],
+      [
+        "baseUrl",
+        {
+          ...main(`import { pay } from "src/pay"\npay()`),
+          "tsconfig.json": `{ "compilerOptions": { "baseUrl": "." } }`,
+        },
+      ],
+      [
+        "a folder that names its main file",
+        {
+          ...main(`import { pay } from "./billing"\npay()`),
+          "src/billing/package.json": `{ "main": "start.ts" }`,
+          "src/billing/start.ts": `export { pay } from "../pay"`,
+        },
+      ],
+      [
+        "exports['name']",
+        {
+          ...main(`const { go } = require("./go")\ngo()`),
+          "src/go.js": `const { pay } = require("./pay")\nexports["go"] = () => pay()`,
+        },
+      ],
+    ])("through %s: used", (_, o) => {
+      expect(use(o)).toBe("used")
+    })
+  })
+
+  test("pictures, data and types are not code that went missing", () => {
+    const m = scan(
+      files({
+        "tsconfig.json": `{ "compilerOptions": { "baseUrl": "." } }`,
+        ...server(`import logo from "./logo.svg?react"
+import clip from "@/clip.mp4"
+import data from "./data"
+import { User } from "types"
+import { Order } from "./types"
+import shader from "./sky.glsl"
+show(logo, clip, data, shader, User)`),
+      }),
+      "demo",
+      undefined,
+      [
+        "src/logo.svg",
+        "src/clip.mp4",
+        "src/data.json",
+        "src/types.d.ts",
+        "types/index.d.ts",
+      ].map((path) => ({ path, why: "not-wanted" }))
+    )
+    expect(m.gaps).toEqual([])
+  })
+
+  test("tables whose database was not found are mentioned", () => {
+    const schema = `import { pgTable, text } from "drizzle-orm/pg-core"
+export const users = pgTable("users", { id: text("id") })`
+    const main = (from: string) =>
+      map({
+        ...server(
+          `import { drizzle } from "${from}"\nexport const db = drizzle(url)`
+        ),
+        "src/schema.ts": schema,
+      })
+    expect(summary(main("drizzle-orm/node-postgres")).tables).toEqual(["users"])
+    expect(summary(main("drizzle-orm/d1")).databases).toEqual(["SQLite"])
+    expect(says(main("./own-driver")).join()).toContain(
+      "Drizzle tables are declared, but no code was found that connects"
+    )
+  })
+
+  test("everything drawn and every gap points at a line", () => {
+    const m = map({
+      "package.json": pkg("shop", ["next", "convex"], { dev: "next dev" }),
+      "app/page.tsx": "export default () => null",
+      "convex/schema.ts": `import { defineSchema } from "convex/server"
+import { authTables } from "@convex-dev/auth/server"
+export default defineSchema({ ...authTables })`,
+    })
+    expect(m.gaps.length).toBeGreaterThan(0)
+    for (const x of [...m.nodes, ...m.gaps]) {
+      expect(x.evidence[0]?.file, x.id).toBeTruthy()
+    }
+  })
+})
+
+test("no file whose name starts with a dot is ever read", () => {
+  for (const p of [".env", ".env.sql", "config/.env.ts", ".env.prisma"]) {
+    expect(isRelevant(p), p).toBe(false)
+  }
 })

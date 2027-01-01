@@ -275,11 +275,30 @@ const CLIENTS: Record<string, [keyof typeof DATABASES, RegExp]> = {
 export const hasClient = (spec: string) =>
   Object.hasOwn(CLIENTS, packageOf(spec))
 
+/** `drizzle(url)` from `drizzle-orm/<driver>` opens the connection itself. */
+const DRIZZLE: [RegExp, keyof typeof DATABASES][] = [
+  [
+    /^(node-postgres|postgres-js|neon-\w+|vercel-postgres|pglite|aws-data-api\/pg|xata-http|bun-sql)$/,
+    "postgres",
+  ],
+  [/^(mysql2|planetscale-serverless|tidb-serverless|mysql-proxy)$/, "mysql"],
+  [
+    /^(better-sqlite3|libsql|bun-sqlite|d1|expo-sqlite|op-sqlite|sql-js|durable-sqlite)(\/|$)/,
+    "sqlite",
+  ],
+  [/^node-mssql$/, "mssql"],
+]
+
 export function databaseForImport(
   spec: string,
   name: string
 ): DatabaseInfo | null {
   const pkg = packageOf(spec)
+  if (pkg === "drizzle-orm" && name === "drizzle") {
+    const driver = spec.slice("drizzle-orm/".length)
+    const hit = DRIZZLE.find(([re]) => re.test(driver))
+    return hit ? DATABASES[hit[1]] : null
+  }
   if (!Object.hasOwn(CLIENTS, pkg)) return null
   const [id, names] = CLIENTS[pkg]
   return names.test(name) ? DATABASES[id] : null

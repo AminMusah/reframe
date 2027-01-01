@@ -258,7 +258,7 @@ A map of a real codebase, kept in step with it while you or an agent work. `pnpm
 
 Agreed, not built: **stage 2**, edits on the map become dashed *proposals*; "Make this change in the codebase?" is asked once per set; the agent collects the approved task over MCP (copy/paste as fallback) and works on its own git branch; a proposal turns solid only when the scanner finds it in the code. The program itself never changes code or starts agents. Also later: a switcher for agent worktrees, and testing the deployed site's connection to a local program before any public release.
 
-**What it does not know is part of the map.** Files in a language it cannot read, libraries that define tables their own way, databases without tables, and names it could not follow each become one *gap*: a sentence, on the box it concerns, with the lines to look at. A box says "Not used" only when everything that runs could be followed; otherwise it says "Use unclear". Packages nobody recognised are listed in the same place without counting as gaps.
+**What it does not know is part of the map.** Files in a language it cannot read, libraries that define tables their own way, databases without tables, and names it could not follow each become one *gap*: a sentence, on the box it concerns, with the lines to look at. A box says "Not used" only when everything that runs could be followed; otherwise it says "Use unclear". Packages nobody recognised are listed in the same place without counting as gaps. One hole is left: when some tables of a database were read, others declared in a way the scanner does not know (a table creator, a model on a connection, a Convex schema held in a variable) are still missed without a word.
 
 ## Open items (decide when reached)
 

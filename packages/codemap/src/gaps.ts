@@ -42,6 +42,30 @@ export const languageOf = (path: string): string | null => {
 
 export const PROJECT = "project"
 
+const ASSET =
+  /\.(css|s[ac]ss|less|styl|json5?|ya?ml|toml|csv|svg|png|jpe?g|gif|webp|avif|ico|bmp|mp[34]|webm|wav|ogg|pdf|html?|mdx?|txt|wasm|woff2?|ttf|otf|eot|glsl|vert|frag|wgsl|glb|gltf|bin|node)$/i
+
+/**
+ * An import that leads to something with no code in it: a picture, a style, a
+ * data file, types, or a generated folder that is left out on purpose.
+ */
+export function isAsset(
+  spec: string,
+  places: (spec: string) => string[],
+  listed: ReadonlySet<string>
+): boolean {
+  const bare = spec.replace(/[?#!].*$/, "")
+  if (ASSET.test(bare) || /(^|\/)_{0,2}generated(__)?(\/|$)/.test(bare)) {
+    return true
+  }
+  return places(bare)
+    .flatMap((p) => [p, `${p}.json`, `${p}.d.ts`, `${p}/index.d.ts`])
+    .some(
+      (p) =>
+        listed.has(p) && !languageOf(p) && !/(?<!\.d)\.[cm]?[jt]sx?$/.test(p)
+    )
+}
+
 const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`
 
 /**
@@ -151,10 +175,22 @@ export class Gaps {
     )
   }
 
-  /** Something in the way of knowing everything this app reaches. */
-  blocks(app: string) {
+  noDatabase(library: string, at: Evidence) {
+    this.add(
+      "nothing-found",
+      PROJECT,
+      library,
+      library,
+      at,
+      () =>
+        `${library} tables are declared, but no code was found that connects to a database, so they are not shown.`
+    )
+  }
+
+  /** Code that was not read or not followed could use anything. */
+  leavesDoubt() {
     return [...this.found.values()].some(
-      (g) => g.kind === "not-followed" && g.on === app
+      (g) => g.kind === "not-read" || g.kind === "not-followed"
     )
   }
 
