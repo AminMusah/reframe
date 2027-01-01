@@ -1,7 +1,7 @@
-import ts from "typescript"
 import { posix } from "node:path"
 
-import type { FileFacts } from "./extract"
+import { parseJson as json } from "./syntax/json"
+import type { FileFacts } from "./syntax/javascript"
 
 export type Files = ReadonlyMap<string, string>
 
@@ -16,13 +16,6 @@ export type Manifest = {
   exports: Record<string, string[]>
   workspaces: boolean
 }
-
-const json = (text: string | undefined): Record<string, unknown> | null => {
-  if (text === undefined) return null
-  const { config } = ts.parseConfigFileTextToJson("x.json", text)
-  return config && typeof config === "object" ? config : null
-}
-export const parseJson = json
 
 /** Every string inside an `exports` target, whatever its conditions. */
 const targets = (v: unknown): string[] =>

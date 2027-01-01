@@ -1,0 +1,87 @@
+/**
+ * What an expression says, whatever language or style it was written in. There
+ * is no `new`, no cast, no `await` and no parenthesis here, so nothing that
+ * reads a Value can depend on them.
+ */
+export type Value =
+  | { is: "text"; text: string }
+  /** A number, a boolean, a pattern: shown, never followed. */
+  | { is: "literal"; text: string }
+  /** `local` names belong to a surrounding function, not to the file. */
+  | { is: "name"; name: string; local?: true }
+  /** A whole module: `require("x")`. `file` once it is known to be ours. */
+  | { is: "module"; spec: string; file?: string }
+  | { is: "member"; of: Value; name: string }
+  | Call
+  | { is: "record"; entries: Entry[]; spreads: Value[] }
+  | { is: "list"; items: Value[] }
+  /** `a || b`, `a ?? b`, `c ? a : b`: it is one of these. */
+  | { is: "either"; options: Value[] }
+  | { is: "function"; gives: Value | null }
+  /** Something with no meaning here. It can be named in a gap, never ignored. */
+  | { is: "opaque"; what: string }
+
+export type Call = { is: "call"; callee: Value; args: Value[]; line: number }
+export type Entry = { key: string; value: Value; line: number }
+
+/** A few words for the screen. Nothing may be decided by reading them. */
+export function show(v: Value): string {
+  switch (v.is) {
+    case "text":
+      return JSON.stringify(v.text)
+    case "literal":
+      return v.text
+    case "name":
+      return v.name
+    case "module":
+      return v.spec
+    case "member":
+      return `${show(v.of)}.${v.name}`
+    case "call":
+      return `${show(v.callee)}(${v.args.map(show).join(", ")})`
+    case "record": {
+      const parts = [
+        ...v.entries.map((e) => `${e.key}: ${show(e.value)}`),
+        ...v.spreads.map((s) => `...${show(s)}`),
+      ]
+      return parts.length ? `{ ${parts.join(", ")} }` : "{}"
+    }
+    case "list":
+      return `[${v.items.map(show).join(", ")}]`
+    case "either":
+      return v.options.map(show).join(" | ")
+    case "function":
+      return "function"
+    case "opaque":
+      return "…"
+  }
+}
+
+export const clip = (text: string) =>
+  text.length > 60 ? `${text.slice(0, 57)}…` : text
+
+/** Every value inside a value, itself first. */
+export function* within(v: Value): Generator<Value> {
+  yield v
+  switch (v.is) {
+    case "member":
+      yield* within(v.of)
+      break
+    case "call":
+      yield* within(v.callee)
+      for (const a of v.args) yield* within(a)
+      break
+    case "record":
+      for (const e of v.entries) yield* within(e.value)
+      for (const s of v.spreads) yield* within(s)
+      break
+    case "list":
+      for (const i of v.items) yield* within(i)
+      break
+    case "either":
+      for (const o of v.options) yield* within(o)
+      break
+    case "function":
+      if (v.gives) yield* within(v.gives)
+  }
+}

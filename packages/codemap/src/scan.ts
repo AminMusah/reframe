@@ -17,19 +17,22 @@ import {
   type DatabaseInfo,
   type ServiceInfo,
 } from "./catalog"
-import { extract, MODULE, type Decl, type FileFacts } from "./extract"
 import { Gaps, languageOf, type Unread } from "./gaps"
 import {
   definition,
   manifests,
   offers,
-  parseJson,
   Resolver,
   toSource,
   type Files,
   type Manifest,
   type Target,
 } from "./resolve"
+import { LIBRARIES, type Library, type Ref } from "./libraries"
+import { Linker } from "./link"
+import { parseJson } from "./syntax/json"
+import { extract, MODULE, type Decl, type FileFacts } from "./syntax/javascript"
+import type { Call } from "./syntax/value"
 import { mentioned, replay, type SqlTable } from "./sql"
 import {
   edgeKey,
@@ -138,6 +141,7 @@ class Assembly {
   private gaps = new Gaps()
   private packages: Manifest[]
   private resolver: Resolver
+  private link: Linker
   private units: Unit[] = []
   private unitOf = new Map<string, Unit>()
   /** Outside things each declaration touches: "file\0decl" → uses. */
@@ -154,6 +158,7 @@ class Assembly {
     this.packages = manifests(files)
     this.resolver = new Resolver(files, this.packages)
     this.dropToolSettings()
+    this.link = new Linker(facts, this.resolver)
   }
 
   private dropToolSettings() {
@@ -606,68 +611,9 @@ class Assembly {
   }
 
   private addTables() {
-    this.addConvexTables()
-    this.addOrmTables()
+    this.addDeclaredTables()
     this.addSqlTables()
     this.addCollections()
-  }
-
-  private addConvexTables() {
-    for (const u of this.units) {
-      if (!u.convex) continue
-      const refs: { from: string; field: string; to: string; e: Evidence }[] =
-        []
-      for (const p of u.files) {
-        const f = this.facts.get(p)!
-        const rows = f.tables.filter((t) => t.source === "convex" && !t.local)
-        const named = f.schemaRefs.flatMap((r) => {
-          const hit = this.tableBehind(f, r.local)
-          if (!hit) {
-            this.gaps.notFollowed(
-              this.database(DATABASES.convex),
-              r.name === "*"
-                ? `${r.local || "a spread"} in the schema`
-                : r.name,
-              { file: p, line: 1 }
-            )
-            if (r.name === "*") return []
-          }
-          return [{ t: hit, name: r.name, file: hit?.file ?? p }]
-        })
-        const all = [
-          ...rows.map((t) => ({ t, name: t.name, file: p })),
-          ...named,
-        ]
-        if (!all.length) continue
-        const db = this.database(DATABASES.convex)
-        for (const { t, name, file } of all) {
-          const e = { file, line: t?.line ?? 1 }
-          this.prove(db, e)
-          const id = this.addTable(db, name, e, t?.fields ?? [])
-          for (const r of t?.refs ?? []) {
-            if (r.table === "_storage") continue
-            refs.push({ from: id, field: r.field, to: r.table, e })
-          }
-        }
-      }
-      for (const r of refs) {
-        const to = `table:convex/${r.to}`
-        if (this.nodes.has(to)) this.edge(r.from, to, "ref", r.e, r.field)
-      }
-    }
-  }
-
-  private tableBehind(f: FileFacts, local: string) {
-    const own = f.tables.find((t) => t.local === local)
-    if (own) return { ...own, file: f.path }
-    const i = Object.hasOwn(f.imports, local) ? f.imports[local] : null
-    const file = i && this.resolver.resolve(i.spec, f.path)
-    if (!file) return null
-    for (const d of definition(this.facts, this.resolver, file, i.name)) {
-      const t = this.facts.get(d.file)!.tables.find((x) => x.local === d.name)
-      if (t) return { ...t, file: d.file }
-    }
-    return null
   }
 
   private sqlDatabase(): string | null {
@@ -679,45 +625,82 @@ class Assembly {
 
   private codeTables = false
 
-  private addOrmTables() {
-    const drizzle = new Map<string, string>()
-    const models = new Map<string, string>()
-    const later: (() => void)[] = []
+  /** Tables that a library declares in code, each linked to its own file. */
+  private addDeclaredTables() {
+    const byCall = new Map<Call, string>()
+    const byDecl = new Map<string, string>()
+    const later: { id: string; db: string; ref: Ref; at: Evidence }[] = []
     for (const [p, f] of this.facts) {
-      for (const t of f.tables) {
-        if (t.source === "convex") continue
-        const db =
-          t.source === "mongoose"
-            ? this.nodes.has("database:mongodb")
-              ? "database:mongodb"
-              : null
-            : this.sqlDatabase()
-        if (!db) continue
-        const e = { file: p, line: t.line }
-        const id = this.addTable(db, t.name, e, t.fields)
-        if (t.local) models.set(`${p}\0${t.local}`, id)
-        if (t.source === "drizzle") {
-          this.codeTables = true
-          drizzle.set(t.local, id)
-        }
-        later.push(() => {
-          for (const r of t.refs) {
-            const to = r.table.startsWith("$")
-              ? drizzle.get(r.table.slice(1))
-              : `table:${db.slice("database:".length)}/${r.table}`
-            if (to && this.nodes.has(to)) this.edge(id, to, "ref", e, r.field)
+      // Nothing from a library can be used without naming it somewhere.
+      for (const [decl, d] of Object.entries(f.decls)) {
+        for (const call of d.calls) {
+          if (byCall.has(call)) continue
+          const origin = this.link.origin(call.callee, p)
+          const library =
+            origin &&
+            LIBRARIES.find(
+              (l) => l.modules.test(origin.module) && l.declares(origin)
+            )
+          if (library) {
+            this.addDeclared(library, call, p, decl, byCall, byDecl, later)
           }
-        })
+        }
       }
     }
-    later.forEach((fn) => fn())
-    if (!models.size) return
+    for (const { id, db, ref, at } of later) {
+      const to =
+        "call" in ref.to
+          ? byCall.get(ref.to.call)
+          : `table:${db.slice("database:".length)}/${ref.to.name}`
+      if (to && this.nodes.has(to)) this.edge(id, to, "ref", at, ref.field)
+    }
+    if (byDecl.size) this.useTables(byDecl)
+  }
+
+  private addDeclared(
+    library: Library,
+    call: Call,
+    file: string,
+    decl: string,
+    byCall: Map<Call, string>,
+    byDecl: Map<string, string>,
+    later: { id: string; db: string; ref: Ref; at: Evidence }[]
+  ) {
+    const here = { file, line: call.line }
+    const db =
+      library.database === "sql"
+        ? this.sqlDatabase()
+        : this.database(DATABASES[library.database])
+    if (!db) {
+      this.gaps.noDatabase(library.name, here)
+      return
+    }
+    for (const t of library.read(call, file, this.link)) {
+      if ("unreadable" in t) {
+        this.gaps.notRead(db, t.unreadable, here)
+        continue
+      }
+      const at = t.at ?? here
+      if (library.database !== "sql") this.prove(db, at)
+      else this.codeTables = true
+      const id = this.addTable(db, t.name, at, t.fields ?? [])
+      if (t.partial) this.gaps.someFields(db, t.name, at)
+      byCall.set(call, id)
+      if (!t.at) byDecl.set(`${file}\0${decl}`, id)
+      // Declaring a table is not connecting to it.
+      this.use(at.file, t.at ? MODULE : decl, id, at.line, { textOnly: true })
+      later.push(...t.refs.map((ref) => ({ id, db, ref, at })))
+    }
+  }
+
+  /** Code that names a declared table uses it. */
+  private useTables(byDecl: ReadonlyMap<string, string>) {
     for (const [p, f] of this.facts) {
       for (const [name, d] of Object.entries(f.decls)) {
-        if (models.has(`${p}\0${name}`)) continue
+        if (byDecl.has(`${p}\0${name}`)) continue
         for (const r of d.refs) {
           for (const t of this.follow1(f, r.root, r.path)) {
-            const id = models.get(`${t.file}\0${t.name}`)
+            const id = byDecl.get(`${t.file}\0${t.name}`)
             if (id) this.use(p, name, id, r.line)
           }
         }

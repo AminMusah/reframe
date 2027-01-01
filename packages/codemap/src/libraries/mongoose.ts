@@ -1,0 +1,54 @@
+import type { Linker } from "../link"
+import { clip, show, type Value } from "../syntax/value"
+import type { Library, Ref } from "./library"
+
+const isSchema = (path: string[]) => path.at(-1) === "Schema"
+
+/** `{ type: [String], ref: "User" }`, `[String]` or `String`. */
+function field(value: Value, file: string, link: Linker) {
+  const list = value.is === "list" ? value.items[0] : null
+  const inner = list ?? value
+  const options = inner.is === "record" ? inner.entries : []
+  const type = options.find((e) => e.key === "type")?.value
+  const many = !!list || type?.is === "list"
+  const shown = type?.is === "list" ? type.items[0] : (type ?? inner)
+  // `mongoose.Schema.Types.ObjectId` says no more than its last word.
+  const word = !shown
+    ? ""
+    : shown.is === "member"
+      ? shown.name
+      : clip(show(shown))
+  const held = type?.is === "list" ? type.items[0] : null
+  const ref = [...options, ...(held?.is === "record" ? held.entries : [])].find(
+    (e) => e.key === "ref"
+  )
+  return {
+    type: many ? `${word}[]` : word,
+    ref: link.text(ref?.value, file),
+  }
+}
+
+export const mongoose: Library = {
+  name: "Mongoose",
+  modules: /^mongoose$/,
+  database: "mongodb",
+  // `mongoose.model`, `connection.model`; not `model("X").findOne`.
+  declares: (o) =>
+    o.path.at(-1) === "model" && !o.path.some((p) => p === "model()"),
+  read: (call, file, link) => {
+    // `mongoose.model("Order")` asks for a model that is declared elsewhere.
+    if (call.args.length < 2) return []
+    const name = link.text(call.args[0], file)
+    if (!name) return [{ unreadable: "a model whose name is worked out" }]
+    const schema = link.madeBy(call.args[1], file, (o) => isSchema(o.path))
+    const body = link.record(schema?.call.args[0], schema?.file ?? file)
+    if (!body) return [{ name, fields: null, refs: [] }]
+    const refs: Ref[] = []
+    const fields = body.entries.map((e) => {
+      const f = field(e.value, e.file, link)
+      if (f.ref) refs.push({ field: e.key, to: { name: f.ref } })
+      return { name: e.key, type: f.type }
+    })
+    return [{ name, fields, partial: !body.whole, refs }]
+  },
+}

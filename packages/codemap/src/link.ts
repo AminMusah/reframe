@@ -1,0 +1,213 @@
+import type { Resolver } from "./resolve"
+import type { FileFacts } from "./syntax/javascript"
+import type { Call, Entry, Value } from "./syntax/value"
+
+/**
+ * The one place that follows a name to where it comes from: through variables,
+ * imports, re-exports, `module.exports` and other files. Whoever asks about a
+ * library asks here, so a new way to write an import is taught once.
+ */
+
+/** `db = drizzle(); db.query` is { module: "drizzle-orm", path: ["drizzle()", "query"] }. */
+export type Origin = { module: string; path: string[] }
+
+/** A value and the file whose names it uses. */
+export type Found = { value: Value; file: string }
+
+const DEEP = 24
+
+export class Linker {
+  constructor(
+    private facts: ReadonlyMap<string, FileFacts>,
+    private resolver: Resolver
+  ) {}
+
+  /** What a value really is once every name in the way is followed. */
+  values(value: Value, file: string, depth = 0): Found[] {
+    if (depth > DEEP) return []
+    switch (value.is) {
+      case "either":
+        return value.options.flatMap((o) => this.values(o, file, depth + 1))
+      case "name": {
+        if (value.local) return []
+        return this.named(value.name, file, depth)
+      }
+      case "module": {
+        if (value.file) return [{ value, file }]
+        const to = this.resolver.resolve(value.spec, file)
+        return to ? this.exported("*", to, depth) : [{ value, file }]
+      }
+      case "member": {
+        const from = this.values(value.of, file, depth + 1)
+        const inside = from.flatMap((f) => {
+          if (f.value.is === "record") {
+            const e = f.value.entries.find((x) => x.key === value.name)
+            return e ? this.values(e.value, f.file, depth + 1) : []
+          }
+          if (f.value.is === "module") {
+            if (f.value.file) {
+              return this.exported(value.name, f.value.file, depth + 1)
+            }
+          }
+          return []
+        })
+        return inside.length ? inside : [{ value, file }]
+      }
+      default:
+        return [{ value, file }]
+    }
+  }
+
+  /** The library something comes from, or null when it is the project's own. */
+  origin(value: Value, file: string, depth = 0): Origin | null {
+    if (depth > DEEP) return null
+    if (value.is === "call") {
+      const o = this.origin(value.callee, file, depth + 1)
+      if (!o) return null
+      const last = o.path.at(-1)
+      return last === undefined
+        ? { ...o, path: ["()"] }
+        : { ...o, path: [...o.path.slice(0, -1), `${last}()`] }
+    }
+    for (const f of this.values(value, file, depth)) {
+      if (f.value.is === "module") {
+        if (!f.value.file) return { module: f.value.spec, path: [] }
+      } else if (f.value.is === "member") {
+        const o = this.origin(f.value.of, f.file, depth + 1)
+        // `import pg from "pg"` and `import * as pg` lead to the same things.
+        if (o)
+          return f.value.name === "default" && !o.path.length
+            ? o
+            : { ...o, path: [...o.path, f.value.name] }
+      } else if (f.value.is === "call") {
+        const o = this.origin(f.value, f.file, depth + 1)
+        if (o) return o
+      }
+    }
+    return null
+  }
+
+  /** The record a value holds, spreads included, and whether any part is lost. */
+  record(
+    value: Value | undefined,
+    file: string
+  ): { entries: (Entry & { file: string })[]; whole: boolean } | null {
+    if (!value) return null
+    for (const f of this.values(value, file)) {
+      const v = f.value.is === "function" ? f.value.gives : f.value
+      if (v?.is === "module" && v.file) {
+        const names = Object.entries(this.facts.get(v.file)!.exports)
+        return {
+          whole: true,
+          entries: names.map(([key, name]) => ({
+            key,
+            value: { is: "name", name },
+            line: 1,
+            file: v.file!,
+          })),
+        }
+      }
+      if (v?.is !== "record") continue
+      let whole = true
+      const entries: (Entry & { file: string })[] = []
+      for (const s of v.spreads) {
+        const more = this.record(s, f.file)
+        if (more) entries.push(...more.entries)
+        whole &&= !!more?.whole
+      }
+      entries.push(...v.entries.map((e) => ({ ...e, file: f.file })))
+      return { entries, whole }
+    }
+    return null
+  }
+
+  text(value: Value | undefined, file: string): string | null {
+    if (!value) return null
+    for (const f of this.values(value, file)) {
+      if (f.value.is === "text") return f.value.text
+    }
+    return null
+  }
+
+  /**
+   * The call that made something, past what is chained onto it:
+   * `defineTable(…).index(…)` was made by `defineTable`.
+   */
+  madeBy(
+    value: Value | undefined,
+    file: string,
+    is: (o: Origin) => boolean
+  ): { call: Call; file: string } | null {
+    if (!value) return null
+    for (const f of this.values(value, file)) {
+      for (let v: Value = f.value; v.is === "call" || v.is === "member";) {
+        if (v.is === "call") {
+          const o = this.origin(v.callee, f.file)
+          if (o && is(o)) return { call: v, file: f.file }
+          v = v.callee
+        } else v = v.of
+      }
+    }
+    return null
+  }
+
+  private named(name: string, file: string, depth: number): Found[] {
+    const f = this.facts.get(file)
+    if (!f) return []
+    if (Object.hasOwn(f.imports, name)) {
+      const i = f.imports[name]
+      const to = this.resolver.resolve(i.spec, file)
+      if (to) return this.exported(i.name, to, depth)
+      const whole: Value = { is: "module", spec: i.spec }
+      return [
+        {
+          file,
+          value:
+            i.name === "*" || i.name === "default"
+              ? whole
+              : { is: "member", of: whole, name: i.name },
+        },
+      ]
+    }
+    return Object.hasOwn(f.values, name)
+      ? this.values(f.values[name], file, depth + 1)
+      : []
+  }
+
+  private exported(name: string, file: string, depth: number): Found[] {
+    const f = this.facts.get(file)
+    if (!f || depth > DEEP) return []
+    if (name === "*") {
+      if (f.whole) return this.named(f.whole, file, depth + 1)
+      // Its members are looked up one at a time, through this same function.
+      return [{ file, value: { is: "module", spec: file, file } }]
+    }
+    if (Object.hasOwn(f.exports, name)) {
+      return this.named(f.exports[name], file, depth + 1)
+    }
+    for (const r of f.reexports) {
+      if (r.as !== name && r.as !== "*") continue
+      const to = this.resolver.resolve(r.spec, file)
+      const asked = r.as === "*" ? name : r.name
+      if (to) {
+        const hit = this.exported(asked, to, depth + 1)
+        if (hit.length) return hit
+      } else if (r.as === name) {
+        const of: Value = { is: "module", spec: r.spec }
+        return [
+          {
+            file,
+            value: asked === "*" ? of : { is: "member", of, name: asked },
+          },
+        ]
+      }
+    }
+    // `import x from "./common"`, where the file fills in `exports.a`.
+    if (!f.whole)
+      return name === "default" ? this.exported("*", file, depth) : []
+    const whole: Value = { is: "name", name: f.whole }
+    return name === "default"
+      ? this.values(whole, file, depth + 1)
+      : this.values({ is: "member", of: whole, name }, file, depth + 1)
+  }
+}
