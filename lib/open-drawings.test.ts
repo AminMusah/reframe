@@ -2,9 +2,14 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest"
 
 import { loadScene } from "@/components/canvas/load-scene"
 
-import { createAutosave, IDLE_MS } from "./autosave"
+import { createAutosave, IDLE_MS, MAX_WAIT_MS } from "./autosave"
 import { discardDrawing, openDrawings } from "./open-drawings"
-import { confirmMirror, readMirror, writeMirror } from "./scene-store"
+import {
+  clearMirror,
+  confirmMirror,
+  readMirror,
+  writeMirror,
+} from "./scene-store"
 
 /** The owner of unsaved work together with the real copy in the browser. */
 
@@ -23,6 +28,7 @@ beforeEach(() => {
 afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
+  vi.restoreAllMocks()
   openDrawings.release("a")
 })
 
@@ -43,7 +49,7 @@ function open(upload: () => Promise<void>) {
     mirror: {
       keep: (json) => writeMirror("a", dirty(json)),
       confirm: (json, hash) => confirmMirror("a", json, hash),
-      clear: () => {},
+      clear: () => clearMirror("a"),
     },
   })
   openDrawings.keep("a", owner)
@@ -96,4 +102,55 @@ test("a deleted drawing leaves nothing here", () => {
   writeMirror("a", dirty("x"))
   discardDrawing("a")
   expect(readMirror("a")).toBeNull()
+})
+
+/** From now on nothing larger than what is here already fits. */
+const full = () =>
+  vi.stubGlobal("localStorage", {
+    ...localStorage,
+    setItem: () => {
+      throw new Error("quota")
+    },
+  })
+
+test("an older copy does not outlive a save that did not fit here", async () => {
+  let online = false
+  const owner = open(async () => {
+    if (!online) throw new Error("offline")
+  })
+  vi.spyOn(console, "warn").mockImplementation(() => {})
+  owner.edited({ version: 2 })
+  await vi.advanceTimersByTimeAsync(IDLE_MS)
+  expect(readMirror("a")).toMatchObject({ dirty: true })
+  full()
+  online = true
+  owner.edited({ version: 3 })
+  await vi.advanceTimersByTimeAsync(IDLE_MS)
+  expect(owner.getState().status).toBe("saved")
+  expect(readMirror("a")).toBeNull()
+})
+
+test("a copy that cannot be marked as saved is removed", () => {
+  writeMirror("a", dirty("x"))
+  full()
+  confirmMirror("a", "x", "hash")
+  expect(readMirror("a")).toBeNull()
+})
+
+test("work that is only in memory is tried again after leaving", async () => {
+  let online = false
+  const upload = vi.fn(async () => {
+    if (!online) throw new Error("offline")
+  })
+  const owner = open(upload)
+  vi.spyOn(console, "warn").mockImplementation(() => {})
+  full()
+  owner.edited({ version: 2 })
+  owner.close()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(owner.getState().status).toBe("error")
+  online = true
+  await vi.advanceTimersByTimeAsync(MAX_WAIT_MS)
+  expect(owner.getState().status).toBe("saved")
+  expect(upload).toHaveBeenCalledTimes(2)
 })

@@ -116,8 +116,11 @@ export function createAutosave<Snapshot, Scene>(
       uploading = false
       const newest = latest === null || deps.version(latest) === version
       // Without an edit since, what was written here meanwhile is the same work.
-      if (!discarded)
-        deps.mirror.confirm(newest ? (kept ?? json) : json, sceneHash)
+      if (!discarded) {
+        // Nothing newer fitted here, so what is left is older than the server's.
+        if (kept === null) deps.mirror.clear()
+        else deps.mirror.confirm(newest ? kept : json, sceneHash)
+      }
       if (newest) {
         stopTimers()
         set({ status: "saved" })
@@ -130,9 +133,9 @@ export function createAutosave<Snapshot, Scene>(
     } catch (err) {
       uploading = false
       set({ status: "error" })
-      // Expected now and then (network blip, backend hiccup). The copy in this
-      // browser still has the work: try again, now or when it is next opened.
-      if (open && !discarded) {
+      // Expected now and then (network blip, backend hiccup). Try again: now,
+      // or when it is next opened if this browser has a copy until then.
+      if ((open || kept === null) && !discarded) {
         console.warn("autosave failed, retrying", err)
         saveIn(MAX_WAIT_MS)
       }

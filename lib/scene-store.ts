@@ -38,8 +38,10 @@ export function confirmMirror(
   sceneHash: string
 ): void {
   const mirror = readMirror(projectId)
-  if (mirror?.json === json)
-    writeMirror(projectId, { ...mirror, sceneHash, dirty: false })
+  if (mirror?.json !== json) return
+  // A copy that cannot be marked as saved would pass for newer work later.
+  if (!writeMirror(projectId, { ...mirror, sceneHash, dirty: false }))
+    clearMirror(projectId)
 }
 
 export function clearMirror(projectId: string): void {
