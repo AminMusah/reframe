@@ -142,6 +142,8 @@ export function serviceForPackage(spec: string): ServiceInfo | null {
 
 /** They define tables in ways nothing here reads yet. */
 const STORES: [RegExp, string][] = [
+  [/^django\.db(\.|$)/, "Django"],
+  [/^(flask_)?sqlalchemy(\.|$)|^sqlmodel$/, "SQLAlchemy"],
   [/^(@nestjs\/)?mongoose$/, "Mongoose"],
   [/^drizzle-orm\/[a-z]+-core$/, "Drizzle"],
   [/^convex\/server$/, "Convex"],

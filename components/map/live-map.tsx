@@ -379,7 +379,10 @@ export default function LiveMap() {
 
         {snapshot && d && (
           <div className="pointer-events-auto flex items-center gap-2 rounded-full bg-card py-1.5 pr-1.5 pl-4 text-sm">
-            <StatusDot status={status} broken={broken.length} />
+            <StatusDot
+              status={status}
+              old={broken.length > 0 || !!snapshot?.failed}
+            />
             {fixes > 0 && (
               <Button
                 size="sm"
@@ -455,14 +458,16 @@ export default function LiveMap() {
         />
       )}
 
-      {broken.length > 0 && (
+      {(broken.length > 0 || snapshot?.failed) && (
         <p
           role="status"
           className="absolute bottom-3 left-1/2 z-10 max-w-[80vw] -translate-x-1/2 truncate rounded-full bg-peach px-4 py-2 text-sm"
         >
-          {broken.length === 1
-            ? `${broken[0]} has a syntax error. Showing what it last said.`
-            : `${broken.length} files have syntax errors. Showing what they last said.`}
+          {snapshot?.failed
+            ? `The last change could not be read: ${snapshot.failed}`
+            : broken.length === 1
+              ? `${broken[0]} has a syntax error. Showing what it last said.`
+              : `${broken.length} files have syntax errors. Showing what they last said.`}
         </p>
       )}
 
@@ -529,11 +534,11 @@ export default function LiveMap() {
   )
 }
 
-function StatusDot({ status, broken }: { status: Status; broken: number }) {
+function StatusDot({ status, old }: { status: Status; old: boolean }) {
   const [label, dot] =
     status !== "live"
       ? ["Not connected: showing the last map", "bg-destructive"]
-      : broken
+      : old
         ? ["Out of date", "bg-chart-3"]
         : ["Live", "bg-foreground"]
   return (

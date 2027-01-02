@@ -8,7 +8,11 @@ const isFactory = (o: Origin) =>
   o.path.join(".") === "SchemaFactory.createForClass"
 
 /** `{ type: [String], ref: "User" }`, `[String]` or `String`. */
-function field(value: Value, file: string, link: Linker) {
+function field(given: Value, from: string, link: Linker) {
+  // `name: requiredText`, unless it leads to a schema or a type.
+  const meant = link.meant(given, from)
+  const plain = meant.value.is === "record" || meant.value.is === "list"
+  const { value, file } = plain ? meant : { value: given, file: from }
   const list = value.is === "list" ? value.items[0] : null
   const inner = list ?? value
   const options = inner.is === "record" ? inner.entries : []
@@ -64,12 +68,12 @@ function fieldsOf(
         },
       ]
     })
-    return { fields, partial: !whole, refs }
+    return { fields, partial: !whole || !made.sure, refs }
   }
   const body = made && link.record(given, made.file)
   if (!body) return { fields: null, refs }
   const fields = body.entries.map((e) => read(e.key, e.value, e.file))
-  return { fields, partial: !body.whole, refs }
+  return { fields, partial: !body.whole || !made.sure, refs }
 }
 
 /** `MongooseModule.forFeature([{ name: Order.name, schema: OrderSchema }])` */

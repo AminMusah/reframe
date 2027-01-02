@@ -44,13 +44,20 @@ import {
 } from "./libraries"
 import { Linker, type Origin, type Target } from "./link"
 import { parseJson } from "./syntax/json"
+import { isCode, JAVASCRIPT, readCode } from "./syntax"
 import {
-  extract,
+  emptyFacts,
+  filesIn,
   MODULE,
-  namesFile,
   type Decl,
   type FileFacts,
-} from "./syntax/javascript"
+} from "./syntax/facts"
+import {
+  ecosystemOf,
+  ECOSYSTEMS,
+  isPackageList,
+  type Ecosystem,
+} from "./ecosystems"
 import type { Call, Shape } from "./syntax/value"
 import { mentioned, replay, type SqlTable } from "./syntax/sql"
 import { parsePrisma } from "./syntax/prisma"
@@ -67,11 +74,11 @@ import {
  * same files always give the same map.
  */
 
-const CODE = /\.[cm]?[jt]sx?$/
+const CODE = /\.\w+$/
 const SKIP =
   /(^|\/)(node_modules|dist|build|out|coverage|vendor|_generated|generated|__generated__|\.[^/]+)\//
 const TEST =
-  /(^|\/)(tests?|__tests__|__mocks__|e2e|cypress|playwright|fixtures|__fixtures__|testing|examples?|stories)\/|[.-](test|spec|stories|e2e|bench)\.[^/]+$|[./-]test-(support|utils?|helpers?|server)\.[^/]+$/
+  /(^|\/)(tests?|__tests__|__mocks__|e2e|cypress|playwright|fixtures|__fixtures__|testing|examples?|stories)\/|[.-](test|spec|stories|e2e|bench)\.[^/]+$|[./-]test-(support|utils?|helpers?|server)\.[^/]+$|(^|\/)(test_[^/]+|conftest|[^/]+_test)\.py$/
 const DOTFILE = /(^|\/)\.[^/]+$/
 /** Settings for a tool, unless the project's own code imports them. */
 const CONFIG = /(^|\/)[^/]+\.config\.[^/]+$/
@@ -79,7 +86,7 @@ const DTS = /\.d\.[cm]?ts$/
 
 /** Files the map is made from. Tests describe the system; they are not it. */
 export const isSource = (p: string) =>
-  CODE.test(p) &&
+  isCode(p) &&
   !SKIP.test(p) &&
   !TEST.test(p) &&
   !DOTFILE.test(p) &&
@@ -88,10 +95,11 @@ export const isSource = (p: string) =>
 /** Everything worth reading, and the only things ever read. Never `.env`. */
 export const isRelevant = (p: string) =>
   isSource(p) ||
+  (!SKIP.test(p) && !DOTFILE.test(p) && !TEST.test(p) && isPackageList(p)) ||
   (!SKIP.test(p) &&
     !DOTFILE.test(p) &&
     !TEST.test(p) &&
-    /(^|\/)(package\.json|[tj]sconfig[^/]*\.json|convex\.json|vercel\.json|pnpm-workspace\.yaml|fly\.toml|wrangler\.(toml|jsonc?)|(docker-)?compose[^/]*\.ya?ml)$|\.(sql|prisma)$/.test(
+    /(^|\/)(package\.json|[tj]sconfig[^/]*\.json|convex\.json|vercel\.json|pnpm-workspace\.yaml|fly\.toml|wrangler\.(toml|jsonc?)|(docker-)?compose[^/]*\.ya?ml|Dockerfile[^/]*|Procfile|index\.html)$|\.(sql|prisma)$/.test(
       p
     ))
 
@@ -109,6 +117,8 @@ type Unit = {
   manifest?: Manifest
   evidence: Evidence[]
   files: string[]
+  /** Absent for JavaScript. */
+  ecosystem?: Ecosystem
 }
 
 type Use = {
@@ -123,6 +133,31 @@ type Use = {
 /** Constants that hold an address the program itself talks to. */
 const ENDPOINT =
   /(api|base|auth|authorize|authorization|token|oauth|endpoint|origin|webhook|gateway)s?[_-]?(url|uri|host|origin|base|endpoint)?$|(api|base|auth|oauth|token|webhook)[_-]?\w*(url|uri|host|origin|endpoint)$/i
+
+/** Thousands of nested expressions exhaust the stack; that is one lost file. */
+function readOrGiveUp(path: string, text: string): FileFacts {
+  try {
+    return readCode(path, text)
+  } catch (e) {
+    if (e instanceof RangeError) return emptyFacts(path, true)
+    throw e
+  }
+}
+
+/** What a package says about itself, not about what it runs. */
+const OWN_FILES = {
+  name: undefined,
+  main: undefined,
+  module: undefined,
+  types: undefined,
+  typings: undefined,
+  exports: undefined,
+  imports: undefined,
+  files: undefined,
+  bin: undefined,
+  dependencies: undefined,
+  devDependencies: undefined,
+}
 
 /** Clients that talk to an app built on the same framework. */
 const PEERS: Record<string, string> = { "eve/client": "eve" }
@@ -141,7 +176,7 @@ export function scan(
     const old = cache.get(path)
     let f = old?.text === text ? old.facts : null
     if (!f) {
-      f = extract(path, text)
+      f = readOrGiveUp(path, text)
       // Half-typed code: keep what the file last said, and say so.
       if (f.broken && old && !old.facts.broken) {
         broken.push(path)
@@ -233,7 +268,7 @@ class Assembly {
   /* ---------- what runs ---------- */
 
   private findUnits() {
-    const sources = [...this.facts.keys()]
+    const sources = [...this.facts.keys()].filter((p) => JAVASCRIPT.test(p))
     const inDir = (dir: string) => (p: string) =>
       dir === "" || p.startsWith(`${dir}/`)
 
@@ -296,14 +331,69 @@ class Assembly {
         })
     }
     this.findConvex(sources)
+    for (const e of ECOSYSTEMS) this.findPrograms(e)
     this.units.sort((a, b) => b.dir.length - a.dir.length)
-    for (const p of sources) {
-      const u = this.units.find((x) => inDir(x.dir)(p))
+    for (const p of this.facts.keys()) {
+      const e = ecosystemOf(p)
+      const u = this.units.find((x) => x.ecosystem === e && inDir(x.dir)(p))
       if (!u) continue
       u.files.push(p)
       this.unitOf.set(p, u)
     }
     this.units = this.units.filter((u) => u.files.length)
+  }
+
+  /** Programs in other languages: one per folder that lists packages. */
+  private findPrograms(e: Ecosystem) {
+    const sources = [...this.facts.keys()].filter((p) => e.code.test(p))
+    if (!sources.length) return
+    const lists = new Map<string, { file: string; deps: Set<string> }>()
+    for (const [path, text] of this.files) {
+      const found = e.packages(path, text)
+      if (!found) continue
+      const dir = posix.dirname(path).replace(/(^|\/)requirements$/, "")
+      const at = dir === "." ? "" : dir
+      const list = lists.get(at) ?? { file: path, deps: new Set() }
+      found.forEach((d) => list.deps.add(d))
+      lists.set(at, list)
+      found.forEach((d) => this.installedFor(e).add(d))
+    }
+    const owner = (p: string) =>
+      [...lists.keys()]
+        .filter((d) => d === "" || p.startsWith(`${d}/`))
+        .sort((a, b) => b.length - a.length)[0]
+    const dirs = new Set(sources.map(owner))
+    for (const dir of dirs) {
+      const list = dir === undefined ? undefined : lists.get(dir)
+      const fw = e.frameworks.find(([re]) =>
+        [...(list?.deps ?? [])].some((d) => re.test(d))
+      )
+      // Next to real programs, loose scripts are not one of their own.
+      const alone = dirs.size === 1 && !this.units.length
+      const at = dir ?? ""
+      const taken = this.units.some((u) => u.dir === at)
+      const id = `${at || "."}${taken ? `#${e.name.toLowerCase()}` : ""}`
+      const runs = !!fw || alone
+      const dep = fw && [...list!.deps].find((d) => fw[0].test(d))!
+      this.units.push({
+        id: `${runs ? "app" : "package"}:${id}`,
+        dir: at,
+        kind: runs ? "app" : "package",
+        name:
+          fw && !at ? fw[2] : sentence(posix.basename(at) || this.projectName),
+        tech: fw && dep ? fw[1].replace("$&", titleOf(dep)) : e.name,
+        ecosystem: e,
+        evidence: [{ file: list?.file ?? sources[0], line: 1 }],
+        files: [],
+      })
+    }
+  }
+
+  private installed = new Map<Ecosystem, Set<string>>()
+  private installedFor(e: Ecosystem) {
+    const set = this.installed.get(e) ?? new Set<string>()
+    this.installed.set(e, set)
+    return set
   }
 
   /** A Convex functions folder is a deployment of its own. */
@@ -457,8 +547,26 @@ class Assembly {
             (i.name === "*" || i.name === "default") && r.path[0]
               ? r.path[0]
               : i.name
-          const base = databaseForImport(i.spec, member)
-          const info = base ? null : serviceForPackage(i.spec)
+          const e = ecosystemOf(path)
+          const full = i.name === "*" ? i.spec : `${i.spec}.${i.name}`
+          const asked = [full, ...r.path].join(".")
+          const client = e?.clients.find(([re]) =>
+            // `psycopg2.connect`, also when more follows.
+            asked
+              .split(".")
+              .some((_, n, all) => re.test(all.slice(0, n + 1).join(".")))
+          )
+          const service = e?.services.find(([re]) =>
+            re.test(i.spec.split(".")[0])
+          )
+          const base = e
+            ? client && DATABASES[client[1]]
+            : databaseForImport(i.spec, member)
+          const info = base
+            ? null
+            : e
+              ? service && serviceForPackage(service[1])
+              : serviceForPackage(i.spec)
           const at = { file: path, line: r.line }
           const id = base
             ? this.database(base, at)
@@ -506,7 +614,7 @@ class Assembly {
   /** Plain web addresses count only where the code really calls them. */
   private findAddresses(path: string, name: string, d: Decl, f: FileFacts) {
     const value = ENDPOINT.test(name)
-      ? this.link.text({ is: "name", name }, path)
+      ? (this.link.texts({ is: "name", name }, path)[0] ?? null)
       : null
     const host =
       value !== null
@@ -571,7 +679,7 @@ class Assembly {
   /** A constant address, used in the same file by something that requests. */
   private requestedVia(path: string, name: string, f: FileFacts): boolean {
     // A function that builds a link is not a request, whoever calls it.
-    if (this.link.text({ is: "name", name }, path) === null) return false
+    if (!this.link.texts({ is: "name", name }, path).length) return false
     for (const [g, facts] of this.facts) {
       const local =
         g === path
@@ -686,6 +794,14 @@ class Assembly {
   }
 
   private findLibraryCalls() {
+    for (const [file, f] of this.facts) {
+      for (const [name, value] of Object.entries(f.values)) {
+        for (const l of this.libraries) {
+          const to = l.settings?.(name, value, file, this.link)
+          if (to) this.connect(l, to, file, name, f.decls[name]?.line ?? 1)
+        }
+      }
+    }
     const used = this.libraries.filter((l) =>
       this.packages.some((m) => [...m.named].some((d) => l.modules.test(d)))
     )
@@ -711,16 +827,26 @@ class Assembly {
         if (!origin || !library) continue
         this.libraryCalls.push({ call, file, decl, library, origin })
         const to = library.connects?.(call, origin, file, this.link)
-        if (!to) continue
-        const at = { file, line: call.line }
-        const db =
-          to === "unknown"
-            ? this.installedDatabase(at)
-            : this.database(DATABASES[to], at)
-        this.connected.set(library, db)
-        this.use(file, decl, db, call.line)
+        if (to) this.connect(library, to, file, decl, call.line)
       }
     }
+  }
+
+  private connect(
+    library: Library,
+    to: Engine | "unknown",
+    file: string,
+    decl: string,
+    line: number
+  ) {
+    const at = { file, line }
+    const known = this.connected.get(library)
+    const db =
+      to !== "unknown"
+        ? this.database(DATABASES[to], at)
+        : (known ?? this.installedDatabase(at))
+    this.connected.set(library, db)
+    this.use(file, decl, db, line)
   }
 
   /** The one engine there is a driver for, else an SQL database as such. */
@@ -728,6 +854,13 @@ class Assembly {
     const engines = new Set(
       this.packages
         .flatMap((m) => [...m.deps].map(driverFor))
+        .concat(
+          [...this.installed].flatMap(([e, deps]) =>
+            e.drivers
+              .filter(([re]) => [...deps].some((d) => re.test(d)))
+              .map(([, engine]) => engine)
+          )
+        )
         .filter((e): e is Engine => !!e && DATABASES[e].sql)
     )
     const [only] = engines
@@ -751,6 +884,7 @@ class Assembly {
     const made = new Map<Call | Shape, string>()
     const byDecl = new Map<string, string>()
     const later: { id: string; db: string; ref: Ref; at: Evidence }[] = []
+    const byClass = new Map<string, string>()
     const claim = (
       found: (TableClaim | Unreadable)[],
       db: string,
@@ -772,6 +906,7 @@ class Assembly {
         if (t.fields && !t.partial) this.fieldsKnown.add(id)
         if (t.partial) this.gaps.someFields(db, t.name, at)
         made.set(by, id)
+        if ("members" in by) byClass.set(by.name, id)
         if (!t.at) byDecl.set(`${here.file}\0${decl}`, id)
         this.edge(`file:${at.file}`, id, "code", at)
         later.push(...t.refs.map((ref) => ({ id, db, ref, at })))
@@ -807,14 +942,34 @@ class Assembly {
       const at = { file, line: call.line }
       this.gaps.notRead(this.homeOf(library, origin, at), part.called, at)
     }
+    this.findHandedOver()
     for (const { id, db, ref, at } of later) {
       const to =
         "made" in ref.to
           ? made.get(ref.to.made)
-          : `table:${db.slice("database:".length)}/${ref.to.name}`
+          : "class" in ref.to
+            ? byClass.get(ref.to.class)
+            : `table:${db.slice("database:".length)}/${ref.to.name}`
       if (to && this.nodes.has(to)) this.edge(id, to, "ref", at, ref.field)
     }
     if (byDecl.size) this.useTables(byDecl)
+  }
+
+  /** `makeTables(pgTable)`: what the other function declares is not seen. */
+  private findHandedOver() {
+    for (const [file, f] of this.facts) {
+      for (const call of Object.values(f.decls).flatMap((d) => d.calls)) {
+        for (const a of call.args) {
+          if (a.is !== "name" && a.is !== "member") continue
+          const o = this.link.origin(a, file)
+          const library = o && this.libraryOf(o)
+          if (!library?.calls?.declares(o!)) continue
+          const at = { file, line: call.line }
+          const home = this.homeOf(library, o!, at)
+          this.gaps.notRead(home, "a table function handed to other code", at)
+        }
+      }
+    }
   }
 
   /** Code that names a declared table uses it. */
@@ -1213,6 +1368,17 @@ class Assembly {
       for (const s of f.specs) {
         if (s.typeOnly || this.resolver.resolve(s.spec, p)) continue
         const at = { file: p, line: s.line }
+        const e = ecosystemOf(p)
+        if (e) {
+          const asked = Object.values(f.imports).filter(
+            (i) => i.spec === s.spec
+          )
+          const files = asked.some((i) =>
+            this.resolver.within(i.spec, i.name, p)
+          )
+          if (!files) this.foreignGap(e, s.spec, on, at)
+          continue
+        }
         const store = this.libraries.some((l) => l.modules.test(s.spec))
           ? null
           : storeOf(s.spec)
@@ -1258,6 +1424,7 @@ class Assembly {
           this.link.offers(file, i.name) !== "no"
         )
           continue
+        if (this.resolver.within(i.spec, i.name, p)) continue
         if (i.name === "default" && !/\.[cm]?tsx?$/.test(file)) continue
         this.gaps.notFollowed(on, `${i.name} from ${i.spec}`, {
           file: p,
@@ -1285,6 +1452,23 @@ class Assembly {
     }
   }
 
+  /** An import in another language that leads to no file of the project. */
+  private foreignGap(e: Ecosystem, spec: string, on: string, at: Evidence) {
+    if (this.libraries.some((l) => l.modules.test(spec))) return
+    const top = spec.split(".")[0]
+    const other = e.stores.find(([re]) => re.test(top))
+    const store = other ? other[1].replace("$&", top) : storeOf(spec)
+    if (store) this.gaps.unreadable(on, store, at)
+    else if (spec.startsWith(".")) this.gaps.notFollowed(on, spec, at)
+    else if (
+      this.installedFor(e).has(top.toLowerCase().replaceAll("_", "-")) &&
+      !e.frameworks.some(([re]) => re.test(top)) &&
+      ![...e.services, ...e.clients].some(([re]) => re.test(top))
+    ) {
+      this.gaps.unknownLibrary(top, at)
+    }
+  }
+
   private runs(file: string) {
     return [...Object.keys(this.facts.get(file)!.decls), MODULE].some((d) =>
       this.reached.has(`${file}\0${d}`)
@@ -1307,10 +1491,18 @@ class Assembly {
    */
   private mentionedFiles(): Set<string> {
     const words = new Set<string>()
-    for (const m of this.packages) {
-      for (const script of Object.values(m.scripts)) {
-        for (const w of script.split(/[\s"'=]+/)) if (namesFile(w)) words.add(w)
+    for (const [path, text] of this.files) {
+      // Tables, and where a package keeps its own files, start nothing.
+      if (
+        this.facts.has(path) ||
+        /\.(sql|prisma)$|[tj]sconfig[^/]*$/.test(path)
+      ) {
+        continue
       }
+      const said = /(^|\/)package\.json$/.test(path)
+        ? JSON.stringify({ ...parseJson(text), ...OWN_FILES })
+        : text
+      filesIn(said.replaceAll('\\"', '"')).forEach((w) => words.add(w))
     }
     for (const [p, f] of this.facts) {
       if (!this.runs(p)) continue
@@ -1350,7 +1542,9 @@ class Assembly {
       [...this.edges.values()].filter((e) => e.kind === "uses").map((e) => e.to)
     )
     const closed =
-      this.units.some((u) => u.kind === "app") && !this.gaps.leavesDoubt()
+      !this.broken.length &&
+      this.units.some((u) => u.kind === "app") &&
+      !this.gaps.leavesDoubt()
     const aside = closed ? this.mentionedFiles() : new Set<string>()
     for (const n of this.nodes.values()) {
       if ((n.kind === "service" || n.kind === "database") && !used.has(n.id)) {

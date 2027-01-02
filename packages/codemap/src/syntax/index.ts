@@ -1,0 +1,31 @@
+import type { FileFacts } from "./facts"
+import { extract } from "./javascript"
+import { python } from "./python"
+import { loadParser, readTree, type Grammar } from "./tree"
+
+/** Every language that is read. A new one is one file and one line here. */
+type Language = { files: RegExp; grammar?: Grammar }
+
+export const JAVASCRIPT = /\.[cm]?[jt]sx?$/
+const LANGUAGES: Language[] = [
+  { files: JAVASCRIPT },
+  { files: /\.py$/, grammar: python },
+]
+
+export const isCode = (path: string) =>
+  LANGUAGES.some((l) => l.files.test(path))
+
+/** Has to be done once before code in other languages is read. */
+export async function loadLanguages(paths: Iterable<string>) {
+  const needed = new Set<string>()
+  for (const p of paths) {
+    const g = LANGUAGES.find((l) => l.files.test(p))?.grammar
+    if (g) needed.add(g.parser)
+  }
+  await Promise.all([...needed].map(loadParser))
+}
+
+export function readCode(path: string, text: string): FileFacts {
+  const g = LANGUAGES.find((l) => l.files.test(path))?.grammar
+  return g ? readTree(g, path, text) : extract(path, text)
+}

@@ -118,8 +118,43 @@ export class Resolver {
     const dir = posix.dirname(from)
     const key = `${dir}\0${spec}`
     let hit = this.cache.get(key)
-    if (hit === undefined) this.cache.set(key, (hit = this.find(spec, dir)))
+    if (hit === undefined) {
+      const py = from.endsWith(".py") ? this.python(spec, from) : null
+      hit = from.endsWith(".py")
+        ? py && this.kept(py)
+          ? py
+          : null
+        : this.find(spec, dir)
+      this.cache.set(key, hit)
+    }
     return hit
+  }
+
+  /** The file `name` inside the package `spec`, as a specifier. */
+  within(spec: string, name: string, from: string): string | null {
+    if (!from.endsWith(".py") || name === "*") return null
+    const sub = spec.endsWith(".") ? spec + name : `${spec}.${name}`
+    return this.resolve(sub, from) ? sub : null
+  }
+
+  private python(spec: string, from: string): string | null {
+    const dots = /^\.*/.exec(spec)![0].length
+    const path = spec.slice(dots).replaceAll(".", "/")
+    const at = (dir: string) =>
+      (path ? [`${posix.join(dir, path)}.py`] : [])
+        .concat(posix.join(dir, path, "__init__.py"))
+        .find((p) => this.files.has(p) && p !== from) ?? null
+    let dir = posix.dirname(from)
+    if (dots) return at(posix.join(dir, ...Array(dots - 1).fill("..")))
+    for (;;) {
+      // Python starts looking where packages start, not inside one.
+      if (!this.files.has(posix.join(dir, "__init__.py"))) {
+        const hit = at(dir) ?? at(posix.join(dir, "src"))
+        if (hit) return hit
+      }
+      if (dir === ".") return null
+      dir = posix.dirname(dir)
+    }
   }
 
   /** A file that is not part of the map must not be an answer either. */
@@ -228,28 +263,51 @@ export class Resolver {
     return found
   }
 
-  /** Each setting is inherited on its own: the nearest file that has it wins. */
+  /** Each setting is inherited on its own; of several parents the last wins. */
   private readConfig(path: string): Paths {
-    let root: string | undefined
-    let paths: { in: string; to: Record<string, string[]> } | undefined
-    const queue = [path]
-    for (const p of queue) {
+    const home = posix.dirname(path)
+    type Found = {
+      root?: string
+      paths?: Record<string, string[]>
+      in?: string
+    }
+    const read = (p: string, above: string[]): Found => {
       const c = json(this.files.get(p))
-      if (!c || queue.length > 20) continue
+      if (!c || above.includes(p)) return {}
       const dir = posix.dirname(p)
+      const here = (x: string) =>
+        x.startsWith("${configDir}")
+          ? posix.join(home, x.slice("${configDir}".length))
+          : posix.join(dir, x)
+      const out: Found = {}
+      for (const e of [c.extends].flat()) {
+        if (typeof e !== "string" || !e.startsWith(".")) continue
+        const at = posix.join(dir, e)
+        const up = read(this.files.has(at) ? at : `${at}.json`, [...above, p])
+        if (up.root !== undefined) out.root = up.root
+        if (up.paths) Object.assign(out, { paths: up.paths, in: up.in })
+      }
       const o = (c.compilerOptions ?? {}) as {
         baseUrl?: string
         paths?: Record<string, string[]>
       }
-      if (o.baseUrl) root ??= posix.join(dir, o.baseUrl)
-      if (o.paths) paths ??= { in: dir, to: o.paths }
-      // Of several parents, the last one wins.
-      for (const e of [c.extends].flat().reverse()) {
-        if (typeof e !== "string" || !e.startsWith(".")) continue
-        const at = posix.join(dir, e)
-        queue.push(this.files.has(at) ? at : `${at}.json`)
-      }
+      if (o.baseUrl) out.root = here(o.baseUrl)
+      if (o.paths) Object.assign(out, { paths: o.paths, in: dir })
+      return out
     }
-    return { root, base: root ?? paths?.in ?? ".", paths: paths?.to ?? {} }
+    const { root, paths = {}, in: dir = "." } = read(path, [])
+    const base = root ?? dir
+    const placed = Object.entries(paths).map(([k, to]) => [
+      k,
+      to.map((t) =>
+        t.startsWith("${configDir}")
+          ? posix.relative(
+              base,
+              posix.join(home, t.slice("${configDir}".length))
+            )
+          : t
+      ),
+    ])
+    return { root, base, paths: Object.fromEntries(placed) }
   }
 }

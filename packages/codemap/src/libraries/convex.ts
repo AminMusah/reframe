@@ -1,23 +1,25 @@
 import type { Linker, Origin } from "../link"
-import { clip, show, within, type Value } from "../syntax/value"
+import { clip, show, type Value } from "../syntax/value"
 import type { Library, Ref, TableClaim } from "./library"
 
 const isTable = (o: Origin) =>
   o.module === "convex/server" && o.path.join() === "defineTable"
 
 /** `v.optional(v.id("users"))` reads as `id("users"), optional`. */
-function type(value: Value): string {
+function type(given: Value, from: string, link: Linker): string {
+  const { value, file } = link.meant(given, from)
+  const inner = (v: Value) => type(v, file, link)
   if (value.is === "call" && value.callee.is === "member") {
     const { name } = value.callee
     if (name === "optional" && value.args[0]) {
-      return `${type(value.args[0])}, optional`
+      return `${inner(value.args[0])}, optional`
     }
     return value.args.length
-      ? `${name}(${value.args.map(type).join(", ")})`
+      ? `${name}(${value.args.map(inner).join(", ")})`
       : name
   }
   if (value.is === "record") {
-    return `{ ${value.entries.map((e) => `${e.key}: ${type(e.value)}`).join(", ")} }`
+    return `{ ${value.entries.map((e) => `${e.key}: ${inner(e.value)}`).join(", ")} }`
   }
   return show(value)
 }
@@ -44,14 +46,20 @@ function table(
   if (!body) return { name, fields: null, refs: [], at }
   const refs: Ref[] = []
   const fields = body.entries.map((e) => {
-    for (const v of within(e.value)) {
+    for (const { value: v, file } of link.inside(e.value, e.file)) {
       if (v.is !== "call" || v.callee.is !== "member") continue
-      const to = v.callee.name === "id" && link.text(v.args[0], e.file)
+      const to = v.callee.name === "id" && link.text(v.args[0], file)
       if (to) refs.push({ field: e.key, to: { name: to } })
     }
-    return { name: e.key, type: clip(type(e.value)) }
+    return { name: e.key, type: clip(type(e.value, e.file, link)) }
   })
-  return { name, fields, partial: !body.whole, refs, at }
+  return {
+    name,
+    fields,
+    partial: !body.whole || made?.sure === false,
+    refs,
+    at,
+  }
 }
 
 export const convex: Library = {

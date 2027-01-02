@@ -1,85 +1,16 @@
 import ts from "typescript"
 
-import { showType, type Call, type Shape, type Type, type Value } from "./value"
-
-/**
- * What one file states, and nothing about what it means. Everything is kept
- * per top-level declaration, so a file that exports ten things is not treated
- * as one: using `providerForKey` must not count as using the client next to it.
- */
-
-/** A use of a name: `api.projects.get` is root "api", path ["projects","get"]. */
-export type Ref = {
-  root: string
-  path: string[]
-  line: number
-}
-
-export type UrlUse = {
-  /** Host of a literal address, or null when it comes from the environment. */
-  host: string | null
-  env?: string
-  line: number
-  /** Written directly inside a request call. */
-  called: boolean
-}
-
-export type Decl = {
-  line: number
-  refs: Ref[]
-  urls: UrlUse[]
-  env: { name: string; line: number }[]
-  /** Makes network requests itself. */
-  requests: boolean
-  /** `ctx.db.query("x")`, `.collection("x")`, `.from("x")`. */
-  tableCalls: {
-    method: string
-    table: Value | undefined
-    line: number
-    viaDb: boolean
-  }[]
-  sql: { text: string; line: number }[]
-  /** `generateText({ model: "anthropic/…" })`: who was called, and with what. */
-  models: { fn: string; model: Value; line: number }[]
-  /** Every call it makes to something that is not its own local. */
-  calls: Call[]
-  /** Classes, wherever in it they are written. */
-  classes: Shape[]
-  /** First line that uses Convex's `ctx.storage`. */
-  storage?: number
-}
-
-export type Import = {
-  spec: string
-  /** "default", "*", or the exported name. */
-  name: string
-  typeOnly: boolean
-  line: number
-}
-
-export type FileFacts = {
-  path: string
-  broken: boolean
-  imports: Record<string, Import>
-  /** `import "x"` and `import("x")`: the whole module runs. */
-  bare: { spec: string; line: number }[]
-  /** Every specifier, for the plain import graph. */
-  specs: { spec: string; line: number; typeOnly: boolean }[]
-  /** Imports only known while running, and how what they ask for ends. */
-  computed: { line: number; ends: string }[]
-  /** Texts that could name a file: `"src/worker"`, `"./job.js"`. */
-  mentions: string[]
-  reexports: { spec: string; name: string; as: string; line: number }[]
-  exports: Record<string, string>
-  /** `module.exports = X`: whatever is asked of this file, it gives X. */
-  whole?: string
-  decls: Record<string, Decl>
-  /** What each top-level name is, for following it. */
-  values: Record<string, Value>
-}
-
-/** Statements that run on import belong to the module itself. */
-export const MODULE = ""
+import {
+  declIn,
+  emptyFacts,
+  MODULE,
+  noteCall,
+  noteText,
+  type Decl,
+  type FileFacts,
+  type Import,
+} from "./facts"
+import { showType, type Type, type Value } from "./value"
 
 const REQUEST = /^(fetch|axios|ky|got|ofetch|request|undici)$/i
 const REQUEST_MEMBER = /(^|[a-z])fetch(er|Fn|Impl)?$/i
@@ -93,36 +24,11 @@ export function extract(path: string, text: string): FileFacts {
   const sf = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, kind)
   const diagnostics = (sf as unknown as { parseDiagnostics?: unknown[] })
     .parseDiagnostics
-  const facts: FileFacts = {
-    path,
-    broken: (diagnostics?.length ?? 0) > 0,
-    imports: {},
-    bare: [],
-    specs: [],
-    computed: [],
-    mentions: [],
-    reexports: [],
-    exports: {},
-    decls: {},
-    values: {},
-  }
+  const facts = emptyFacts(path, (diagnostics?.length ?? 0) > 0)
   const lineOf = (n: ts.Node) =>
     sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1
-  const decl = (name: string, node: ts.Node): Decl =>
-    Object.hasOwn(facts.decls, name)
-      ? facts.decls[name]
-      : (facts.decls[name] = {
-          line: lineOf(node),
-          refs: [],
-          urls: [],
-          env: [],
-          requests: false,
-          tableCalls: [],
-          sql: [],
-          models: [],
-          calls: [],
-          classes: [],
-        })
+  const decl = (name: string, node: ts.Node) =>
+    declIn(facts, name, lineOf(node))
 
   const read = valueReader(lineOf)
   const NONE: Scope = []
@@ -420,6 +326,34 @@ function visit(node: ts.Node, ctx: Ctx): void {
     return
   }
 
+  // `let lib; function start() { lib = require("x") }`
+  if (
+    ts.isBinaryExpression(node) &&
+    node.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+    ts.isIdentifier(node.left) &&
+    !shadowed(ctx, node.left.text)
+  ) {
+    const { values } = ctx.facts
+    const name = node.left.text
+    const now = ctx.read(node.right, ctx.shadow)
+    const old = values[name]
+    values[name] = old ? { is: "either", options: [now, old] } : now
+  }
+  // `const load = require`: what it loads is anybody's guess.
+  if (
+    ts.isIdentifier(node) &&
+    node.text === "require" &&
+    !shadowed(ctx, "require") &&
+    !(ts.isCallExpression(node.parent) && node.parent.expression === node) &&
+    !(
+      ts.isPropertyAccessExpression(node.parent) ||
+      ts.isBinaryExpression(node.parent) ||
+      ts.isTypeOfExpression(node.parent)
+    )
+  ) {
+    ctx.facts.computed.push({ line: lineOf(node), ends: "" })
+  }
+
   if (ts.isPropertyAccessExpression(node)) {
     const chain = memberChain(node)
     if (chain) {
@@ -490,6 +424,14 @@ function visit(node: ts.Node, ctx: Ctx): void {
       : node.text
     readText(text, node, ctx)
     if (ts.isTemplateExpression(node)) {
+      // `${__dirname}/worker`
+      const [dir, more] = node.templateSpans
+      if (
+        !more &&
+        /^(__dirname|import\.meta\.dirname)$/.test(dir.expression.getText())
+      ) {
+        ctx.facts.mentions.push(`.${dir.literal.text}`)
+      }
       node.templateSpans.forEach((s) => visit(s.expression, ctx))
     }
     return
@@ -525,11 +467,6 @@ function readEnv(name: string, node: ts.Node, ctx: Ctx) {
     ctx.owner.urls.push({ host: null, env: name, line, called: true })
 }
 
-/** `"/pay"` is an address; `"/pay.js"` and `"src/pay"` could be files. */
-export const namesFile = (word: string) =>
-  /^[\w@./-]+\.[cm]?[jt]sx?$/.test(word) ||
-  /^[\w@.][\w@.-]*\/[\w@./-]+$/.test(word)
-
 /** The last piece of text in `"./x/" + name + ".json"`. */
 function ending(n: ts.Expression): string {
   if (ts.isStringLiteralLike(n)) return n.text
@@ -538,23 +475,7 @@ function ending(n: ts.Expression): string {
 }
 
 function readText(text: string, node: ts.Node, ctx: Ctx) {
-  const line = ctx.lineOf(node)
-  if (text.length < 300) {
-    for (const word of text.split(/\s+/)) {
-      if (namesFile(word)) ctx.facts.mentions.push(word)
-    }
-  }
-  const host = /^(?:https?|wss?):\/\/([^/?#:\s]+)/i.exec(text.trim())?.[1]
-  if (host && /^[a-z0-9.-]+$/i.test(host)) {
-    ctx.owner.urls.push({ host: host.toLowerCase(), line, called: ctx.called })
-  }
-  if (
-    /\bcreate\s+table\b|\bselect\b[\s\S]*\bfrom\b|\binsert\s+into\b|\bupdate\b[\s\S]*\bset\b|\bdelete\s+from\b/i.test(
-      text
-    )
-  ) {
-    ctx.owner.sql.push({ text, line })
-  }
+  noteText(text, ctx.lineOf(node), ctx.called, ctx.owner, ctx.facts)
 }
 
 function readCall(node: ts.CallExpression | ts.NewExpression, ctx: Ctx) {
@@ -605,13 +526,19 @@ function readCall(node: ts.CallExpression | ts.NewExpression, ctx: Ctx) {
     facts.specs.push({ spec: required, line: lineOf(node), typeOnly: false })
     return
   }
+  // `path.join(__dirname, "worker")`
+  const by = memberChain(node.expression)
+  if (/^(join|resolve)$/.test(by?.path.at(-1) ?? by?.root ?? "")) {
+    const parts = [...(node.arguments ?? [])].filter(ts.isStringLiteralLike)
+    if (parts.length) {
+      const path = parts.map((p) => p.text).join("/")
+      facts.mentions.push(path.startsWith(".") ? path : `./${path}`)
+    }
+  }
   const made = ctx.read(node, ctx.shadow)
   if (made.is !== "call") return
   const { callee, line } = made
-  // `db.model(…)` on a parameter: a library may still recognise it.
-  const onLocal =
-    callee.is === "member" && callee.of.is === "name" && !callee.of.means
-  if (onLocal || !startsLocally(made)) owner.calls.push(made)
+  noteCall(made, owner)
   const options = made.args[0]
   if (callee.is === "name" && options?.is === "record") {
     const model = options.entries.find((e) => e.key === "model")
@@ -637,15 +564,25 @@ function rootName(v: Value): string | null {
   return v.is === "name" ? v.name : null
 }
 
-/** `this.db.model()`, or a call on a parameter: no import leads there. */
-function startsLocally(v: Value): boolean {
-  for (;;) {
-    if (v.is === "call") v = v.callee
-    else if (v.is === "member") v = v.of
-    else if (v.is === "name" && v.means) v = v.means
-    else if (v.is === "name") return !!v.local
-    else return v.is !== "module" && v.is !== "class"
-  }
+const member = (of: Value, name: string): Value => ({ is: "member", of, name })
+
+/** `{ a: x, ...rest }` and `[x, y]`, with what each part is called. */
+type Part = { name: ts.BindingName; key: string | null }
+function partsOf(pattern: ts.BindingPattern): Part[] {
+  const all: readonly ts.ArrayBindingElement[] = pattern.elements
+  return all.flatMap((e, i): Part[] => {
+    if (ts.isOmittedExpression(e)) return []
+    if (e.dotDotDotToken) return [{ name: e.name, key: null }]
+    if (ts.isArrayBindingPattern(pattern)) {
+      return [{ name: e.name, key: String(i) }]
+    }
+    const key = e.propertyName
+      ? keyText(e.propertyName)
+      : ts.isIdentifier(e.name)
+        ? e.name.text
+        : null
+    return key === null ? [] : [{ name: e.name, key }]
+  })
 }
 
 /** `const { model: m } = mongoose` gives `m` the value `mongoose.model`. */
@@ -654,15 +591,9 @@ function bind(name: ts.BindingName, value: Value, to: Record<string, Value>) {
     to[name.text] ??= value
     return
   }
-  if (!ts.isObjectBindingPattern(name)) return
-  for (const e of name.elements) {
-    const key = e.propertyName
-      ? keyText(e.propertyName)
-      : ts.isIdentifier(e.name)
-        ? e.name.text
-        : null
-    if (key && !e.dotDotDotToken)
-      bind(e.name, { is: "member", of: value, name: key }, to)
+  for (const part of partsOf(name)) {
+    const inner = part.key === null ? value : member(value, part.key)
+    bind(part.name, inner, to)
   }
 }
 
@@ -692,6 +623,8 @@ function memberChain(node: ts.Node): { root: string; path: string[] } | null {
 function unwrap(n: ts.Expression): ts.Expression {
   while (
     ts.isAsExpression(n) ||
+    ts.isTypeAssertionExpression(n) ||
+    ts.isAwaitExpression(n) ||
     ts.isSatisfiesExpression(n) ||
     ts.isParenthesizedExpression(n) ||
     ts.isNonNullExpression(n)
@@ -701,15 +634,19 @@ function unwrap(n: ts.Expression): ts.Expression {
   return n
 }
 
+/** `require("x")`, `import("x")` and `createRequire(here)("x")` */
 function requireSpec(n: ts.Expression): string | null {
   const v = unwrap(n)
-  return ts.isCallExpression(v) &&
-    ts.isIdentifier(v.expression) &&
-    v.expression.text === "require" &&
-    v.arguments[0] &&
-    ts.isStringLiteralLike(v.arguments[0])
-    ? v.arguments[0].text
-    : null
+  if (!ts.isCallExpression(v)) return null
+  const by = v.expression
+  const loads =
+    by.kind === ts.SyntaxKind.ImportKeyword ||
+    (ts.isIdentifier(by) && by.text === "require") ||
+    (ts.isCallExpression(by) &&
+      ts.isIdentifier(by.expression) &&
+      by.expression.text === "createRequire")
+  const spec = v.arguments[0]
+  return loads && spec && ts.isStringLiteralLike(spec) ? spec.text : null
 }
 
 function bindingNames(n: ts.BindingName): string[] {
@@ -751,7 +688,8 @@ type Readable = ts.Expression | ts.ClassDeclaration | ts.FunctionDeclaration
 type Reader = (n: Readable, local: Scope) => Value
 
 /** The names of surrounding functions and blocks, and what each was given. */
-type Scope = readonly ReadonlyMap<string, Readable | null>[]
+type Given = { from: Readable; path: string[] }
+type Scope = readonly ReadonlyMap<string, Given | null>[]
 
 function parameters(f: ts.SignatureDeclaration) {
   const names = new Map<string, null>()
@@ -762,21 +700,47 @@ function parameters(f: ts.SignatureDeclaration) {
 }
 
 function declared(block: ts.Block) {
-  const names = new Map<string, Readable | null>()
-  for (const s of block.statements) {
-    if (ts.isVariableStatement(s)) {
-      const fixed = s.declarationList.flags & ts.NodeFlags.Const
-      for (const d of s.declarationList.declarations) {
-        for (const n of bindingNames(d.name)) names.set(n, null)
-        if (fixed && ts.isIdentifier(d.name) && d.initializer) {
-          names.set(d.name.text, d.initializer)
-        }
+  const names = new Map<string, Given | null>()
+  const give = (to: ts.BindingName, from: Readable, path: string[]) => {
+    if (ts.isIdentifier(to)) names.set(to.text, { from, path })
+    else {
+      for (const p of partsOf(to)) {
+        give(p.name, from, p.key === null ? path : [...path, p.key])
       }
-    } else if (ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s)) {
-      if (s.name) names.set(s.name.text, s)
     }
   }
+  for (const s of block.statements) {
+    if (ts.isVariableStatement(s)) {
+      for (const d of s.declarationList.declarations) {
+        for (const n of bindingNames(d.name)) names.set(n, null)
+        if (d.initializer) give(d.name, d.initializer, [])
+      }
+    } else if (ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s)) {
+      if (s.name) names.set(s.name.text, { from: s, path: [] })
+    }
+  }
+  // `let lib; try { lib = require("x") }`
+  for (const [name, from] of block.statements.flatMap(assignedIn)) {
+    if (names.get(name) === null) names.set(name, { from, path: [] })
+  }
   return names
+}
+
+/** `x = …` as a statement, also inside `if` and `try`. */
+function assignedIn(st: ts.Statement): [string, ts.Expression][] {
+  if (ts.isBlock(st)) return st.statements.flatMap(assignedIn)
+  if (ts.isIfStatement(st)) {
+    const no = st.elseStatement ? assignedIn(st.elseStatement) : []
+    return [...assignedIn(st.thenStatement), ...no]
+  }
+  if (ts.isTryStatement(st)) return assignedIn(st.tryBlock)
+  const e = ts.isExpressionStatement(st) && st.expression
+  return e &&
+    ts.isBinaryExpression(e) &&
+    e.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
+    ts.isIdentifier(e.left)
+    ? [[e.left.text, e.right]]
+    : []
 }
 
 /** What a function gives back, if there is only one thing it can be. */
@@ -857,7 +821,10 @@ function valueReader(lineOf: (n: ts.Node) => number): Reader {
         const v: Value = { is: "name", name: n.text, local: true }
         // Set after `v` is known, so a name that leads to itself ends here.
         known.set(n, v)
-        if (was) v.means = read(was, local.slice(0, i + 1))
+        if (was) {
+          const from = read(was.from, local.slice(0, i + 1))
+          v.means = was.path.reduce(member, from)
+        }
         return v
       }
       return { is: "name", name: n.text }
@@ -891,10 +858,12 @@ function valueReader(lineOf: (n: ts.Node) => number): Reader {
         is: "record",
         entries: [],
         spreads: [],
+        spreadAt: [],
       }
       for (const p of n.properties) {
         if (ts.isSpreadAssignment(p)) {
           out.spreads.push(read(p.expression, local))
+          out.spreadAt!.push(out.entries.length)
           continue
         }
         const key = keyText(p.name)
@@ -904,9 +873,10 @@ function valueReader(lineOf: (n: ts.Node) => number): Reader {
             ? read(p.name, local)
             : { is: "function", gives: null }
         // A computed key adds something; what it is called is not known.
-        if (key === null)
+        if (key === null) {
           out.spreads.push({ is: "opaque", what: "a computed name" })
-        else out.entries.push({ key, value, line: lineOf(p) })
+          out.spreadAt!.push(out.entries.length)
+        } else out.entries.push({ key, value, line: lineOf(p) })
       }
       return out
     }
@@ -924,6 +894,14 @@ function valueReader(lineOf: (n: ts.Node) => number): Reader {
           options: [read(n.left, local), read(n.right, local)],
         }
       }
+    }
+    if (
+      ts.isBinaryExpression(n) &&
+      n.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+    ) {
+      // `flag && x` is x, or nothing worth following.
+      const no: Value = { is: "literal", text: "false" }
+      return { is: "either", options: [read(n.right, local), no] }
     }
     if (ts.isConditionalExpression(n)) {
       return {

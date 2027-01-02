@@ -17,8 +17,8 @@ export type TableClaim = {
 }
 export type Ref = {
   field: string
-  /** By name, or by the call or class that declares it. */
-  to: { name: string } | { made: Call | Shape }
+  /** By the table's name, its class's name, or the call or class itself. */
+  to: { name: string } | { class: string } | { made: Call | Shape }
 }
 
 /** "It is one, and this is why it cannot be read" is an answer; silence is not. */
@@ -39,6 +39,13 @@ export type Library = {
   connects?: (
     call: Call,
     o: Origin,
+    file: string,
+    link: Linker
+  ) => Engine | "unknown" | null
+  /** The same for a setting: `DATABASES = {…}`. */
+  settings?: (
+    name: string,
+    value: Value,
     file: string,
     link: Linker
   ) => Engine | "unknown" | null
@@ -73,7 +80,10 @@ export type Library = {
 export function sqlEngine(word: string | null | undefined): Engine | null {
   if (!word) return null
   const engines: [RegExp, Engine][] = [
-    [/^(postgres|postgresql|cockroachdb|aurora-postgres|pg)$/, "postgres"],
+    [
+      /^(postgres|postgresql|postgis|cockroachdb|aurora-postgres|pg)$/,
+      "postgres",
+    ],
     [/^(mysql|mysql2|mariadb|aurora-mysql)$/, "mysql"],
     [/sqlite|^(sqljs|libsql|file)$/, "sqlite"],
     [/^(mssql|sqlserver|tedious)$/, "mssql"],
