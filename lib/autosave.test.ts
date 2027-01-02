@@ -3,7 +3,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest"
 import { createAutosave, IDLE_MS, MAX_WAIT_MS } from "./autosave"
 
 type Drawing = { version: number }
-type Copy = { json: string; dirty: boolean; sceneHash: string }
+type Copy = { json: string; dirty: boolean; savedAs?: string }
 
 function setup(
   upload: (json: string) => Promise<void> = async () => {},
@@ -20,15 +20,16 @@ function setup(
     upload: async ({ json }) => {
       uploads.push(json)
       await upload(json)
+      return `file${uploads.length}`
     },
     mirror: {
       keep: (json) => {
-        if (room) browser.copy = { json, dirty: true, sceneHash: "" }
+        if (room) browser.copy = { json, dirty: true }
         return room
       },
-      confirm: (json, sceneHash) => {
+      confirm: (json, savedAs) => {
         if (browser.copy?.json === json)
-          browser.copy = { json, dirty: false, sceneHash }
+          browser.copy = { json, dirty: false, savedAs }
       },
       clear: () => (browser.copy = null),
     },
@@ -70,7 +71,7 @@ test("one edit is saved, however often the screen redraws", async () => {
   await vi.advanceTimersByTimeAsync(IDLE_MS)
   expect(uploads).toEqual(["v2"])
   expect(status(autosave)).toBe("saved")
-  expect(browser.copy).toEqual({ json: "v2", dirty: false, sceneHash: "hash2" })
+  expect(browser.copy).toEqual({ json: "v2", dirty: false, savedAs: "file1" })
 })
 
 test("a drawing this browser had not uploaded yet is uploaded on load", async () => {

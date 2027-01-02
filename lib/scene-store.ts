@@ -5,7 +5,11 @@
  */
 export type SceneMirror = {
   json: string
-  sceneHash: string
+  /**
+   * The file on the server that this is a copy of. Every save makes a new file,
+   * so another id is another drawing, also when only a colour differs.
+   */
+  savedAs?: string
   dirty: boolean
   savedAt: number
 }
@@ -35,12 +39,12 @@ export function writeMirror(projectId: string, mirror: SceneMirror): boolean {
 export function confirmMirror(
   projectId: string,
   json: string,
-  sceneHash: string
+  savedAs: string
 ): void {
   const mirror = readMirror(projectId)
   if (mirror?.json !== json) return
   // A copy that cannot be marked as saved would pass for newer work later.
-  if (!writeMirror(projectId, { ...mirror, sceneHash, dirty: false }))
+  if (!writeMirror(projectId, { ...mirror, savedAs, dirty: false }))
     clearMirror(projectId)
 }
 

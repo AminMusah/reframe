@@ -54,17 +54,16 @@ export function useAutosave(projectId: Id<"projects">) {
             sceneHash,
             suggestedName: sceneTitle(elements) ?? undefined,
           })
+          return storageId
         },
         mirror: {
           keep: (json) =>
             writeMirror(projectId, {
               json,
-              sceneHash: "",
               dirty: true,
               savedAt: Date.now(),
             }),
-          confirm: (json, sceneHash) =>
-            confirmMirror(projectId, json, sceneHash),
+          confirm: (json, savedAs) => confirmMirror(projectId, json, savedAs),
           clear: () => clearMirror(projectId),
         },
         isGone: (err) =>

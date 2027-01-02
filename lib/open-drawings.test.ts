@@ -34,7 +34,6 @@ afterEach(() => {
 
 const dirty = (json: string) => ({
   json,
-  sceneHash: "",
   dirty: true,
   savedAt: 0,
 })
@@ -45,11 +44,14 @@ function open(upload: () => Promise<void>, isGone?: (err: unknown) => boolean) {
     toJson: (d) => JSON.stringify({ elements: [d] }),
     toScene: (d) => d,
     hash: async (d) => `hash${d.version}`,
-    upload,
+    upload: async () => {
+      await upload()
+      return "file"
+    },
     isGone,
     mirror: {
       keep: (json) => writeMirror("a", dirty(json)),
-      confirm: (json, hash) => confirmMirror("a", json, hash),
+      confirm: (json, savedAs) => confirmMirror("a", json, savedAs),
       clear: () => clearMirror("a"),
     },
   })
@@ -61,10 +63,10 @@ function open(upload: () => Promise<void>, isGone?: (err: unknown) => boolean) {
 
 test("only the copy that the server has is called saved", () => {
   writeMirror("a", dirty("new"))
-  confirmMirror("a", "old", "hash")
+  confirmMirror("a", "old", "file")
   expect(readMirror("a")).toMatchObject({ json: "new", dirty: true })
-  confirmMirror("a", "new", "hash")
-  expect(readMirror("a")).toMatchObject({ dirty: false, sceneHash: "hash" })
+  confirmMirror("a", "new", "file")
+  expect(readMirror("a")).toMatchObject({ dirty: false, savedAs: "file" })
 })
 
 test("a drawing that is opened again has the same owner until it is let go of", () => {
@@ -85,7 +87,7 @@ test("what is written here during an upload, without an edit, is saved too", asy
   owner.persist()
   done()
   await vi.advanceTimersByTimeAsync(0)
-  expect(readMirror("a")).toMatchObject({ dirty: false, sceneHash: "hash2" })
+  expect(readMirror("a")).toMatchObject({ dirty: false, savedAs: "file" })
 })
 
 test("what the owner holds is loaded before any other copy", async () => {
@@ -134,7 +136,7 @@ test("an older copy does not outlive a save that did not fit here", async () => 
 test("a copy that cannot be marked as saved is removed", () => {
   writeMirror("a", dirty("x"))
   full()
-  confirmMirror("a", "x", "hash")
+  confirmMirror("a", "x", "file")
   expect(readMirror("a")).toBeNull()
 })
 
@@ -158,7 +160,7 @@ test("work that is only in memory is tried again after leaving", async () => {
 
 const server = (answer: () => Promise<unknown>) => {
   vi.stubGlobal("fetch", vi.fn(answer))
-  return loadScene("a", { sceneHash: "new", sceneUrl: "https://x" }, null)
+  return loadScene("a", { sceneFileId: "new", sceneUrl: "https://x" }, null)
 }
 
 test.each<[string, () => Promise<unknown>]>([
@@ -227,7 +229,7 @@ test("loading goes on until it works, and stops when the drawing is left", async
 })
 
 test("nothing is saved for a drawing that has not loaded", async () => {
-  const upload = vi.fn(async () => {})
+  const upload = vi.fn(async () => "file")
   const owner = createAutosave<Drawing, Drawing>({
     version: (d) => d.version,
     toJson: (d) => JSON.stringify({ elements: [d] }),
@@ -244,4 +246,24 @@ test("nothing is saved for a drawing that has not loaded", async () => {
   await vi.advanceTimersByTimeAsync(MAX_WAIT_MS)
   expect(upload).not.toHaveBeenCalled()
   expect(owner.held()).toBeNull()
+})
+
+test("a copy here is used only for the very file the server has", async () => {
+  const copy = (color: string) => JSON.stringify({ elements: [{ color }] })
+  writeMirror("a", { ...dirty(copy("black")), dirty: false, savedAs: "first" })
+  const answer = vi.fn(async () => ({
+    ok: true,
+    text: async () => copy("red"),
+  }))
+  vi.stubGlobal("fetch", answer)
+  const load = async (sceneFileId?: string) =>
+    (await loadScene("a", { sceneFileId, sceneUrl: "https://x" }, null))?.data
+      ?.elements
+  expect(await load("first")).toEqual([{ color: "black" }])
+  expect(answer).not.toHaveBeenCalled()
+  // Recoloured on another device: the same shapes, another file.
+  expect(await load("second")).toEqual([{ color: "red" }])
+  // A copy from before files were compared says nothing about which it is.
+  writeMirror("a", { ...dirty(copy("black")), dirty: false })
+  expect(await load(undefined)).toEqual([{ color: "red" }])
 })
