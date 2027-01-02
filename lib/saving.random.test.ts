@@ -46,7 +46,10 @@ import type { BasedOn, SceneStore, Work } from "./scene-store"
  *
  * Known, and about one in two thousand of these: a tab takes over what another
  * left, and someone draws in a third that shows the version before it. That is
- * drawing in two places.
+ * drawing in two places. And about one in a thousand: a page is closed while it
+ * saves a change, someone goes back to before that change, and a newer version
+ * comes. Whether the drawing got the change went with its turn, so it is kept,
+ * and there is a second drawing that nobody needs. Nothing is lost by either.
  *
  * The canvas is as the real one where it matters: it fills in what a drawing
  * lacks when that is loaded, and Undo puts back all that was there before.
@@ -565,6 +568,9 @@ async function play(seed: number, options: Options) {
         if (!wasFull) wrong(`reloading lost ${e}`)
         drawn.delete(e)
       }
+    // No room either to note that the interview went on from it.
+    const there = everywhere()
+    if (full) for (const e of told) if (!there.has(e)) drawn.delete(e)
     forget(page)
     const id = page.screen?.id ?? home()
     page.screen = null
@@ -628,7 +634,8 @@ async function play(seed: number, options: Options) {
       say(`page ${page.n} goes back to turn ${turnIndex - 1}`)
       await convex.run(rewind, { id: "talk", turnIndex })
     }
-    for (const e of page.screen.draw ?? [])
+    // What the page has counts too while it is still loading.
+    for (const e of [...(page.screen.draw ?? []), ...heldBy(page, "d")])
       if (e[0] === "i") {
         told.add(e)
         drawn.add(e)
