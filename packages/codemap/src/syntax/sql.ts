@@ -11,6 +11,18 @@ const DOWN =
   /^[ \t]*(--|#)[- \t]*(\+(goose|migrate)[ \t]+|migrate:|[!@])(down|undo)/i
 const UP = /^[ \t]*(--|#)[- \t]*(\+(goose|migrate)[ \t]+|migrate:|[!@])up/i
 
+/** SQL Server renames with a procedure: `EXEC sp_rename N'dbo.a.x', N'y', 'COLUMN'`. */
+function renamed(line: string): string {
+  const m =
+    /\bexec(?:ute)?\s+(?:sys\.)?sp_rename\s+N?'([^']+)'\s*,\s*N?'([^']+)'(\s*,\s*N?'COLUMN')?/i.exec(
+      line
+    )
+  if (!m) return line
+  const parts = m[1].replace(/[[\]]/g, "").split(".")
+  const column = m[3] ? `column [${parts.pop()}] ` : ""
+  return `;alter table [${parts.pop()}] rename ${column}to [${m[2]}];`
+}
+
 /** What runs, line by line: no undoing, and a ";" where a tool ends a batch. */
 function running(sql: string): string {
   let down = false
@@ -21,7 +33,7 @@ function running(sql: string): string {
       else if (UP.test(line)) down = false
       // SQL Server's GO, Oracle's /, and commands for psql itself.
       if (/^\s*(go(\s+\d+)?|\/)\s*;?\s*$/i.test(line)) return ";"
-      return down || /^\\[a-z!]/i.test(line) ? "" : line
+      return down || /^\\[a-z!]/i.test(line) ? "" : renamed(line)
     })
     .join("\n")
 }
@@ -59,7 +71,14 @@ export function tokenize(text: string, firstLine = 1): Token[] {
     const rest = sql.slice(i, i + 200)
     let m: RegExpExecArray | null
     if ((m = /^\s+/.exec(rest))) skipTo(i + m[0].length)
-    else if (rest.startsWith("--") || /^#(?![>-])/.test(rest)) {
+    else if (
+      (m = /^##?\w+/.exec(rest)) &&
+      /^(table|into|from|join|update|exists|on)$/.test(out.at(-1)?.text ?? "")
+    ) {
+      // SQL Server's `#orders`: a place to work, not a comment.
+      out.push({ text: m[0], line })
+      i += m[0].length
+    } else if (rest.startsWith("--") || /^#(?![>-])/.test(rest)) {
       const end = sql.indexOf("\n", i)
       i = end < 0 ? sql.length : end
     } else if ((m = /^(\{\{.*?\}\}|\$\{\w*\})\.?(?=[\w"`])/.exec(rest))) {
@@ -146,6 +165,9 @@ const TYPE_ENDS = new Set([
   "on",
 ])
 
+const AFTER_NAME =
+  /^(like|as|using|partition|of|on|with|without|engine|select|clone|comment|inherits|default|character|charset|collate|tablespace|row|stored|location|strict|cluster|options?|in|begin|end|if|go|insert|set|exec|print)$/
+
 export function replay(
   files: { file: string; text: string; line?: number }[],
   ledger = new Ledger()
@@ -227,6 +249,15 @@ function apply(t: Token[], file: string, ledger: Ledger) {
       return
     }
     if (exists && tables.has(n)) return
+    if (n.startsWith("#")) return
+    // "Create table orders failed": not SQL after all.
+    if (
+      t[i] &&
+      !t[i].quoted &&
+      /^\w/.test(t[i].text) &&
+      !AFTER_NAME.test(t[i].text)
+    )
+      return
     // A piece of another table.
     if (at("partition", "of")) return
     ledger.create(n, file, line)

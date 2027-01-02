@@ -172,6 +172,14 @@ const called = (path: string) =>
     .replace(/\.v\d+$/, "")
     .replace(/^go-|-go$/g, "")
 
+/** `*gorm.DB` → something of that type, when a package is named. */
+function ofLibrary(type: Node | null, r: Reader): Value | null {
+  const named = type?.type === "pointer_type" ? kids(type)[0] : type
+  return named?.type === "qualified_type"
+    ? { is: "call", callee: r.read(named, []), args: [], line: lineOf(named) }
+    : null
+}
+
 function file(root: Node, r: Reader) {
   const { facts } = r
   facts.space = posix.dirname(facts.path)
@@ -207,13 +215,18 @@ function file(root: Node, r: Reader) {
       if (v?.is === "class") r.note(name, n).classes.push(v.shape)
     } else if (n.type === "const_spec" || n.type === "var_spec") {
       const values = kids(child(n, "value"))
+      const type = ofLibrary(child(n, "type"), r)
       fieldsOf(n, "name").forEach((x, i) => {
-        give(x.text, values[i] ? r.read(values[i], []) : null)
+        give(x.text, values[i] ? r.read(values[i], []) : type)
         r.walk(x.text, n)
       })
     } else if (n.type === "function_declaration") {
       const name = child(n, "name")?.text ?? ""
-      give(name, null)
+      // `func Open() (*gorm.DB, error)`: the first one is what was asked for.
+      const result = child(n, "result")
+      const first = result?.type === "parameter_list" ? kids(result)[0] : null
+      const gives = ofLibrary(first ? child(first, "type") : result, r)
+      give(name, gives && { is: "function", gives })
       r.walk(name, n)
     } else if (n.type === "method_declaration") methods.push(n)
     else kids(n).forEach(look)

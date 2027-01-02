@@ -424,6 +424,16 @@ describe("SQL files", () => {
       { a: "t", b: "id" },
     ],
     [
+      "SQL Server's places to work, and its own way to rename",
+      "IF OBJECT_ID('tempdb..#Cols') IS NOT NULL DROP TABLE #Cols\nCREATE TABLE #Cols ([CollectionId] int)\nINSERT INTO #Cols SELECT 1\nCREATE TABLE [dbo].[Old] ([IdInt] int)\nGO\nEXEC sys.sp_rename N'dbo.Old.IdInt', N'Id', N'COLUMN';\nEXEC sp_rename 'Old', 'New'",
+      { New: "Id" },
+    ],
+    [
+      "one table in the scripts for two databases",
+      "CREATE TABLE [OrderLines] ([Id] int);\nCREATE TABLE order_lines (id int);",
+      { OrderLines: "Id" },
+    ],
+    [
       "one spelled in two ways",
       "CREATE TABLE [Users] (id int); ALTER TABLE users ADD COLUMN name text;",
       { Users: "id name" },
@@ -534,6 +544,35 @@ describe("Entity Framework", () => {
     ])
   })
 
+  test("a namespace that the project file opens everywhere", () => {
+    const m = look({
+      "Shop.csproj": `<Project Sdk="Microsoft.NET.Sdk.Web"><PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" /><Using Include="Microsoft.EntityFrameworkCore" /></Project>`,
+      "Data.cs":
+        "namespace Shop;\npublic class Ctx : DbContext { public DbSet<Order> Orders { get; set; } }\npublic class Order { public int Id { get; set; } }",
+    })
+    expect(m.tables).toEqual({ Orders: "Id" })
+  })
+
+  test("a join that is only a name, and a field that is not stored", () => {
+    const m = ef(
+      "public class Page { public int Id { get; set; } public List<Game> Games { get; set; } }\npublic class Game { public int Id { get; set; } public List<Page> Pages { get; set; } [NotMapped] public Event Last { get; set; } }\npublic class Event { public int Id { get; set; } }",
+      'public DbSet<Page> Pages { get; set; } public DbSet<Game> Games { get; set; } protected override void OnModelCreating(ModelBuilder model) { model.Entity<Page>().HasMany(x => x.Games).WithMany(x => x.Pages).UsingEntity<Dictionary<string, object>>("PageGame", j => j.HasOne<Game>().WithMany(), j => j.HasOne<Page>().WithMany()); }'
+    )
+    expect(Object.keys(m.tables).sort()).toEqual(["Games", "PageGame", "Pages"])
+  })
+
+  test("two lists of each other, beside a single one", () => {
+    const m = ef(
+      "public class Thread { public int Id { get; set; } public User By { get; set; } public List<User> People { get; set; } }\npublic class User { public int Id { get; set; } public List<Thread> Threads { get; set; } }",
+      "public DbSet<Thread> Threads { get; set; } public DbSet<User> Users { get; set; } protected override void OnModelCreating(ModelBuilder model) { model.Entity<Thread>().HasMany(x => x.People).WithMany(x => x.Threads); }"
+    )
+    expect(Object.keys(m.tables).sort()).toEqual([
+      "ThreadUser",
+      "Threads",
+      "Users",
+    ])
+  })
+
   test("a second context without sets does not draw them again", () => {
     const m = ef(
       "public abstract class Plugin<T> : DbContext { }\npublic class Store { public int Id { get; set; } }\npublic class Order { public int Id { get; set; } }\npublic class Extra { public int Id { get; set; } public Store Store { get; set; } }",
@@ -627,6 +666,25 @@ const laravel = (up: string, more: Files = {}) =>
   })
 
 describe("Laravel", () => {
+  test("names from a settings file", () => {
+    const m = laravel(
+      "$names = config('shop.tables'); Schema::create($names['orders'], function ($t) { $t->id(); });",
+      {
+        "config/shop.php":
+          "<?php\nreturn ['on' => env('ON'), 'tables' => ['orders' => 'shop_orders']];",
+      }
+    )
+    expect(m.tables).toEqual({ shop_orders: "id" })
+  })
+
+  test("what older migrations led to, written down as a dump", () => {
+    const m = laravel("Schema::create('a', function ($t) { $t->id(); });", {
+      "database/schema/mysql-schema.dump": "CREATE TABLE `old` (`id` int);",
+      "backup/customers.dump": "CREATE TABLE secrets (id int);",
+    })
+    expect(m.tables).toEqual({ a: "id", old: "id" })
+  })
+
   test.each<[string, string, string]>([
     [
       "another connection",
@@ -782,6 +840,18 @@ describe("GORM", () => {
     expect(m.tables).toEqual({ user_models: "id name" })
   })
 
+  test.each([
+    ["a variable", "var DB *gorm.DB\nfunc open() { DB, _ = gorm.Open(x) }"],
+    ["a function", "func get() (*gorm.DB, error) { return nil, nil }"],
+  ])("a connection that is kept in %s", (_, source) => {
+    const use = source.startsWith("var") ? "DB" : "db"
+    const first = use === "db" ? "db, _ := get(); " : ""
+    const m = gorm(
+      `type Token struct { Id int; Name string }\n${source}\nfunc main() { postgres.Open(x); ${first}${use}.AutoMigrate(&Token{}) }`
+    )
+    expect(m.tables).toEqual({ tokens: "id name" })
+  })
+
   test("names with something in front, and not in the plural", () => {
     const m = gorm(
       "type Order struct { ID uint; Total int }\n" +
@@ -931,4 +1001,35 @@ type Partly struct { Text string \`xorm:"text"\` }`
   expect(Object.keys(m.tables)).not.toContain("found")
   expect(Object.keys(m.tables)).not.toContain("old")
   expect(Object.keys(m.tables)).not.toContain("partly")
+})
+
+test("SQLAlchemy: a column function with something filled in", () => {
+  const m = alchemy(
+    "import functools\nBase = declarative_base()\nCol = functools.partial(Column, nullable=False)\nclass Order(Base):\n    __tablename__ = 'orders'\n    id = Column(Integer, primary_key=True)\n    note = Col(Text)"
+  )
+  expect(m.tables).toEqual({ orders: "id note" })
+})
+
+test("a message about a table is not SQL", () => {
+  const m = js(
+    'import pg from "pg"\nconst db = new pg.Pool()\ntry { db.query("CREATE TABLE kept (id int)"); db.query("create virtual table t using fts5(c)") } catch { console.error(\'Could not create table "foo"\'); console.error("Failed to create table bar"); console.error("Create table baz failed") }',
+    ["pg"]
+  )
+  expect(m.tables).toEqual({ kept: "id" })
+})
+
+test("XORM: where tables are handed over, a struct that is not is no table", () => {
+  const names = [..."ABCDEFGHIJ"].map((c) => `Shop${c}`)
+  const m = look({
+    "go.mod": "module shop\n\nrequire xorm.io/xorm v1.0.0",
+    "main.go": `package main\nimport "xorm.io/xorm"\n${[...names, "Short"]
+      .map((n) => `type ${n} struct { Id int64 \`xorm:"pk"\` }`)
+      .join(
+        "\n"
+      )}\nfunc main() { e, _ := xorm.NewEngine("postgres", x); e.Sync(${names
+      .map((n) => `new(${n})`)
+      .join(", ")}) }`,
+  })
+  expect(Object.keys(m.tables)).toHaveLength(10)
+  expect(m.gaps).toContain("the table of Short")
 })

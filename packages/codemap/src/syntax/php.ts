@@ -195,6 +195,13 @@ function value(n: Node, scope: Scope, r: Reader): Value | undefined {
       return call(on("scope"), child(n, "arguments"))
     case "member_access_expression":
       return on("object")
+    case "subscript_expression": {
+      const [list, key] = kids(n)
+      const name = key && r.read(key, scope)
+      return name?.is === "text"
+        ? member(r.read(list, scope), name.text)
+        : undefined
+    }
     case "class_constant_access_expression": {
       const [type, name] = kids(n)
       const from = r.read(type, scope)
@@ -268,7 +275,14 @@ function file(root: Node, r: Reader) {
       facts.exports[name] = name
       facts.values[name] = r.read(n, [])
       r.walk(name, n)
-    } else r.walk(MODULE, n)
+    } else {
+      // A settings file is nothing but `return [ … ];`.
+      if (n.type === "return_statement" && kids(n)[0]) {
+        facts.exports.return = "return"
+        facts.values.return = r.read(kids(n)[0], [])
+      }
+      r.walk(MODULE, n)
+    }
   }
   kids(root).forEach(look)
   facts.opens = [facts.space]
