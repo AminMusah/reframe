@@ -1,6 +1,6 @@
 import type { Linker, Mark } from "../link"
 import { showType, type Shape } from "../syntax/value"
-import { snake } from "../words"
+import { snakeDoctrine, snakeJava } from "../words"
 import {
   byName,
   type Library,
@@ -168,12 +168,12 @@ function entities(o: {
           more.push({
             name: join,
             fields: [shape, to.shape].map((s) => ({
-              name: `${snake(s.name)}_id`,
+              name: `${o.naming(s.name)}_id`,
               type: "",
             })),
             refs: [
-              { field: `${snake(shape.name)}_id`, to: { made: shape } },
-              { field: `${snake(to.shape.name)}_id`, to: made },
+              { field: `${o.naming(shape.name)}_id`, to: { made: shape } },
+              { field: `${o.naming(to.shape.name)}_id`, to: made },
             ],
             joins: true,
           })
@@ -248,7 +248,7 @@ export const jpa = entities({
   declares: /^(Entity|Table)$/,
   listed: true,
   table: ["value"],
-  naming: snake,
+  naming: snakeJava,
 })
 
 export const doctrine = entities({
@@ -257,7 +257,7 @@ export const doctrine = entities({
   database: "sql",
   declares: /^Entity$/,
   table: [],
-  naming: snake,
+  naming: snakeDoctrine,
   marked: true,
 })
 

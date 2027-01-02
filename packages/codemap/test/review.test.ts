@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, test } from "vitest"
+import { snakeDoctrine, snakeJava } from "../src/words"
 
 import { scan } from "../src/scan"
 import { loadLanguages } from "../src/syntax"
@@ -1032,4 +1033,63 @@ test("XORM: where tables are handed over, a struct that is not is no table", () 
   })
   expect(Object.keys(m.tables)).toHaveLength(10)
   expect(m.gaps).toContain("the table of Short")
+})
+
+describe("Drizzle", () => {
+  const tables = (code: string) =>
+    js(
+      `import { pgTable, text } from "drizzle-orm/pg-core"\nimport { drizzle } from "drizzle-orm/node-postgres"\nconst db = drizzle(url)\n${code}`,
+      ["drizzle-orm", "pg"]
+    )
+
+  test("a table refers to its own references only", () => {
+    const m = tables(
+      'const sites = pgTable("sites", { id: text() }); const site = text().references(() => sites.id); const bases = pgTable("bases", { id: text(), siteId: site.notNull() }); const fields = pgTable("fields", { baseId: text().references(() => bases.id) })'
+    )
+    expect(m.refs).toEqual(["bases → sites", "fields → bases"])
+  })
+
+  test("many tables that refer to each other", () => {
+    const one = (i: number) =>
+      [1, 2, 3]
+        .filter((n) => i >= n)
+        .map((n) => `r${n}: text().references(() => t${i - n}.id)`)
+    const m = tables(
+      Array.from(
+        { length: 80 },
+        (_, i) =>
+          `const t${i} = pgTable("t${i}", { ${["id: text()", ...one(i)].join(", ")} })`
+      ).join("\n")
+    )
+    expect(Object.keys(m.tables)).toHaveLength(80)
+    expect(m.refs).toHaveLength(79 + 78 + 77)
+  })
+})
+
+test("Mongoose: a model and its collection by name are one", () => {
+  const m = js(
+    'import mongoose from "mongoose"\nmongoose.model("User", new mongoose.Schema({ name: String }))\nmongoose.connection.db.collection("users").find()\nmongoose.connection.db.collection("logs").find()'
+  )
+  expect(m.tables).toEqual({ User: "name", logs: undefined })
+})
+
+test("Django: a table for the history of another", () => {
+  const m = django({
+    "requirements.txt": "django\npsycopg2\ndjango-simple-history",
+    "shop/models.py": `${models}from simple_history.models import HistoricalRecords\nclass Order(models.Model):\n    note = models.TextField()\n    history = HistoricalRecords()\nclass Line(models.Model):\n    order = models.ForeignKey(Order, on_delete=models.CASCADE)`,
+  })
+  expect(m.tables).toMatchObject({
+    shop_order: expect.stringContaining("note"),
+    shop_historicalorder: expect.stringContaining("note history_id"),
+  })
+  expect(m.refs).toContain("shop_line → shop_order")
+})
+
+test.each([
+  ["URLShortener", "urlshortener", "urlshortener"],
+  ["OAuth2Client", "oauth2_client", "oauth2_client"],
+  ["OrderItem", "order_item", "order_item"],
+  ["PlanB", "planb", "plan_b"],
+])("%s as Hibernate and as Doctrine name it", (name, java, doctrine) => {
+  expect([snakeJava(name), snakeDoctrine(name)]).toEqual([java, doctrine])
 })
