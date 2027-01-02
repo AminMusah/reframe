@@ -1,5 +1,8 @@
 /** Code that a scan has gone round in circles on, or could, at any size. */
-type Shape = { size: number; files: (n: number) => Record<string, string> }
+export type Shape = {
+  size: number
+  files: (n: number) => Record<string, string>
+}
 
 const pkg = (...names: string[]) =>
   JSON.stringify({
