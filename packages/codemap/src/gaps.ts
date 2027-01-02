@@ -5,15 +5,10 @@ export type Unread = { path: string; why: "too-large" | "not-wanted" }
 
 /** Programs in languages nobody reads yet. Pictures and prose are not misses. */
 const LANGUAGES: Record<string, string> = {
-  rb: "Ruby",
-  php: "PHP",
-  go: "Go",
   rs: "Rust",
-  java: "Java",
   kt: "Kotlin",
   kts: "Kotlin",
   scala: "Scala",
-  cs: "C#",
   fs: "F#",
   vb: "Visual Basic",
   swift: "Swift",
@@ -27,6 +22,7 @@ const LANGUAGES: Record<string, string> = {
   cc: "C++",
   cpp: "C++",
   lua: "Lua",
+  ipynb: "Jupyter",
   vue: "Vue",
   svelte: "Svelte",
   astro: "Astro",
@@ -186,7 +182,7 @@ export class Gaps {
       library,
       at,
       () =>
-        `${library} tables are declared, but no code was found that connects to their database.`
+        `Tables are declared with ${library}, but no code was found that connects to their database.`
     )
   }
 

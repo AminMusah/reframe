@@ -36,13 +36,15 @@ export type Decl = {
     line: number
     viaDb: boolean
   }[]
-  sql: { text: string; line: number }[]
+  sql: { text: string; line: number; by?: string }[]
   /** `generateText({ model: "anthropic/…" })`: who was called, and with what. */
   models: { fn: string; model: Value; line: number }[]
   /** Every call it makes to something that is not its own local. */
   calls: Call[]
   /** Classes, wherever in it they are written. */
   classes: Shape[]
+  /** Names it asks things for, whatever they are: `context.Orders`. */
+  touches?: Set<string>
   /** First line that uses Convex's `ctx.storage`. */
   storage?: number
 }
@@ -74,6 +76,14 @@ export type FileFacts = {
   decls: Record<string, Decl>
   /** What each top-level name is, for following it. */
   values: Record<string, Value>
+  /** The package or namespace its declarations belong to. */
+  space?: string
+  /** Packages and namespaces whose names it uses without saying where from. */
+  opens?: string[]
+  /** The same, for every file of the language: `global using`. */
+  opensForAll?: string[]
+  /** An unknown name is a library's: Ruby says nothing about where from. */
+  loose?: true
 }
 
 /** Statements that run on import belong to the module itself. */
@@ -81,7 +91,7 @@ export const MODULE = ""
 
 /** `"/pay"` is an address; `"/pay.js"` and `"src/pay"` could be files. */
 export const namesFile = (word: string) =>
-  /^[\w@./-]+\.[cm]?[jt]sx?$/.test(word) ||
+  /^[\w@./-]+\.([cm]?[jt]sx?|py|rb|php|go|java|cs)$/.test(word) ||
   /^[\w@.][\w@.-]*\/[\w@./-]+$/.test(word)
 
 /** Words in a script or a settings file that could be files. */
@@ -128,8 +138,11 @@ export const declIn = (facts: FileFacts, name: string, line: number): Decl =>
         classes: [],
       })
 
+/** Where a statement starts; "Could not create table" is a message. */
+export const TABLE_SQL =
+  /(^|[;)\n]|\bbegin\b|\*\/)\s*(create|alter|drop|rename)\s+(\w+\s+){0,3}table\b/i
 const SQL =
-  /\bcreate\s+table\b|\bselect\b[\s\S]*\bfrom\b|\binsert\s+into\b|\bupdate\b[\s\S]*\bset\b|\bdelete\s+from\b/i
+  /\bselect\b[\s\S]*\bfrom\b|\binsert\s+into\b|\bupdate\b[\s\S]*\bset\b|\bdelete\s+from\b/i
 
 /** What a text can give away: a file, an address, a query. */
 export function noteText(
@@ -137,7 +150,9 @@ export function noteText(
   line: number,
   called: boolean,
   owner: Decl,
-  facts: FileFacts
+  facts: FileFacts,
+  /** The function it is written in. */
+  by?: string
 ) {
   if (text.length < 300) {
     for (const word of text.split(/\s+/)) {
@@ -148,7 +163,8 @@ export function noteText(
   if (host && /^[a-z0-9.-]+$/i.test(host)) {
     owner.urls.push({ host: host.toLowerCase(), line, called })
   }
-  if (SQL.test(text)) owner.sql.push({ text, line })
+  if (TABLE_SQL.test(text) || SQL.test(text))
+    owner.sql.push({ text, line, ...(by && { by }) })
 }
 
 /** `this.db.model()`, or a call on a parameter: no import leads there. */
@@ -158,15 +174,22 @@ export function startsLocally(v: Value): boolean {
     else if (v.is === "member") v = v.of
     else if (v.is === "name" && v.means) v = v.means
     else if (v.is === "name") return !!v.local
+    else if (v.is === "either") return v.options.every(startsLocally)
     else return v.is !== "module" && v.is !== "class"
   }
 }
 
 /** Keeps a call if something may be known about it later. */
+/** Which classes are meant, said by what they are built on. */
+export const CHECKS_TYPE = /^(IsSubclassOf|IsAssignableFrom|IsAssignableTo)$/
+
 export function noteCall(call: Call, owner: Decl) {
   const { callee } = call
-  // `db.model(…)` on a parameter: a library may still recognise it.
-  const onLocal =
-    callee.is === "member" && callee.of.is === "name" && !callee.of.means
-  if (onLocal || !startsLocally(call)) owner.calls.push(call)
+  // `db.model(…)` on a parameter, `this.db.model(…)`, or `model(…)` when that
+  // is what was handed over: a library may still recognise it.
+  const on = callee.is === "member" ? callee.of : callee
+  const root = on.is === "member" ? on.of : on
+  const onLocal = root.is === "name" && !!root.local
+  const asks = callee.is === "member" && CHECKS_TYPE.test(callee.name)
+  if (onLocal || asks || !startsLocally(call)) owner.calls.push(call)
 }

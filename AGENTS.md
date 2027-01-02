@@ -38,4 +38,6 @@ Each rule here has something that fails when it is broken. Add a rule only toget
 | A library file decides by Values and `link.origin()`, never by source text, and never turns "could not read" into an empty list | ESLint, `packages/codemap/src/libraries/` |
 | Names are followed in `link.ts` and nowhere else | Review. `packages/codemap/test/libraries.test.ts` fails for a library that follows names its own way and misses an import style |
 | A library reads its tables however it is imported, and without it the map says what is missing | `packages/codemap/test/libraries.test.ts`; every library needs an example there |
+| A shop written in any language, in any layout, gives the same map | `packages/codemap/test/languages.test.ts`; every language and library needs an example (`examples.test.ts`) |
+| What a review found once stays fixed | `packages/codemap/test/review.test.ts` and `circles.test.ts`; add the case there before fixing it |
 | Known answers (`corpus/projects.ts`, `test/history.expected.ts`) come from the projects, never from scanner output | Review: a change to either needs its source in the PR |

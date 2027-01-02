@@ -271,12 +271,6 @@ const tablesOf = (m: ArchMap) =>
       .map((n) => [n.name, n.fields?.map((f) => f.name)])
   )
 
-test("every library has an example", () => {
-  expect(Object.keys(EXAMPLES).sort()).toEqual(
-    LIBRARIES.map((l) => l.name).sort()
-  )
-})
-
 describe.each(Object.keys(EXAMPLES))("%s", (library) => {
   const e = EXAMPLES[library]
 
