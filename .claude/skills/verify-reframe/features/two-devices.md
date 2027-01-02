@@ -8,8 +8,9 @@ When one drawing is changed in two places, both versions are kept. The server de
 - `two-devices-reopen` does the same for unsaved work that this browser still had from before.
 - `two-devices-at-once` keeps both of two saves that arrive at the same moment.
 - `two-devices-limit` keeps rescued work beyond the 10 drawings a person may make, up to 20.
-- `two-devices-full` is at 20 drawings: the save fails, is tried again, and the work stays in the browser. *Not driven; covered by `convex/projects.test.ts`.*
-- `two-devices-while-typing` waits with showing the newer drawing until a text is finished. *Not driven.*
+- `two-devices-full` is at 20 drawings: it says that one has to be deleted, keeps the work in the browser, and saves it by itself once there is room.
+- `two-devices-while-typing` waits with showing the newer drawing until a text on the canvas is finished. *Not driven.*
+- `two-devices-interview` leaves the open panel as it is when the newer drawing arrives: a half-typed answer, the focus. What the interviewer changed in the older drawing goes with that one.
 
 ## How to get to it (user POV)
 
@@ -19,7 +20,7 @@ When one drawing is changed in two places, both versions are kept. The server de
 
 Preconditions: the baseline.
 
-Run `node .claude/skills/verify-reframe/scripts/drive.mjs two-devices`. It takes about two minutes.
+Run `node .claude/skills/verify-reframe/scripts/drive.mjs two-devices two-devices-interview`. It takes about four minutes.
 
 - **Draw on both.** The first device draws on without having seen what the second one saved. `projects` gets a second row, `Untitled (other version)`, and the first row keeps its file.
 - **See the newer one.** The first device now shows what the second one drew, and `This drawing was changed somewhere else too. Your version is saved as …`.
@@ -28,10 +29,14 @@ Run `node .claude/skills/verify-reframe/scripts/drive.mjs two-devices`. It takes
 - **At the same moment.** Both uploads are held and let go together. Every shape is in one of two drawings.
 - **At the limit.** With 10 drawings the same happens again and there are 11, while `New drawing` is refused.
 - **Files.** Every drawing has a file that exists, and none is shared.
+- **No room.** Nine more rows make 20 drawings. The same again gives `No room to save this. Delete a drawing first.` One is deleted from the list, and within 10 s the work is in a drawing of its own.
+- **Half an answer.** A question is open and its answer half typed while the save is held. The newer drawing arrives; typing goes on in the same box. The message can be pressed beside the panel and on a phone, where closing it leaves the panel and the answer. Undo does not bring the older drawing back.
+- **A change by the interviewer.** It is made in the older drawing and goes with it. One that comes later but was meant for the older drawing is left out, and the panel says so.
 
 ## Gotchas
 
 - Compare shapes by `id`. A drawing may open scrolled, so places differ per device.
-- While the newer drawing loads, the canvas is gone for a moment. `poll`.
+- The older drawing stays until the newer one is loaded, and the message comes with the newer one. `poll`.
+- Questions and the nine rows are put in the database with `add` and `ask`, since a real question needs a paid key. Never click an answer: that sends a request to the provider.
 - `projects` has the rows of every visitor of this instance. Use `drawingsWith(id)`.
 - Without the rule, the second save wins and a shape is gone: put `saveScene` and the client files of `be085a0` in `app/` to see the journey fail.

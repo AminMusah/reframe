@@ -12,6 +12,7 @@ function setup(
 ) {
   const uploads: string[] = []
   const browser: { copy: Copy | null } = { copy: null }
+  const server = { hasRoom: true }
   const onSettled = vi.fn()
   const autosave = createAutosave<Drawing, { of: number }>({
     id: "p",
@@ -24,7 +25,7 @@ function setup(
       await upload(json)
       return `file${uploads.length}`
     },
-    commit: async ({ id }) => ({ id, name: "Mine" }),
+    commit: async () => (server.hasRoom ? { id: "p", name: "Mine" } : null),
     mirror: {
       keep: (_, json, basedOn) => {
         if (room) browser.copy = { json, dirty: true, basedOn }
@@ -42,7 +43,7 @@ function setup(
     onSettled,
   })
   autosave.resume()
-  return { autosave, uploads, browser, onSettled }
+  return { autosave, uploads, browser, server, onSettled }
 }
 const status = (a: ReturnType<typeof setup>["autosave"]) => a.getState().status
 /** An upload that ends when told to. */
@@ -233,3 +234,18 @@ test.each([
     expect(autosave.held()).toEqual({ json: "v2", dirty: true })
   }
 )
+
+// Trying is no use until a person deletes a drawing, so it has to say that.
+test("without room for another drawing it says so, and goes on by itself", async () => {
+  const { autosave, browser, server } = setup()
+  server.hasRoom = false
+  autosave.prime({ version: 1 }, false)
+  autosave.edited({ version: 2 })
+  await vi.advanceTimersByTimeAsync(IDLE_MS)
+  expect(status(autosave)).toBe("no-room")
+  expect(browser.copy).toMatchObject({ json: "v2", dirty: true })
+  server.hasRoom = true
+  await vi.advanceTimersByTimeAsync(MAX_WAIT_MS)
+  expect(status(autosave)).toBe("saved")
+  expect(browser.copy).toMatchObject({ json: "v2", dirty: false })
+})

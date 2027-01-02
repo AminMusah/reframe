@@ -38,6 +38,50 @@ const rescuedFrom = (id, known) =>
     Boolean,
     20_000
   )
+/** Rows that a person cannot make here: a question needs a paid key. */
+const add = (table, list) => {
+  const file = path.join(home, `${table}.jsonl`)
+  fs.writeFileSync(file, list.map((row) => JSON.stringify(row)).join("\n"))
+  const before = rows(table).length
+  try {
+    convex("import", "--table", table, "--append", file)
+  } catch (e) {
+    // On Windows the command can stop with an error after it has done its work.
+    if (rows(table).length !== before + list.length) throw e
+  }
+}
+const ask = (projectId, question = {}, about = saved(projectId).sceneHash) => {
+  const { ownerId } = saved(projectId)
+  const turn = {
+    role: "assistant",
+    kind: "question",
+    text: "Who signs in here?",
+    options: ["Customers", "Staff"],
+    reason: "The box has no label.",
+    elementIds: [],
+    ...question,
+  }
+  const more = { graph: "", model: "verify", status: "awaiting_answer" }
+  add("interviews", [
+    {
+      projectId,
+      ownerId,
+      sceneHash: about,
+      ...more,
+      turns: [turn],
+      createdAt: Date.now(),
+    },
+  ])
+}
+const note = (device) =>
+  device.page.getByText("This drawing was changed somewhere else too")
+/** Can it be pressed: on the screen, and nothing over it? */
+const pressable = (locator) =>
+  locator.click({ trial: true, timeout: 3000 }).then(
+    () => true,
+    () => false
+  )
+
 const ids = async (device) => (await device.shapes()).map((s) => s.id)
 
 const UPLOAD = /\/api\/storage\/upload/
@@ -122,8 +166,6 @@ const journeys = {
 
   async "two-devices"({ proof, me }) {
     const { page } = me
-    const note = (device) =>
-      device.page.getByText("This drawing was changed somewhere else too")
     const id = me.drawing()
     await me.draw(380)
     const first = await savedAgain(id)
@@ -294,7 +336,204 @@ const journeys = {
       undefined,
       { files: files.size, used: used.length }
     )
+
+    // And with no room for a rescued one either.
+    const { ownerId } = saved(id)
+    add(
+      "projects",
+      Array.from({ length: 9 }, (_, i) => ({
+        ownerId,
+        name: `Full ${i}`,
+        updatedAt: 1,
+      }))
+    )
+    await page.reload()
+    await me.ready()
+    const last = saved(id).sceneFileId
+    await other.draw(560, 200)
+    await savedAgain(id, last)
+    await me.draw(740, 200)
+    const kept20 = await ids(me)
+    const full = await poll(me.saveLabel, (l) => /No room/.test(l), 20_000)
+    await proof.see(
+      "with 20 drawings it says that one has to be deleted first",
+      full === "No room to save this. Delete a drawing first." &&
+        drawingsWith(id).length === 20,
+      page,
+      full
+    )
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.waitForTimeout(500)
+    await proof.see("also on a phone", await me.saveLabel(), page)
+    await page.setViewportSize({ width: 1300, height: 850 })
+    const twenty = drawingsWith(id).map((p) => p._id)
+    await me.openList()
+    await me.row("Full 0").hover()
+    await page.getByRole("button", { name: "Delete Full 0" }).click()
+    const inList = page.getByRole("listitem")
+    await inList.getByRole("button", { name: "Delete", exact: true }).click()
+    const freed = await rescuedFrom(id, twenty)
+    await note(me).waitFor()
+    const b = await me.elsewhere()
+    await b.page.goto(b.page.url().replace(id, freed?._id))
+    await b.ready()
+    await proof.see(
+      "and is saved by itself once one is",
+      `${await ids(b)}` === `${kept20}` && drawingsWith(id).length === 20,
+      page
+    )
+    await b.close()
     await other.close()
+  },
+
+  async "two-devices-interview"({ proof, me }) {
+    const { page } = me
+    const id = me.drawing()
+    await me.draw(380)
+    const first = await savedAgain(id)
+    await poll(me.saveLabel, (l) => l === "")
+    ask(id)
+    const other = await me.elsewhere()
+    await other.page.getByText("Who signs in here?").waitFor()
+    await other.draw(380, 450)
+    await savedAgain(id, first)
+    const theirs = await ids(other)
+
+    // An answer is half typed when the newer drawing arrives.
+    let go
+    const gate = new Promise((r) => (go = r))
+    await me.context.route(UPLOAD, async (r) => {
+      await gate
+      await r.continue()
+    })
+    await me.draw(560)
+    await page.getByRole("button", { name: /^Something else/ }).click()
+    await page.keyboard.type("Customers sign in, but")
+    go()
+    await poll(
+      () => ids(me),
+      (now) => `${now}` === `${theirs}`
+    )
+    await me.context.unroute(UPLOAD)
+    const before = saved(id).sceneFileId
+    await page.keyboard.type(" staff use a code")
+    const box = page.getByPlaceholder(/^Say it in your own words/)
+    const typed = await box.inputValue()
+    await proof.see(
+      "a half-typed answer stays, and can be typed on, when the newer drawing arrives",
+      typed === "Customers sign in, but staff use a code" &&
+        `${await ids(me)}` === `${theirs}`,
+      page,
+      typed
+    )
+    const line = page.getByRole("status").filter({ has: note(me) })
+    const link = line.getByRole("button", { name: /other version/ })
+    const close = line.getByRole("button", { name: "Close" })
+    await proof.see(
+      "the message about the other version can be used beside the open panel",
+      (await pressable(link)) && (await pressable(close))
+    )
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.waitForTimeout(500)
+    await proof.see(
+      "and on a phone",
+      (await pressable(link)) && (await pressable(close)),
+      page
+    )
+    await close.click()
+    await page.waitForTimeout(500)
+    await proof.see(
+      "closing the message on a phone leaves the panel and the answer",
+      !(await note(me).isVisible()) &&
+        (await box.isVisible()) &&
+        (await box.inputValue()) === typed,
+      page
+    )
+    await page.setViewportSize({ width: 1300, height: 850 })
+    // Until the canvas knows its new size, a click beside the panel closes it.
+    await page.waitForTimeout(500)
+    await page.mouse.click(600, 700)
+    for (let i = 0; i < 3; i++) await page.keyboard.press("Control+z")
+    await page.waitForTimeout(3000)
+    await proof.see(
+      "undo does not bring the older drawing back, and nothing is saved again",
+      `${await ids(me)}` === `${theirs}` && saved(id).sceneFileId === before,
+      page
+    )
+
+    // The interviewer changes the older drawing: that goes along with it.
+    const about = saved(id).sceneHash
+    await other.draw(380, 600)
+    await savedAgain(id, before)
+    const newer = await ids(other)
+    await other.close()
+    const known = drawingsWith(id).map((p) => p._id)
+    const sceneHash = saved(id).sceneHash
+    const shop = {
+      text: "What is in the box?",
+      change: "Added a shop",
+      ops: [
+        {
+          op: "add",
+          ref: "new1",
+          type: "rectangle",
+          label: "Shop",
+          place: { relative: "right", of: "r1" },
+        },
+      ],
+    }
+    ask(id, shop, about)
+    await page.getByText("Drawing updated").waitFor()
+    const withShop = await ids(me)
+    const rescued = await rescuedFrom(id, known)
+    await poll(
+      () => ids(me),
+      (now) => `${now}` === `${newer}`
+    )
+    await page.waitForTimeout(4000)
+    await proof.see(
+      "a change by the interviewer is in the other version only, and not made twice",
+      withShop.length > 2 &&
+        `${await ids(me)}` === `${newer}` &&
+        saved(id).sceneHash === sceneHash &&
+        drawingsWith(id).length === known.length + 1 &&
+        !(await page.getByText("Drawing updated").isVisible()),
+      page,
+      { withShop: withShop.length, newer: newer.length }
+    )
+    // The model answers about the drawing it saw, after the newer one arrived.
+    const asked = rows("interviews")
+      .filter((row) => row.projectId === id)
+      .sort((a, b) => b.createdAt - a.createdAt)[0]
+    const file = saved(id).sceneFileId
+    const turn = { ...asked.turns[0], ...shop, text: "Who runs the shop?" }
+    delete turn.applied
+    try {
+      const args = JSON.stringify({ id: asked._id, turn })
+      convex("run", "interviews:appendAssistantTurn", args)
+    } catch {
+      // As in `add`; the next line sees whether it is there.
+    }
+    await page.getByText("Who runs the shop?").waitFor()
+    await page.getByText(/^Not changed: this was meant for/).waitFor()
+    await page.waitForTimeout(3000)
+    await proof.see(
+      "a change meant for the other version is left out, and it says so",
+      `${await ids(me)}` === `${newer}` && saved(id).sceneFileId === file,
+      page
+    )
+    await link.click()
+    await page.waitForURL((u) => u.href.includes(rescued._id))
+    await me.ready()
+    await poll(
+      () => ids(me),
+      (now) => now.length === withShop.length
+    )
+    await proof.see(
+      "the other version has it",
+      `${await ids(me)}` === `${withShop}`,
+      page
+    )
   },
 
   async drawings({ proof, me }) {

@@ -1,8 +1,17 @@
 "use client"
 
-import { Excalidraw, Sidebar, useHandleLibrary } from "@excalidraw/excalidraw"
+import {
+  CaptureUpdateAction,
+  Excalidraw,
+  restoreElements,
+  Sidebar,
+  useHandleLibrary,
+} from "@excalidraw/excalidraw"
 import "@excalidraw/excalidraw/index.css"
-import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types"
+import type {
+  AppState,
+  ExcalidrawImperativeAPI,
+} from "@excalidraw/excalidraw/types"
 import { FolderOpenIcon, SparklesIcon } from "@hugeicons/core-free-icons"
 import { HugeiconsIcon } from "@hugeicons/react"
 import { useTheme } from "next-themes"
@@ -24,6 +33,7 @@ import { serializeScene } from "@/lib/serializer"
 
 import { Chrome, type ChromeDialog } from "./chrome"
 import { keepLoading, loadScene } from "./load-scene"
+import { RescuedNote } from "./rescued-note"
 
 export { PANEL }
 /**
@@ -45,8 +55,28 @@ export type CanvasProps = {
   onStatus?: (status: SaveStatus) => void
   onScene?: (scene: SerializedScene | null, sceneHash: string | null) => void
   onApi?: (api: ExcalidrawImperativeAPI | null) => void
-  /** What is on screen is another drawing now; this one has newer work. */
-  onOutdated?: () => void
+  /** A newer drawing took the place of the one that was on the canvas. */
+  onReplaced?: () => void
+}
+
+/** Loading, or a shape or a text is half done. */
+const isBusy = (s: AppState) =>
+  s.isLoading || !!(s.editingTextElement ?? s.newElement ?? s.multiElement)
+
+/**
+ * Fit the drawing when the saved viewport cannot be trusted to show it: small
+ * screens, or a scene saved without one.
+ */
+function fitIfNeeded(api: ExcalidrawImperativeAPI) {
+  const els = api.getSceneElements()
+  const { scrollX, scrollY } = api.getAppState()
+  const narrow = window.innerWidth < 900
+  if (els.length && (narrow || (!scrollX && !scrollY)))
+    void api.setViewport({
+      target: els,
+      fit: "scale-down",
+      offsets: { ui: true },
+    })
 }
 
 export default function ExcalidrawCanvas({
@@ -58,10 +88,10 @@ export default function ExcalidrawCanvas({
   onStatus,
   onScene,
   onApi,
-  onOutdated,
+  onReplaced,
 }: CanvasProps) {
   const { resolvedTheme } = useTheme()
-  const { onChange, status, scene, sceneHash, savedIn, prime, held } =
+  const { onChange, status, scene, sceneHash, savedIn, prime, held, getState } =
     useAutosave(projectId)
   const apiRef = React.useRef<ExcalidrawImperativeAPI | null>(null)
   const [dialog, setDialog] = React.useState<ChromeDialog>(null)
@@ -71,14 +101,6 @@ export default function ExcalidrawCanvas({
     () => onScene?.(scene, sceneHash),
     [onScene, scene, sceneHash]
   )
-
-  // Only once all of it is saved there and no shape or text is half done, so
-  // nobody is interrupted.
-  const [busy, setBusy] = React.useState(false)
-  const outdated = savedIn !== projectId && status === "saved" && !busy
-  React.useEffect(() => {
-    if (outdated) onOutdated?.()
-  }, [onOutdated, outdated])
 
   const current = React.useRef(project)
   const left = React.useRef(false)
@@ -123,28 +145,63 @@ export default function ExcalidrawCanvas({
   const opened = React.useRef(false)
   const [api, setApi] = React.useState<ExcalidrawImperativeAPI | null>(null)
   const apiReady = api !== null
+
+  // The work here went to a drawing of its own, and this one has newer work:
+  // that takes its place in the canvas, so whatever else is open stays as it
+  // is. Only once all of it is saved there and nothing is half done.
+  const [busy, setBusy] = React.useState(true)
+  const outdated = savedIn !== projectId && status === "saved" && !busy
+  React.useEffect(() => {
+    if (!outdated || !api) return
+    let over = false
+    void (async () => {
+      const loaded = await keepLoading(
+        () => loadScene(projectId, current.current, null),
+        () => over,
+        () => {}
+      )
+      // Drawn on meanwhile: that is saved first, and then this runs again.
+      if (!loaded || isBusy(api.getAppState()) || getState().status !== "saved")
+        return
+      const { data, dirty, basedOn } = loaded
+      const elements = restoreElements(data?.elements, null, {
+        repairBindings: true,
+        deleteInvisibleElements: true,
+      })
+      // Before the canvas has it, or it would pass for an edit.
+      prime({ ...data, elements }, dirty, basedOn)
+      const { scrollX = 0, scrollY = 0, zoom } = data?.appState ?? {}
+      api.addFiles(Object.values(data?.files ?? {}))
+      api.updateScene({
+        elements,
+        appState: {
+          scrollX,
+          scrollY,
+          zoom: zoom ?? api.getAppState().zoom,
+          selectedElementIds: {},
+          selectedGroupIds: {},
+          editingGroupId: null,
+          selectedLinearElement: null,
+        },
+        captureUpdate: CaptureUpdateAction.NEVER,
+      })
+      // Undo would bring the other drawing back into this one.
+      api.history.clear()
+      fitIfNeeded(api)
+      onReplaced?.()
+    })()
+    return () => void (over = true)
+  }, [api, getState, onReplaced, outdated, prime, projectId])
+
   // Installs libraries arriving via #addLibrary (from libraries.excalidraw.com)
   // and persists the library in this browser.
   useHandleLibrary({ excalidrawAPI: api, adapter: libraryAdapter })
   const [panelShown, setPanelShown] = React.useState(false)
-  // Fit the drawing on load when the saved viewport cannot be trusted to show
-  // it: small screens, or a scene saved without one.
   const fitted = React.useRef(false)
   React.useEffect(() => {
     if (!api || fitted.current) return
     fitted.current = true
-    const t = setTimeout(() => {
-      const els = api.getSceneElements()
-      const { scrollX, scrollY } = api.getAppState()
-      const narrow = window.innerWidth < 900
-      if (els.length && (narrow || (!scrollX && !scrollY))) {
-        void api.setViewport({
-          target: els,
-          fit: "scale-down",
-          offsets: { ui: true },
-        })
-      }
-    }, 300)
+    const t = setTimeout(() => fitIfNeeded(api), 300)
     return () => clearTimeout(t)
   }, [api])
 
@@ -164,7 +221,6 @@ export default function ExcalidrawCanvas({
       appState?: Record<string, unknown>
       files?: Record<string, unknown>
     }
-    const { CaptureUpdateAction } = await import("@excalidraw/excalidraw")
     api.updateScene({
       elements: file.elements as never,
       captureUpdate: CaptureUpdateAction.IMMEDIATELY,
@@ -187,12 +243,14 @@ export default function ExcalidrawCanvas({
           This drawing can’t be loaded right now. Trying again…
         </p>
       )}
+      {savedIn === projectId && (
+        <RescuedNote from={projectId} panelShown={panelShown} />
+      )}
       <AccountAvatar onOpenKey={() => setDialog("key")} />
       <Excalidraw
         initialData={initialData}
         onChange={(elements, appState, files) => {
-          const { editingTextElement, newElement, multiElement } = appState
-          setBusy(!!(editingTextElement ?? newElement ?? multiElement))
+          setBusy(isBusy(appState))
           onChange(elements, appState, files)
         }}
         onExcalidrawAPI={(api) => {

@@ -61,6 +61,12 @@ const eslintConfig = defineConfig([
           message:
             "This is a second copy of what the interviewer can say, and the two drift apart. Define it in lib/llm/turn.ts and derive the validator with zodToConvex() as convex/schema.ts does.",
         },
+        {
+          selector:
+            ":not(FunctionDeclaration[id.name='deleteFile'] *) > MemberExpression[object.property.name='storage'][property.name='delete']",
+          message:
+            "Files have one way to go: deleteFile() in convex/helpers.ts. It keeps a file that any drawing or interview uses.",
+        },
       ],
     },
   },

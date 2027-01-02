@@ -6,10 +6,10 @@ vi.mock("../convex/auth", () => ({
 
 import { keepLoading, loadScene } from "@/components/canvas/load-scene"
 import { memoryConvex } from "@/convex/memory.fake"
-import { get, saveScene } from "@/convex/projects"
+import { get, remove, saveScene } from "@/convex/projects"
 
 import { createAutosave, type Autosave } from "./autosave"
-import { openDrawings } from "./open-drawings"
+import { discardDrawing, openDrawings } from "./open-drawings"
 import {
   clearMirror,
   confirmMirror,
@@ -25,18 +25,28 @@ import {
  * the function on the server. It knows nothing about how they work, and checks
  * only what was promised:
  *
- * 1. What the server had once stays in one of the drawings.
- * 2. Whatever was drawn ends up in a drawing, unless the page was closed while
- *    the browser had no room to keep it.
+ * 1. What the server had once stays in one of the drawings, until someone
+ *    deletes it or a tab from before the rule replaces it.
+ * 2. Whatever was drawn ends up in a drawing, unless it was deleted, or the
+ *    page was closed when the browser had had no room to keep it.
  * 3. In the end the screen shows what the server has.
  * 4. Every drawing has a file, and a file has one drawing.
- * 5. One device on a working network never makes a second drawing.
+ * 5. One device on a working network never makes a second drawing by itself.
+ *
+ * One page at a time here. Two tabs of one browser share one copy of a drawing
+ * in it, and the one that writes last can cost the other its last edit. That is
+ * older than these tests, known, and not what they are about.
  */
 type Options = {
   /** Another device of the same person draws too. */
   devices: boolean
-  /** The connection comes and goes, and the browser runs out of room. */
+  /**
+   * The connection comes and goes, answers get lost on the way back, and the
+   * browser runs out of room.
+   */
   trouble: boolean
+  /** A tab from before the rule saves too, and replaces what is there. */
+  oldTab?: boolean
   /** The rule on the server. Off is how it was: a save replaces what is there. */
   rule?: boolean
 }
@@ -46,6 +56,8 @@ type Saved = { id: string; name: string } | null
 
 const immediately = setImmediate
 const settle = () => new Promise((r) => immediately(r))
+
+type Loaded = { draw: Draw; dirty: boolean; basedOn?: BasedOn }
 
 /** Only the page that set a timer runs it. The network is not on a page. */
 type Timer = { id: number; at: number; fn: () => void; page: number }
@@ -90,7 +102,10 @@ afterAll(() => {
 const toJson = (draw: Draw) => JSON.stringify({ elements: draw })
 const fromJson = (json: string): Draw => JSON.parse(json).elements
 
-async function play(seed: number, { devices, trouble, rule = true }: Options) {
+async function play(
+  seed: number,
+  { devices, trouble, oldTab = false, rule = true }: Options
+) {
   let s = (seed * 2654435761) >>> 0
   const random = () =>
     (s = (Math.imul(s ^ (s >>> 15), 2246822519) + 0x9e3779b9) >>> 0) / 2 ** 32
@@ -105,10 +120,13 @@ async function play(seed: number, { devices, trouble, rule = true }: Options) {
   page++
   timers = []
   let full = false
+  let wasFull = false
+  let loses = false
   let up = true
   let down = true
   let delay = pick([50, 4000])
   let edits = 0
+  let copies = false
 
   const convex = memoryConvex()
   const local = new Map<string, string>()
@@ -126,43 +144,56 @@ async function play(seed: number, { devices, trouble, rule = true }: Options) {
     return { ok: text !== undefined, text: async () => text }
   })
   const start = convex.store(toJson(["a0"]))
-  convex.projects.set("d", {
-    ownerId: "me",
-    name: "Shop",
-    updatedAt: 0,
-    ...({ _id: "d", sceneFileId: start } as object),
-  })
+  const put = (id: string, sceneFileId?: string) =>
+    convex.projects.set(id, {
+      ownerId: "me",
+      name: id,
+      updatedAt: 0,
+      ...({ _id: id, sceneFileId } as object),
+    })
+  put("d", start)
   const contentOf = (id: string) => {
-    const file = convex.files.get(convex.projects.get(id)!.sceneFileId!)
+    const file = convex.files.get(convex.projects.get(id)?.sceneFileId ?? "")
     return file === undefined ? null : fromJson(file)
   }
+  const kept = (id: string) =>
+    fromJson(readMirror(id)?.json ?? '{"elements":[]}')
   const everywhere = () =>
     new Set([...convex.projects.keys()].flatMap((id) => contentOf(id) ?? []))
 
   const had = new Set<string>()
+  /** Deleted by the person, or replaced by a tab that does not know better. */
+  const given = new Set<string>()
   const commit = async (
     who: string,
     id: string,
     storageId: string,
-    basedOn: BasedOn
+    basedOn?: BasedOn
   ) => {
+    if (!basedOn)
+      for (const e of contentOf(id) ?? [])
+        if (!fromJson(convex.files.get(storageId)!).includes(e)) given.add(e)
     const saved = await convex.run<Saved>(saveScene, {
       id,
       storageId,
       sceneHash: "",
-      ...(rule && { basedOn }),
+      ...(rule && basedOn && { basedOn }),
     })
     if (!saved) say(`${who}: no room`)
     else {
       const content = contentOf(saved.id)
       say(`${who} saved ${content?.join(" ")} in ${saved.id} as ${storageId}`)
+      if (/other version/.test(saved.name)) copies = true
       content?.forEach((e) => had.add(e))
     }
-    const files = [...convex.projects.values()].map((p) => p.sceneFileId!)
+    const files = [...convex.projects.values()].flatMap(
+      (p) => p.sceneFileId ?? []
+    )
     if (files.some((f) => !convex.files.has(f))) wrong("a drawing has no file")
     if (new Set(files).size < files.length) wrong("two drawings share a file")
     const there = everywhere()
-    for (const e of had) if (!there.has(e)) wrong(`the server lost ${e}`)
+    for (const e of had)
+      if (!there.has(e) && !given.has(e)) wrong(`the server lost ${e}`)
     return saved
   }
 
@@ -194,16 +225,21 @@ async function play(seed: number, { devices, trouble, rule = true }: Options) {
           if (!up) throw new Error("offline")
           return convex.store(json)
         },
-        commit: async ({ id: to, file, basedOn }) => {
+        commit: async ({ file, basedOn }) => {
           // It waits for the connection, and outlives its page once it is sent.
           while (!up) {
             await arrive(1000)
             if (here !== page) return gone()
           }
           await arrive(delay)
-          const saved = await commit("this device", to, file, basedOn)
-          return here === page ? saved : gone()
+          const saved = await commit("this device", id, file, basedOn)
+          if (here !== page) return gone()
+          if (!loses || random() < 0.5) return saved
+          say("and the answer was lost")
+          throw new Error("lost")
         },
+        isGone: (err) =>
+          (err as { data?: { code: string } }).data?.code === "not_found",
         mirror: {
           keep: (to, json, basedOn) =>
             writeMirror(to, { json, basedOn, dirty: true, savedAt: now }),
@@ -223,34 +259,53 @@ async function play(seed: number, { devices, trouble, rule = true }: Options) {
     openDrawings.keep(id, owner)
     owner.resume()
     say(`opened ${id}`)
-    const unsubscribe = owner.subscribe(() => {
-      const { status, savedIn } = owner.getState()
-      if (savedIn === id || status !== "saved") return
-      unsubscribe()
-      later(() => {
-        if (screen !== mine) return
-        leave()
-        open(id)
-      })
-    })
-    void (async () => {
-      const held = owner.held()
+    const load = async (held: ReturnType<typeof owner.held>) => {
       const loaded = await keepLoading(
         async () => {
           const project = await convex.run<{
             sceneFileId?: string
             sceneUrl: string | null
-          }>(get, { id })
-          return loadScene(id, project, held)
+          } | null>(get, { id })
+          return project && loadScene(id, project, held)
         },
         () => mine.left,
         () => {}
       )
-      if (!loaded) return
-      mine.draw = [...((loaded.data?.elements ?? []) as unknown as Draw)]
-      say(`shows ${mine.draw.join(" ") || "nothing"}`)
-      owner.prime(mine.draw, loaded.dirty, loaded.basedOn)
-    })()
+      await new Promise<void>((r) => later(r, pick([0, 0, 600])))
+      if (mine.left) return null
+      return (
+        loaded && {
+          ...loaded,
+          draw: [...((loaded.data?.elements ?? []) as unknown as Draw)],
+        }
+      )
+    }
+    const show = ({ draw, dirty, basedOn }: Loaded) => {
+      mine.draw = draw
+      say(`shows ${draw.join(" ") || "nothing"}`)
+      owner.prime(draw, dirty, basedOn)
+    }
+    // As the canvas does when its work went to a drawing of its own.
+    const outdated = () => {
+      const { status, savedIn } = owner.getState()
+      return !!mine.draw && savedIn !== id && status === "saved"
+    }
+    let loading = false
+    const replace = async () => {
+      if (loading || !outdated()) return
+      loading = true
+      // In the middle of a shape, it waits.
+      await new Promise<void>((r) => later(r, pick([0, 0, 2500])))
+      const loaded = mine.left ? null : await load(null)
+      loading = false
+      if (loaded && outdated()) show(loaded)
+      else void replace()
+    }
+    owner.subscribe(() => void replace())
+    void load(owner.held()).then((loaded) => {
+      if (loaded) show(loaded)
+      void replace()
+    })
   }
   const leave = () => {
     if (!screen) return
@@ -263,25 +318,61 @@ async function play(seed: number, { devices, trouble, rule = true }: Options) {
     screen?.owner.persist()
     const safe = everywhere()
     for (const id of convex.projects.keys())
-      for (const e of fromJson(readMirror(id)?.json ?? '{"elements":[]}'))
-        safe.add(e)
+      for (const e of kept(id)) safe.add(e)
     for (const e of drawn)
-      if (!safe.has(e)) {
-        if (!trouble) wrong(`reloading lost ${e}`)
+      if (!safe.has(e) && !given.has(e)) {
+        if (!wasFull) wrong(`reloading lost ${e}`)
         drawn.delete(e)
       }
     page++
     for (const id of convex.projects.keys()) openDrawings.release(id)
-    const id = screen?.id ?? "d"
+    const id = screen?.id ?? home()
     if (screen) screen.left = true
     open(id)
+  }
+  /** What `/` opens. */
+  const home = () => {
+    if (!convex.projects.size) put(`new${++edits}`)
+    return [...convex.projects.keys()][0]
+  }
+  const duplicate = () => {
+    if (!screen?.draw || convex.projects.size >= 10) return
+    const id = `copy${++edits}`
+    say(`duplicated as ${id}`)
+    put(id)
+    const json = toJson(screen.draw)
+    writeMirror(id, { json, basedOn: [null], dirty: true, savedAt: now })
+    leave()
+    open(id)
+  }
+  const remove1 = async () => {
+    const id = pick([...convex.projects.keys()])
+    if (!id) return
+    say(`deleted ${id}`)
+    const shown = screen && screen.id === id ? screen.draw : null
+    const nobody = { held: () => null, discard: () => {} }
+    type Holder = Pick<Autosave<Draw, Draw>, "held" | "discard">
+    const held = openDrawings.get<Holder>(id, () => nobody).held()
+    for (const e of [
+      ...(contentOf(id) ?? []),
+      ...kept(id),
+      ...(shown ?? []),
+      ...(held ? fromJson(held.json) : []),
+    ])
+      given.add(e)
+    await convex.run(remove, { id })
+    discardDrawing(id)
+    if (screen?.id !== id) return
+    leave()
+    open(home())
   }
 
   let other = { draw: ["a0"], file: start }
   const look = () => {
-    const file = convex.projects.get("d")!.sceneFileId as string
-    other = { draw: contentOf("d")!, file }
+    const file = convex.projects.get("d")?.sceneFileId as string | undefined
+    if (file) other = { draw: contentOf("d")!, file }
   }
+  let old = ["a0"]
 
   const acts: [number, () => unknown][] = [
     [
@@ -299,19 +390,28 @@ async function play(seed: number, { devices, trouble, rule = true }: Options) {
     [
       3,
       () => {
-        if (!screen) return open(pick([...convex.projects.keys(), "d", "d"]))
+        if (!screen) return open(pick([...convex.projects.keys(), home()]))
         say("left")
         leave()
       },
     ],
     [1, reload],
     [1, () => screen?.owner.persist()],
+    [0.5, duplicate],
+    [0.4, remove1],
   ]
   if (trouble)
     acts.push(
       [1, () => say(`uploads ${(up = !up) ? "work" : "fail"}`)],
       [1, () => say(`downloads ${(down = !down) ? "work" : "fail"}`)],
-      [1, () => say(`browser storage ${(full = !full) ? "full" : "free"}`)],
+      [
+        1,
+        () => {
+          say(`browser storage ${(full = !full) ? "full" : "free"}`)
+          wasFull ||= full
+        },
+      ],
+      [1, () => say(`answers ${(loses = !loses) ? "get lost" : "arrive"}`)],
       [1, () => say(`takes ${(delay = pick([50, 4000]))} ms`)]
     )
   if (devices)
@@ -320,11 +420,24 @@ async function play(seed: number, { devices, trouble, rule = true }: Options) {
       [
         2,
         async () => {
+          if (!convex.projects.has("d")) return
           const draw = [...other.draw, `${pick(["a", "c"])}${++edits}x`]
           const file = convex.store(toJson(draw))
           const saved = await commit("other device", "d", file, [other.file])
           if (saved?.id === "d") other = { draw, file }
           else look()
+        },
+      ]
+    )
+  if (oldTab)
+    acts.push(
+      [0.7, () => void (old = contentOf("d") ?? old)],
+      [
+        1,
+        async () => {
+          if (!convex.projects.has("d")) return
+          old = [...old, `o${++edits}`]
+          await commit("old tab", "d", convex.store(toJson(old)))
         },
       ]
     )
@@ -340,26 +453,27 @@ async function play(seed: number, { devices, trouble, rule = true }: Options) {
   if (!problem) {
     say("calm")
     up = down = true
-    full = false
+    full = loses = false
     delay = 50
     await pass(60_000)
     const unsaved = [...convex.projects.keys()].filter(
       (id) => readMirror(id)?.dirty
     )
-    for (const id of [...unsaved, "d"]) {
+    for (const id of [...unsaved, home()]) {
       leave()
       open(id)
       await pass(60_000)
       const shown = (screen as Screen | null)?.draw?.join(" ")
-      const there = contentOf(id)?.join(" ")
+      const there = contentOf(id)?.join(" ") ?? ""
       if (shown !== there) wrong(`${id} shows ${shown}, the server: ${there}`)
     }
     const there = everywhere()
-    for (const e of drawn) if (!there.has(e)) wrong(`${e} is nowhere`)
+    for (const e of drawn)
+      if (!there.has(e) && !given.has(e)) wrong(`${e} is nowhere`)
   }
   leave()
   for (const id of convex.projects.keys()) openDrawings.release(id)
-  return { seed, problem, log, copies: convex.projects.size - 1 }
+  return { seed, problem, log, copies }
 }
 
 const RUNS = Number(process.env.SAVING_RUNS ?? 1500)
@@ -402,10 +516,14 @@ test(
   MINUTE
 )
 
-test.each([false, true])(
-  "two devices, trouble %s: nothing is lost",
-  async (trouble) => {
-    const r = await playAll({ devices: true, trouble })
+test.each([
+  [false, false],
+  [true, false],
+  [true, true],
+])(
+  "two devices, trouble %s, an old tab %s: nothing is lost",
+  async (trouble, oldTab) => {
+    const r = await playAll({ devices: true, trouble, oldTab })
     expect(r.broken, told(r.first)).toBe(0)
     expect(r.copied).toBeGreaterThan(0)
   },

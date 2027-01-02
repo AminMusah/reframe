@@ -49,12 +49,19 @@ const isConvexCode = (err: unknown, code: string) =>
   (err.data as { code?: string } | undefined)?.code === code
 type Turn = Interview["turns"][number]
 
+/**
+ * A newer drawing took the place of the one that was on the canvas, when the
+ * interview was about `pinned` (a scene hash). Another object every time.
+ */
+export type Replaced = { pinned: string | null } | null
+
 export function InterviewPanel({
   projectId,
   projectName,
   scene,
   sceneHash,
   excalidrawApi,
+  replaced,
 }: {
   projectId: Id<"projects">
   projectName: string
@@ -62,6 +69,7 @@ export function InterviewPanel({
   /** Hash of what is on the canvas now; differs from the interview's once the drawing changes. */
   sceneHash: string | null
   excalidrawApi: React.RefObject<ExcalidrawImperativeAPI | null>
+  replaced: Replaced
 }) {
   const interview = useQuery(api.interviews.latestForProject, { projectId })
   const [apiKey, setApiKey] = useApiKey()
@@ -96,24 +104,36 @@ export function InterviewPanel({
       : null
   const changeKey = pendingChange ? interview!.turns.length : null
   const sketchPending = pendingChange?.kind === "sketch" ? pendingChange : null
-  // While a change is in flight the canvas legitimately differs from the pinned hash.
-  const drawingChanged =
-    !!interview &&
-    !!sceneHash &&
-    interview.sceneHash !== sceneHash &&
-    !pendingChange
 
   const [changeState, setChangeState] = React.useState<{
     key: number
+    /** Which drawing it was made in, as `replaced` was then. */
+    madeIn: Replaced
     kind: "edit" | "sketch"
     text: string
     snapshot: readonly ExcalidrawElement[]
     skipped: string[]
-    status: "working" | "applied" | "undone" | "failed" | "decided"
+    status: "working" | "applied" | "undone" | "left-out" | "failed" | "decided"
     failed?: string
     /** Told to the model with the next answer, so its ids stay right. */
     note?: string
   } | null>(null)
+  // A change went along with the drawing it was made in. In the newer one it is
+  // not shown, not made again by itself, and cannot be undone.
+  const change = changeState?.madeIn === replaced ? changeState : null
+  const wentAlong = !!changeState && !change && changeState.key === changeKey
+
+  const differs =
+    !!interview && !!sceneHash && interview.sceneHash !== sceneHash
+  // While a change is in flight the canvas legitimately differs from the pinned hash.
+  const drawingChanged = differs && (!pendingChange || wentAlong)
+  // The model saw the drawing that was here before: what it wants to change is
+  // not in this one, or is something else.
+  const forTheOther = differs && replaced?.pinned === interview.sceneHash
+  const replacedRef = React.useRef(replaced)
+  React.useEffect(() => {
+    replacedRef.current = replaced
+  })
 
   /** Pin the interview to whatever is on the canvas now: hash, graph, PNG. */
   const rebaseToCanvas = async (
@@ -147,8 +167,27 @@ export function InterviewPanel({
       pendingChange.kind === "question"
         ? (pendingChange.change ?? "Updated the drawing")
         : pendingChange.text
-    let base = { key: changeKey, kind, text, snapshot: elements } as const
+    let base = {
+      key: changeKey,
+      madeIn: replacedRef.current,
+      kind,
+      text,
+      snapshot: elements,
+    } as const
     let relaid = false
+
+    if (pendingChange.applied !== undefined) {
+      // Decided before this page was loaded, or on another device. Making it
+      // again would do it twice; the interview may still wait to go on.
+      setChangeState({ ...base, skipped: [], status: "decided" })
+      if (pendingChange.kind !== "question" && apiKey)
+        await step({
+          interviewId: interview._id,
+          apiKey,
+          answer: pendingChange.applied ? MADE + ")" : LEFT_OUT + ")",
+        })
+      return
+    }
 
     let next: readonly ExcalidrawElement[]
     let changedIds: string[]
@@ -175,6 +214,7 @@ export function InterviewPanel({
           model: interview.model,
           instruction: pendingChange.instruction || undefined,
         })
+        if (replacedRef.current !== base.madeIn) return
         if ("error" in result) throw new Error(result.message)
         if (result.sketch.nodes.length === 0) {
           throw new Error("No diagram was found in the picture")
@@ -206,6 +246,9 @@ export function InterviewPanel({
         })
         return
       }
+    } else if (forTheOther) {
+      next = elements
+      changedIds = []
     } else {
       const ops =
         pendingChange.kind === "edit"
@@ -228,15 +271,16 @@ export function InterviewPanel({
       }
     }
 
-    excalidraw.updateScene({
-      elements: next,
-      appState: {
-        selectedElementIds: Object.fromEntries(
-          changedIds.map((id) => [id, true])
-        ),
-      },
-      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
-    })
+    if (next !== elements)
+      excalidraw.updateScene({
+        elements: next,
+        appState: {
+          selectedElementIds: Object.fromEntries(
+            changedIds.map((id) => [id, true])
+          ),
+        },
+        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+      })
     const changed = excalidraw
       .getSceneElements()
       .filter((el) => changedIds.includes(el.id))
@@ -259,26 +303,33 @@ export function InterviewPanel({
     let graph: string
     try {
       graph = await rebaseToCanvas(excalidraw, turnIndex)
+      if (forTheOther) await rejectEdit({ id: interview._id, turnIndex })
     } catch (err) {
       console.warn("could not pin the edited drawing", err)
       setChangeState({
         ...base,
         skipped,
         status: "failed",
-        failed:
-          "The change is on the canvas but could not be saved; it will be picked up with your next answer.",
+        failed: forTheOther
+          ? "This was meant for your other version and is not in this drawing."
+          : "The change is on the canvas but could not be saved; it will be picked up with your next answer.",
       })
       return
     }
     // What the tidy pass could not fix, so the model can move things itself.
     const live = excalidraw.getSceneElements()
     const untidy = describeProblems(live, serializeScene(live).idMap)
-    const note = `(Your drawing change was applied. The drawing is now:\n\n${graph})${
+    const note = `${forTheOther ? LEFT_OUT : MADE} The drawing is now:\n\n${graph})${
       untidy.length
         ? `\n\n(Still overlapping after tidying — fix with "move" ops if it matters: ${untidy.join("; ")})`
         : ""
     }`
-    setChangeState({ ...base, skipped, status: "applied", note })
+    setChangeState({
+      ...base,
+      skipped,
+      status: forTheOther ? "left-out" : "applied",
+      note,
+    })
     if (pendingChange.kind === "edit" && apiKey) {
       // A standalone edit has no question to answer; hand the model the new
       // graph so it continues. The Undo link stays until the next answer.
@@ -292,29 +343,31 @@ export function InterviewPanel({
     applyRef.current = applyPending
   })
   const appliedKey = changeState?.key ?? null
+  // A sketch replaces things: in a drawing it was not meant for, they say when.
+  const waits = forTheOther && !!sketchPending
   React.useEffect(() => {
-    if (changeKey !== null && appliedKey !== changeKey) {
+    if (changeKey !== null && !waits && appliedKey !== changeKey) {
       const t = setTimeout(() => void applyRef.current(), 0)
       return () => clearTimeout(t)
     }
-  }, [changeKey, appliedKey])
+  }, [changeKey, appliedKey, waits])
 
   /** Undo an applied edit: restore the snapshot and pin the interview back to it. */
   const undoChange = async () => {
     const excalidraw = excalidrawApi.current
-    if (!excalidraw || !interview || !changeState) return
+    if (!excalidraw || !interview || !change) return
     setBusy(true)
     try {
       const { CaptureUpdateAction } = await import("@excalidraw/excalidraw")
       excalidraw.updateScene({
-        elements: changeState.snapshot,
+        elements: change.snapshot,
         captureUpdate: CaptureUpdateAction.IMMEDIATELY,
       })
-      const turnIndex = changeState.key - 1
+      const turnIndex = change.key - 1
       const graph = await rebaseToCanvas(excalidraw, turnIndex)
       await rejectEdit({ id: interview._id, turnIndex })
       const note = `(You undid the last drawing change; the drawing is unchanged:\n\n${graph})`
-      setChangeState({ ...changeState, status: "undone", note })
+      setChangeState({ ...change, status: "undone", note })
     } finally {
       setBusy(false)
     }
@@ -322,11 +375,11 @@ export function InterviewPanel({
 
   const acceptSketch = async () => {
     const excalidraw = excalidrawApi.current
-    if (!excalidraw || !interview || !apiKey || !changeState) return
+    if (!excalidraw || !interview || !apiKey || !change) return
     setBusy(true)
     try {
-      const graph = await rebaseToCanvas(excalidraw, changeState.key - 1)
-      setChangeState({ ...changeState, status: "decided" })
+      const graph = await rebaseToCanvas(excalidraw, change.key - 1)
+      setChangeState({ ...change, status: "decided" })
       await step({
         interviewId: interview._id,
         apiKey,
@@ -339,16 +392,19 @@ export function InterviewPanel({
 
   const undoSketch = async () => {
     const excalidraw = excalidrawApi.current
-    if (!excalidraw || !interview || !apiKey || !changeState) return
+    if (!excalidraw || !interview || !apiKey || changeKey === null) return
     setBusy(true)
     try {
-      const { CaptureUpdateAction } = await import("@excalidraw/excalidraw")
-      excalidraw.updateScene({
-        elements: changeState.snapshot,
-        captureUpdate: CaptureUpdateAction.IMMEDIATELY,
-      })
-      await rejectEdit({ id: interview._id, turnIndex: changeState.key - 1 })
-      setChangeState({ ...changeState, status: "decided" })
+      const made = change?.key === changeKey ? change : null
+      if (made) {
+        const { CaptureUpdateAction } = await import("@excalidraw/excalidraw")
+        excalidraw.updateScene({
+          elements: made.snapshot,
+          captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+        })
+      }
+      await rejectEdit({ id: interview._id, turnIndex: changeKey - 1 })
+      if (made) setChangeState({ ...made, status: "decided" })
       await step({
         interviewId: interview._id,
         apiKey,
@@ -422,8 +478,7 @@ export function InterviewPanel({
       }
       // An applied or undone change travels with the answer so the model's ids match.
       const note =
-        changeState?.kind === "edit" &&
-        (changeState.status === "applied" || changeState.status === "undone")
+        changeState?.kind === "edit" && changeState.status !== "decided"
           ? changeState.note
           : undefined
       if (changeState && note)
@@ -567,24 +622,33 @@ export function InterviewPanel({
                 ? "Redrawing the picture as editable shapes and clearing the earlier attempt."
                 : "Redrawing the picture as editable shapes below the drawing."}
             </p>
-            {changeState?.key === changeKey &&
-              changeState.status === "working" && (
-                <p className="flex items-center gap-2 text-xs text-muted-foreground">
-                  <Spinner /> Reading the picture…
-                </p>
-              )}
-            {changeState?.key === changeKey && changeState.failed && (
-              <p className="text-xs text-destructive">{changeState.failed}</p>
+            {change?.key === changeKey && change.status === "working" && (
+              <p className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Spinner /> Reading the picture…
+              </p>
+            )}
+            {change?.key === changeKey && change.failed && (
+              <p className="text-xs text-destructive">{change.failed}</p>
             )}
             <div className="flex gap-2">
-              {changeState?.key !== changeKey ? (
-                <Button size="sm" onClick={applyPending} disabled={busy}>
-                  Redraw now
-                </Button>
-              ) : changeState.status === "decided" ? (
+              {change?.key !== changeKey ? (
+                <>
+                  <Button size="sm" onClick={applyPending} disabled={busy}>
+                    Redraw now
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={undoSketch}
+                    disabled={busy}
+                  >
+                    Skip
+                  </Button>
+                </>
+              ) : change.status === "decided" ? (
                 <Spinner />
-              ) : changeState.status ===
-                "working" ? null : changeState.status === "failed" ? (
+              ) : change.status === "working" ? null : change.status ===
+                "failed" ? (
                 <>
                   <Button size="sm" onClick={applyPending} disabled={busy}>
                     Try again
@@ -625,12 +689,12 @@ export function InterviewPanel({
               number={countQuestions(interview.turns)}
               question={currentQuestion}
               change={
-                changeState?.kind === "edit" && changeState.status !== "decided"
+                change?.kind === "edit" && change.status !== "decided"
                   ? {
-                      text: changeState.text,
-                      status: changeState.status,
-                      skipped: changeState.skipped,
-                      failed: changeState.failed,
+                      text: change.text,
+                      status: change.status,
+                      skipped: change.skipped,
+                      failed: change.failed,
                       onUndo: undoChange,
                     }
                   : null
@@ -1042,10 +1106,16 @@ function Transcript({
   )
 }
 
+/** What the model is told of a change that it asked for. */
+const MADE = "(Your drawing change was applied."
+const LEFT_OUT =
+  "(Your drawing change was not made, because the drawing was changed somewhere else."
+
 /** Answers carry a graph note for the model; the author only wrote the part after "Answer:". */
 function stripNote(answer: string) {
   const i = answer.lastIndexOf("\n\nAnswer: ")
   if (i >= 0) return answer.slice(i + "\n\nAnswer: ".length)
+  if (answer.startsWith(LEFT_OUT)) return "Left the change out."
   if (answer.startsWith("Applied.") || answer.startsWith("(Your drawing"))
     return "Applied the change."
   if (answer.startsWith("Undone")) return "Undid the change."
@@ -1066,7 +1136,7 @@ function QuestionCard({
   /** A drawing change that came with this question, already applied. */
   change: {
     text: string
-    status: "working" | "applied" | "undone" | "failed"
+    status: "working" | "applied" | "undone" | "left-out" | "failed"
     skipped: string[]
     failed?: string
     onUndo: () => void
@@ -1115,7 +1185,11 @@ function QuestionCard({
               className="size-4 shrink-0"
             />
             <div className="min-w-0 flex-1">
-              <p className="font-medium">Drawing updated</p>
+              <p className="font-medium">
+                {change.status === "left-out"
+                  ? "Not changed: this was meant for your other version"
+                  : "Drawing updated"}
+              </p>
               <p className="opacity-80">{change.text}</p>
             </div>
             {change.status === "working" && <Spinner className="size-3.5" />}

@@ -50,7 +50,7 @@ To check something that has no journey yet, add one to `journeys` in `scripts/dr
 | Know which shape is which, on any device | the `id` in `me.shapes()` |
 | Know where a shape is | `me.edge(i)`. An empty shape is only hit on its edge |
 | Read what is on the canvas | `me.shapes()`. Reading only; never put shapes there from code |
-| Read the save label | `me.saveLabel()` gives `Unsaved`, `Saving…`, `Save failed — retrying`, or nothing |
+| Read the save label | `me.saveLabel()` gives `Unsaved`, `Saving…`, `Save failed — retrying`, `No room to save this…`, or nothing. It reads the text; the canvas lies over the label except for `No room` |
 | Switch drawings | `me.choose("First")` |
 | Be the same person on another device | `await me.elsewhere()`. It has no copy in the browser, so it shows what the server has |
 | Break the network | `context.route(UPLOAD, …)` and `context.route(FILE, …)` |

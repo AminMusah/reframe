@@ -27,14 +27,8 @@ export const openDrawings = {
   release(id: string) {
     owners.delete(id)
   },
-  /**
-   * That work has a drawing of its own now, and its owner goes with it: whoever
-   * opens the first drawing again gets the newer one.
-   */
+  /** That work has a drawing of its own now. */
   rescued(from: string, to: Rescued) {
-    const owner = owners.get(from)
-    if (owner) owners.set(to.id, owner)
-    owners.delete(from)
     rescues.set(from, to)
     tell()
   },

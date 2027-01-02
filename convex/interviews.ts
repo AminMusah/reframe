@@ -1,4 +1,4 @@
-import { deleteFile } from "./helpers"
+import { deleteFile, requireFree } from "./helpers"
 import { ConvexError, v } from "convex/values"
 
 import { authComponent } from "./auth"
@@ -94,23 +94,22 @@ export const start = mutation({
         q.eq("projectId", args.projectId)
       )
       .collect()
-    for (const old of earlier) {
-      if (old.pngFileId && old.pngFileId !== args.pngFileId) {
-        await deleteFile(ctx, old.pngFileId)
-        await ctx.db.patch(old._id, { pngFileId: undefined })
-      }
+    const unused: Id<"_storage">[] = []
+    for (const row of [project, ...earlier]) {
+      if (!row.pngFileId) continue
+      await ctx.db.patch(row._id, { pngFileId: undefined })
+      unused.push(row.pngFileId)
     }
-    if (project.pngFileId) {
-      await deleteFile(ctx, project.pngFileId)
-      await ctx.db.patch(args.projectId, { pngFileId: undefined })
-    }
-    return ctx.db.insert("interviews", {
+    if (args.pngFileId) await requireFree(ctx, args.pngFileId)
+    const id = await ctx.db.insert("interviews", {
       ...args,
       ownerId: userId,
       status: "thinking",
       turns: [],
       createdAt: Date.now(),
     })
+    for (const file of unused) await deleteFile(ctx, file)
+    return id
   },
 })
 
@@ -235,15 +234,15 @@ export const rebase = mutation({
   },
   handler: async (ctx, { id, sceneHash, graph, pngFileId, turnIndex }) => {
     const interview = await ownedInterview(ctx, id)
-    if (pngFileId && interview.pngFileId && interview.pngFileId !== pngFileId) {
-      await deleteFile(ctx, interview.pngFileId)
-    }
+    if (pngFileId) await requireFree(ctx, pngFileId, id)
     await ctx.db.patch(id, {
       sceneHash,
       graph,
       ...(pngFileId ? { pngFileId } : {}),
       turns: markChange(interview.turns, true, turnIndex),
     })
+    if (pngFileId && interview.pngFileId)
+      await deleteFile(ctx, interview.pngFileId)
   },
 })
 
@@ -270,6 +269,12 @@ function markChange(
   if (t.kind === "question" && !(t.ops && t.ops.length)) return turns
   return [...turns.slice(0, i), { ...t, applied }, ...turns.slice(i + 1)]
 }
+
+/** A picture that was sent only to be redrawn. False when it is in use. */
+export const discardPng = internalMutation({
+  args: { id: v.id("_storage") },
+  handler: (ctx, { id }) => deleteFile(ctx, id),
+})
 
 export const setError = internalMutation({
   args: { id: v.id("interviews"), code: errorCode },

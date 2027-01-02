@@ -50,7 +50,7 @@ function open(upload: () => Promise<void>, isGone?: (err: unknown) => boolean) {
       await upload()
       return "file"
     },
-    commit: async ({ id }) => ({ id, name: "Mine" }),
+    commit: async () => ({ id: "a", name: "Mine" }),
     isGone,
     mirror: {
       keep: (id, json, basedOn) => writeMirror(id, { ...dirty(json), basedOn }),
@@ -241,7 +241,7 @@ test("nothing is saved for a drawing that has not loaded", async () => {
     toScene: (d) => d,
     hash: async () => "hash",
     upload,
-    commit: async ({ id }) => ({ id, name: "Mine" }),
+    commit: async () => ({ id: "a", name: "Mine" }),
     mirror: {
       keep: () => true,
       note: () => {},

@@ -55,9 +55,9 @@ export function useAutosave(projectId: Id<"projects">) {
           const { storageId } = (await res.json()) as { storageId: string }
           return storageId
         },
-        commit: ({ id, file, basedOn, sceneHash }, { elements }) =>
+        commit: ({ file, basedOn, sceneHash }, { elements }) =>
           saveScene({
-            id: id as Id<"projects">,
+            id: projectId,
             storageId: file as Id<"_storage">,
             basedOn: basedOn as (Id<"_storage"> | null)[],
             sceneHash,
@@ -142,5 +142,6 @@ export function useAutosave(projectId: Id<"projects">) {
     savedIn,
     prime,
     held: autosave.held,
+    getState: autosave.getState,
   }
 }

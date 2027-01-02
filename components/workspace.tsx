@@ -6,13 +6,12 @@ import { useSearchParams } from "next/navigation"
 import * as React from "react"
 
 import { Canvas } from "@/components/canvas"
-import { InterviewPanel } from "@/components/interview-panel"
+import { InterviewPanel, type Replaced } from "@/components/interview-panel"
 import { Button } from "@/components/ui/button"
 import { api } from "@/convex/_generated/api"
 import type { Id } from "@/convex/_generated/dataModel"
 import { useNavigation } from "@/hooks/use-navigation"
 import type { SaveStatus } from "@/lib/autosave"
-import { openDrawings, type Rescued } from "@/lib/open-drawings"
 import type { SerializedScene } from "@/lib/serializer"
 import { cn } from "@/lib/utils"
 
@@ -57,13 +56,15 @@ function Project({ projectId }: { projectId: Id<"projects"> }) {
     },
     []
   )
-  // Loads the drawing afresh when another device has made it a newer one.
-  const [round, setRound] = React.useState(0)
-  const onOutdated = React.useCallback(() => setRound((n) => n + 1), [])
-  const rescued = React.useSyncExternalStore(
-    openDrawings.subscribe,
-    () => openDrawings.rescuedFrom(projectId),
-    () => null
+  // Here and not in the panel, which is there only while it is open.
+  const [replaced, setReplaced] = React.useState<Replaced>(null)
+  const pinned = React.useRef<string | null>(null)
+  React.useEffect(() => {
+    pinned.current = interview?.sceneHash ?? null
+  }, [interview])
+  const onReplaced = React.useCallback(
+    () => setReplaced({ pinned: pinned.current }),
+    []
   )
   const apiRef = React.useRef<ExcalidrawImperativeAPI | null>(null)
   const onApi = React.useCallback((api: ExcalidrawImperativeAPI | null) => {
@@ -75,7 +76,6 @@ function Project({ projectId }: { projectId: Id<"projects"> }) {
   return (
     <div className="relative h-dvh">
       <Canvas
-        key={round}
         projectId={projectId}
         project={project}
         panelOpen={!!interview && interview.status !== "done"}
@@ -93,50 +93,16 @@ function Project({ projectId }: { projectId: Id<"projects"> }) {
             scene={scene}
             sceneHash={sceneHash}
             excalidrawApi={apiRef}
+            replaced={replaced}
           />
         }
         onStatus={setStatus}
         onScene={onScene}
         onApi={onApi}
-        onOutdated={onOutdated}
+        onReplaced={onReplaced}
       />
-      {rescued && <RescuedNote from={projectId} rescued={rescued} />}
       <SaveStatusLabel status={status} />
     </div>
-  )
-}
-
-/** One line when the work done here became a drawing of its own. */
-function RescuedNote({ from, rescued }: { from: string; rescued: Rescued }) {
-  const { openDrawing } = useNavigation()
-  const forget = () => openDrawings.forgetRescued(from)
-  return (
-    <p
-      role="status"
-      className="absolute bottom-40 left-1/2 z-10 flex w-max max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-1 rounded-lg bg-background py-1.5 pr-1.5 pl-3 text-sm text-foreground shadow-md sm:bottom-12"
-    >
-      <span>
-        This drawing was changed somewhere else too. Your version is saved as{" "}
-        <button
-          type="button"
-          className="font-medium underline underline-offset-2"
-          onClick={() => {
-            forget()
-            openDrawing(rescued.id)
-          }}
-        >
-          {rescued.name}
-        </button>
-      </span>
-      <Button
-        size="icon-sm"
-        variant="ghost"
-        aria-label="Close"
-        onClick={forget}
-      >
-        ×
-      </Button>
-    </p>
   )
 }
 
@@ -146,6 +112,7 @@ const STATUS_LABEL: Record<SaveStatus, string> = {
   saving: "Saving…",
   saved: "Saved",
   error: "Save failed — retrying",
+  "no-room": "No room to save this. Delete a drawing first.",
 }
 
 /** Bottom-centre, only while there is something to say. */
@@ -153,7 +120,13 @@ function SaveStatusLabel({ status }: { status: SaveStatus }) {
   const quiet = status === "idle" || status === "saved"
   return (
     <span
-      className="pointer-events-none absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-background/80 px-2.5 py-1 text-xs text-muted-foreground shadow-xs backdrop-blur transition-opacity duration-200"
+      className={cn(
+        "pointer-events-none absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-background/80 px-2.5 py-1 text-xs text-muted-foreground shadow-xs backdrop-blur transition-opacity duration-200",
+        // The canvas lies over this label. What a person has to act on goes above
+        // it, and on a phone clear of the tools and the line about another version.
+        status === "no-room" &&
+          "bottom-56 z-121 w-max bg-background text-foreground sm:bottom-3"
+      )}
       style={{ opacity: quiet ? 0 : 1 }}
       aria-live="polite"
     >
@@ -163,7 +136,7 @@ function SaveStatusLabel({ status }: { status: SaveStatus }) {
           "size-1.5 rounded-full",
           status === "saving" && "animate-pulse bg-amber-500",
           status === "dirty" && "bg-amber-500",
-          status === "error" && "bg-destructive"
+          (status === "error" || status === "no-room") && "bg-destructive"
         )}
       />
       {STATUS_LABEL[status]}

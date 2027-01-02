@@ -67,10 +67,8 @@ export function confirmMirror(
     clearMirror(projectId)
 }
 
-/** With `json`: only if that is what is there, and not another tab's work. */
-export function clearMirror(projectId: string, json?: string): void {
+export function clearMirror(projectId: string): void {
   try {
-    if (json !== undefined && readMirror(projectId)?.json !== json) return
     localStorage.removeItem(key(projectId))
   } catch {
     // Storage may be unavailable; nothing to clear then.

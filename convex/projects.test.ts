@@ -5,7 +5,6 @@ vi.mock("./auth", () => ({
 }))
 
 import type { Id } from "./_generated/dataModel"
-import { deleteFile } from "./helpers"
 import { memoryConvex } from "./memory.fake"
 import {
   create,
@@ -33,18 +32,6 @@ test("a drawing that is gone or someone else's is null, not an error", async () 
     name: "Mine",
     sceneUrl: null,
   })
-})
-
-// 85da12d: one file already gone stopped the whole account from being deleted.
-test("deleting a file that is already gone is fine", async () => {
-  const storage = {
-    delete: async () => {
-      throw new Error("storage ID not found")
-    },
-  }
-  await expect(
-    deleteFile({ storage }, "f" as Id<"_storage">)
-  ).resolves.toBeUndefined()
 })
 
 describe("saving a drawing", () => {

@@ -1,4 +1,4 @@
-import { deleteFile } from "./helpers"
+import { deleteFile, requireFree } from "./helpers"
 import { ConvexError, v } from "convex/values"
 
 import { authComponent } from "./auth"
@@ -137,6 +137,7 @@ export async function removeProject(
       q.eq("projectId", project._id)
     )
     .collect()
+  const files = [project.sceneFileId, project.pngFileId]
   for (const interview of interviews) {
     const briefs = await ctx.db
       .query("briefs")
@@ -145,12 +146,11 @@ export async function removeProject(
       )
       .collect()
     for (const brief of briefs) await ctx.db.delete(brief._id)
-    if (interview.pngFileId) await deleteFile(ctx, interview.pngFileId)
+    files.push(interview.pngFileId)
     await ctx.db.delete(interview._id)
   }
-  if (project.sceneFileId) await deleteFile(ctx, project.sceneFileId)
-  if (project.pngFileId) await deleteFile(ctx, project.pngFileId)
   await ctx.db.delete(project._id)
+  for (const file of files) if (file) await deleteFile(ctx, file)
 }
 
 export const rename = mutation({
@@ -200,62 +200,53 @@ export const saveScene = mutation({
       title && p.name === DEFAULT_NAME ? title : p.name
 
     let project: Doc<"projects"> | undefined = opened
-    if (basedOn) {
-      const includes = [...basedOn, storageId]
-      const stale = !includes.includes(opened.sceneFileId ?? null)
-      // More than one: an earlier save may have arrived, or still be under way.
-      const mine =
-        stale || basedOn.length > 1
-          ? await ctx.db
-              .query("projects")
-              .withIndex("by_owner_and_updatedAt", (q) =>
-                q.eq("ownerId", opened.ownerId)
-              )
-              .collect()
-          : []
-      if (stale) {
-        // Overtaken by a later save that has this work, which removed the file.
-        if (!(await ctx.db.system.get("_storage", storageId)))
-          return { id, name: opened.name }
-        // Rescued before, and the browser never heard of it.
-        project = mine.find(
-          (p) => p.sceneFileId && includes.includes(p.sceneFileId)
+    const includes = [...(basedOn ?? []), storageId]
+    if (basedOn && !includes.includes(opened.sceneFileId ?? null)) {
+      // Overtaken by a later save that has this work, which removed the file.
+      if (!(await ctx.db.system.get("_storage", storageId)))
+        return { id, name: opened.name }
+      const mine = await ctx.db
+        .query("projects")
+        .withIndex("by_owner_and_updatedAt", (q) =>
+          q.eq("ownerId", opened.ownerId)
         )
-        if (!project && mine.length >= MAX_WITH_RESCUED) {
-          // Not an error, which would undo this and leave a file per attempt.
-          await deleteFile(ctx, storageId)
-          return null
-        }
-      }
-      const used = mine.map((p) => p.sceneFileId)
-      if (basedOn.length > 1)
-        for (const file of basedOn)
-          if (file && file !== storageId && !used.includes(file))
-            await deleteFile(ctx, file)
-      if (!project) {
-        const name = rescuedName(nameFor(opened))
-        const rescued = await ctx.db.insert("projects", {
-          ownerId: opened.ownerId,
-          name,
-          sceneFileId: storageId,
-          sceneHash,
-          // Just below the one it came from, so `/` still opens that.
-          updatedAt: opened.updatedAt - 1,
-        })
-        return { id: rescued, name }
+        .collect()
+      // Rescued before: its earlier saves went there.
+      project = mine.find(
+        (p) => p.sceneFileId && includes.includes(p.sceneFileId)
+      )
+      if (!project && mine.length >= MAX_WITH_RESCUED) {
+        // Not an error, which would undo this and leave a file per attempt.
+        await deleteFile(ctx, storageId)
+        return null
       }
     }
+    await requireFree(ctx, storageId, project?._id)
 
-    const name = nameFor(project)
-    await ctx.db.patch(project._id, {
-      sceneFileId: storageId,
-      sceneHash,
-      updatedAt: Date.now(),
-      name,
-    })
-    if (project.sceneFileId && project.sceneFileId !== storageId) {
-      await deleteFile(ctx, project.sceneFileId)
+    let saved: { id: Id<"projects">; name: string }
+    if (project) {
+      saved = { id: project._id, name: nameFor(project) }
+      await ctx.db.patch(project._id, {
+        sceneFileId: storageId,
+        sceneHash,
+        updatedAt: Date.now(),
+        name: saved.name,
+      })
+    } else {
+      const name = rescuedName(nameFor(opened))
+      const rescued = await ctx.db.insert("projects", {
+        ownerId: opened.ownerId,
+        name,
+        sceneFileId: storageId,
+        sceneHash,
+        // Just below the one it came from, so `/` still opens that.
+        updatedAt: opened.updatedAt - 1,
+      })
+      saved = { id: rescued, name }
     }
-    return { id: project._id, name }
+    // What this took the place of, and saves that came to nothing.
+    for (const file of new Set([project?.sceneFileId, ...(basedOn ?? [])]))
+      if (file) await deleteFile(ctx, file)
+    return saved
   },
 })

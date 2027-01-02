@@ -77,7 +77,11 @@ export default defineSchema({
     sceneHash: v.optional(v.string()),
     pngFileId: v.optional(v.id("_storage")),
     updatedAt: v.number(),
-  }).index("by_owner_and_updatedAt", ["ownerId", "updatedAt"]),
+  })
+    .index("by_owner_and_updatedAt", ["ownerId", "updatedAt"])
+    // Who uses a file: see helpers.ts. Every field that keeps one needs this.
+    .index("by_sceneFileId", ["sceneFileId"])
+    .index("by_pngFileId", ["pngFileId"]),
 
   // One interview is a pure function of one scene snapshot (graph + PNG + hash).
   interviews: defineTable({
@@ -97,7 +101,8 @@ export default defineSchema({
     createdAt: v.number(),
   })
     .index("by_project_and_createdAt", ["projectId", "createdAt"])
-    .index("by_ownerId", ["ownerId"]),
+    .index("by_ownerId", ["ownerId"])
+    .index("by_pngFileId", ["pngFileId"]),
 
   // Streamed by the brief action: `text` grows every ~250 ms until `done`.
   briefs: defineTable({

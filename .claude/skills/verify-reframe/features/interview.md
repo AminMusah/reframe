@@ -7,6 +7,7 @@ A person asks for a prompt, gives their own model key, and answers a few questio
 - `interview-example` puts an example drawing on an empty canvas.
 - `interview-key` asks for a key and says whose it looks like.
 - `interview-start` can start once there is a key and a drawing.
+- `interview-two-devices` keeps a half-typed answer when a newer drawing arrives. See [Two devices](./two-devices.md).
 - `interview-answers` asks questions and writes the prompt. *Not driven: needs a paid key. `pnpm eval` tests the questions themselves.*
 
 ## How to get to it (user POV)
