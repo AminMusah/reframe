@@ -26,6 +26,8 @@ Convex agent skills for common tasks can be installed by running
 
 `pnpm check` is what GitHub runs: types, lint with no warnings, tests, and the scanner's scored run over public projects. Run it before you push.
 
+To see a change work in the real app, use the `verify-reframe` skill (`.claude/skills/verify-reframe/SKILL.md`): it runs a private copy with its own database. Do it before you say that something on screen works.
+
 Each rule here has something that fails when it is broken. Add a rule only together with its check.
 
 | Rule | Enforced by |

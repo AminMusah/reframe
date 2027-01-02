@@ -1,0 +1,12 @@
+{
+  "name": "shop",
+  "private": true,
+  "scripts": {
+    "start": "node src/server.ts"
+  },
+  "dependencies": {
+    "drizzle-orm": "*",
+    "express": "*",
+    "pg": "*"
+  }
+}
