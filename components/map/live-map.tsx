@@ -25,6 +25,7 @@ import {
   type View,
 } from "@/packages/codemap/src/view"
 
+import { CoverageDialog, isPressing } from "./coverage"
 import { CorrectionsDialog, GroupDialog, RenameDialog } from "./corrections"
 import { Details } from "./details"
 
@@ -60,6 +61,7 @@ type Dialog =
   | { kind: "rename"; id: string; name: string; was: string }
   | { kind: "group"; ids: string[] }
   | { kind: "corrections" }
+  | { kind: "coverage" }
   | null
 
 export default function LiveMap() {
@@ -276,6 +278,8 @@ export default function LiveMap() {
     Object.keys(corrections.hidden).length +
     corrections.groups.length
   const broken = snapshot?.map.broken ?? []
+  const gaps = snapshot?.map.gaps ?? []
+  const pressing = gaps.filter(isPressing).length
   const box = view?.boxes.find((b) => b.id === detailed[0])
   const line = view?.lines.find((l) => `line:${l.id}` === detailed[0])
 
@@ -385,6 +389,15 @@ export default function LiveMap() {
                 {fixes} {fixes === 1 ? "correction" : "corrections"}
               </Button>
             )}
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => setDialog({ kind: "coverage" })}
+            >
+              {pressing > 0
+                ? `${pressing} ${pressing === 1 ? "gap" : "gaps"}`
+                : "Coverage"}
+            </Button>
             {d.count > 0 ? (
               <>
                 <span data-testid="changes">
@@ -494,6 +507,14 @@ export default function LiveMap() {
               },
             })
           }}
+        />
+      )}
+      {dialog?.kind === "coverage" && snapshot && (
+        <CoverageDialog
+          gaps={gaps}
+          nodes={snapshot.map.nodes}
+          root={snapshot.project.root}
+          onClose={() => setDialog(null)}
         />
       )}
       {dialog?.kind === "corrections" && d && (

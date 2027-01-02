@@ -1,3 +1,4 @@
+export type { Unread } from "./gaps"
 export { scan, isRelevant, isSource, type Cache } from "./scan"
 export * from "./types"
 export * from "./protocol"

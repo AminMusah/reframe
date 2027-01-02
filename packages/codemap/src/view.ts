@@ -1,5 +1,12 @@
 import type { Corrections } from "./protocol"
-import type { ArchMap, Evidence, MapEdge, MapNode, NodeKind } from "./types"
+import type {
+  ArchMap,
+  Evidence,
+  Gap,
+  MapEdge,
+  MapNode,
+  NodeKind,
+} from "./types"
 
 /** The top of the map. Every other view is a box that was opened. */
 export const TOP = "top"
@@ -17,6 +24,10 @@ export type Box = {
   opens: boolean
   unknown: boolean
   unused: boolean
+  /** Nothing seems to use it, but not everything could be followed. */
+  unclear: boolean
+  /** What is missing from this box, as far as the scanner can tell. */
+  gaps: Gap[]
   mark?: Mark
   /** Changes further in, so you can follow them down. */
   inside: number
@@ -290,6 +301,8 @@ export function project(
         opens: true,
         unknown: false,
         unused: list.every((n) => n.unused),
+        unclear: list.every((n) => n.unclear),
+        gaps: [],
         mark: marks.every((m) => m === "new")
           ? "new"
           : marks.every((m) => m === "removed")
@@ -316,6 +329,8 @@ export function project(
       opens: kids.length > 0 && n.kind !== "table",
       unknown: !!n.unknown,
       unused: !!n.unused,
+      unclear: !!n.unclear,
+      gaps: d.all.gaps.filter((g) => g.on === id),
       mark: d.nodes.get(id) ?? (inside ? "changed" : undefined),
       inside,
       recheck:

@@ -64,6 +64,10 @@ export type FileFacts = {
   bare: { spec: string; line: number }[]
   /** Every specifier, for the plain import graph. */
   specs: { spec: string; line: number; typeOnly: boolean }[]
+  /** Imports only known while running, and how what they ask for ends. */
+  computed: { line: number; ends: string }[]
+  /** Texts that could name a file: `"src/worker"`, `"./job.js"`. */
+  mentions: string[]
   reexports: { spec: string; name: string; as: string; line: number }[]
   exports: Record<string, string>
   /** `module.exports = X`: whatever is asked of this file, it gives X. */
@@ -97,6 +101,8 @@ export function extract(path: string, text: string): FileFacts {
     imports: {},
     bare: [],
     specs: [],
+    computed: [],
+    mentions: [],
     reexports: [],
     exports: {},
     decls: {},
@@ -132,11 +138,18 @@ export function extract(path: string, text: string): FileFacts {
       readExport(st, facts, lineOf)
       continue
     }
-    if (
-      ts.isInterfaceDeclaration(st) ||
-      ts.isTypeAliasDeclaration(st) ||
-      ts.isImportEqualsDeclaration(st)
-    ) {
+    if (ts.isInterfaceDeclaration(st) || ts.isTypeAliasDeclaration(st)) {
+      continue
+    }
+    if (ts.isImportEqualsDeclaration(st)) {
+      // `import pay = require("./pay")`
+      const r = st.moduleReference
+      if (ts.isExternalModuleReference(r) && ts.isStringLiteral(r.expression)) {
+        const spec = r.expression.text
+        const line = lineOf(st)
+        facts.specs.push({ spec, line, typeOnly: st.isTypeOnly })
+        facts.imports[st.name.text] = imp(spec, "*", st.isTypeOnly, line)
+      }
       continue
     }
     const exported =
@@ -149,7 +162,8 @@ export function extract(path: string, text: string): FileFacts {
     if (
       ts.isFunctionDeclaration(st) ||
       ts.isClassDeclaration(st) ||
-      ts.isEnumDeclaration(st)
+      ts.isEnumDeclaration(st) ||
+      ts.isModuleDeclaration(st)
     ) {
       const name = st.name?.text ?? "default"
       if (exported) facts.exports[isDefault ? "default" : name] = name
@@ -193,6 +207,8 @@ export function extract(path: string, text: string): FileFacts {
     if (ts.isExportAssignment(st)) {
       const value = unwrap(st.expression)
       facts.exports.default = ts.isIdentifier(value) ? value.text : "default"
+      // `export = pay` hands over the thing itself, members and all.
+      if (st.isExportEquals) facts.whole = facts.exports.default
       if (!ts.isIdentifier(value)) walk(decl("default", st), value)
       readTable("default", value, facts, lineOf, sf)
       continue
@@ -522,8 +538,25 @@ function readEnv(name: string, node: ts.Node, ctx: Ctx) {
     ctx.owner.urls.push({ host: null, env: name, line, called: true })
 }
 
+/** `"/pay"` is an address; `"/pay.js"` and `"src/pay"` could be files. */
+export const namesFile = (word: string) =>
+  /^[\w@./-]+\.[cm]?[jt]sx?$/.test(word) ||
+  /^[\w@.][\w@.-]*\/[\w@./-]+$/.test(word)
+
+/** The last piece of text in `"./x/" + name + ".json"`. */
+function ending(n: ts.Expression): string {
+  if (ts.isStringLiteralLike(n)) return n.text
+  if (ts.isTemplateExpression(n)) return n.templateSpans.at(-1)!.literal.text
+  return ts.isBinaryExpression(n) ? ending(n.right) : ""
+}
+
 function readText(text: string, node: ts.Node, ctx: Ctx) {
   const line = ctx.lineOf(node)
+  if (text.length < 300) {
+    for (const word of text.split(/\s+/)) {
+      if (namesFile(word)) ctx.facts.mentions.push(word)
+    }
+  }
   const host = /^(?:https?|wss?):\/\/([^/?#:\s]+)/i.exec(text.trim())?.[1]
   if (host && /^[a-z0-9.-]+$/i.test(host)) {
     ctx.owner.urls.push({ host: host.toLowerCase(), line, called: ctx.called })
@@ -544,8 +577,39 @@ function readCall(node: ts.CallExpression | ts.NewExpression, ctx: Ctx) {
     if (a && ts.isStringLiteralLike(a)) {
       facts.bare.push({ spec: a.text, line: lineOf(node) })
       facts.specs.push({ spec: a.text, line: lineOf(node), typeOnly: false })
-    }
+    } else if (a) facts.computed.push({ line: lineOf(node), ends: ending(a) })
     return
+  }
+  const first = node.arguments?.[0]
+  // `import.meta.glob("./p*.ts")`, `require.context("./jobs")`
+  const many =
+    first &&
+    ts.isPropertyAccessExpression(node.expression) &&
+    (ts.isMetaProperty(node.expression.expression) ||
+      (ts.isIdentifier(node.expression.expression) &&
+        node.expression.expression.text === "require")) &&
+    /^(glob|globEager|context)$/.test(node.expression.name.text)
+  if (many) facts.computed.push({ line: lineOf(node), ends: ending(first) })
+  // `new Worker(new URL("./job.ts", import.meta.url))`
+  if (
+    ts.isNewExpression(node) &&
+    ts.isIdentifier(node.expression) &&
+    node.expression.text === "URL" &&
+    first &&
+    ts.isStringLiteralLike(first) &&
+    node.arguments?.[1]?.getText() === "import.meta.url" &&
+    /^\.\.?\/.*\.[cm]?[jt]sx?$/.test(first.text)
+  ) {
+    facts.bare.push({ spec: first.text, line: lineOf(node) })
+  }
+  if (
+    ts.isIdentifier(node.expression) &&
+    node.expression.text === "require" &&
+    node.arguments?.[0] &&
+    !ts.isStringLiteralLike(node.arguments[0])
+  ) {
+    const a = node.arguments[0]
+    facts.computed.push({ line: lineOf(node), ends: ending(a) })
   }
   // `require("./connect")` on its own, or inside something else.
   const required = requireSpec(node)
@@ -603,6 +667,12 @@ function memberChain(node: ts.Node): { root: string; path: string[] } | null {
   for (;;) {
     if (ts.isPropertyAccessExpression(n)) {
       path.unshift(n.name.text)
+      n = n.expression
+    } else if (
+      ts.isElementAccessExpression(n) &&
+      ts.isStringLiteralLike(n.argumentExpression)
+    ) {
+      path.unshift(n.argumentExpression.text)
       n = n.expression
     } else if (ts.isNonNullExpression(n) || ts.isParenthesizedExpression(n)) {
       n = n.expression

@@ -16,7 +16,12 @@ const drawn = (...tables: [string, string, number?][]): ArchMap => ({
   edges: [],
   packages: {},
   broken: [],
-  notes: [],
+  gaps: [],
+})
+/** The same, on a map that admits something is missing. */
+const warned = (...tables: Parameters<typeof drawn>): ArchMap => ({
+  ...drawn(...tables),
+  gaps: [{ id: "x", kind: "not-read", on: "project", says: "", evidence: [] }],
 })
 const truth = { name: "x", repo: "x/x", commit: "0" }
 
@@ -37,30 +42,39 @@ test("a table in the wrong database is a miss and an invention", () => {
   expect(g).toMatchObject({ missed: ["users"], invented: ["users"] })
 })
 
+test("a miss is silent unless the map says something is missing", () => {
+  const t = { ...truth, sql: "users" }
+  expect(grade(drawn(), t).silent).toEqual(["users"])
+  expect(grade(warned(), t).silent).toEqual([])
+  expect(regressions({}, { x: grade(drawn(), t) })).toEqual([
+    "x: users missing without a word about it",
+  ])
+})
+
 describe("a worse result cannot be recorded", () => {
   const t = { ...truth, sql: "users orders" }
-  const before = { x: grade(drawn(["postgres", "users", 3]), t) }
+  const before = { x: grade(warned(["postgres", "users", 3]), t) }
 
   test.each([
     [
       "another table found does not pay for a lost one",
-      { x: grade(drawn(["postgres", "orders"]), t) },
+      { x: grade(warned(["postgres", "orders"]), t) },
       "x: users is no longer found",
     ],
     [
       "a table drawn with fewer fields",
-      { x: grade(drawn(["postgres", "users", 1]), t) },
+      { x: grade(warned(["postgres", "users", 1]), t) },
       "x: users went from 3 to 1 fields",
     ],
     [
       "a missed table that is no longer asked about",
-      { x: grade(drawn(["postgres", "users", 3]), { ...t, sql: "users" }) },
+      { x: grade(warned(["postgres", "users", 3]), { ...t, sql: "users" }) },
       "x: orders is no longer asked about",
     ],
     ["a project that is no longer scanned", {}, "x: no longer scanned"],
     [
       "a new project that starts with an invented table",
-      { ...before, y: grade(drawn(["postgres", "ghost"]), truth) },
+      { ...before, y: grade(warned(["postgres", "ghost"]), truth) },
       "y: invented ghost",
     ],
   ])("%s", (_, now, says) => {
@@ -68,14 +82,14 @@ describe("a worse result cannot be recorded", () => {
   })
 
   test("one invented table does not excuse another", () => {
-    const a = { x: grade(drawn(["postgres", "ghost"]), truth) }
-    const b = { x: grade(drawn(["postgres", "spook"]), truth) }
+    const a = { x: grade(warned(["postgres", "ghost"]), truth) }
+    const b = { x: grade(warned(["postgres", "spook"]), truth) }
     expect(regressions(a, b)).toEqual(["x: invented spook"])
   })
 
   test("asking about one more table is allowed", () => {
     const more = { ...t, sql: "users orders refunds" }
-    const now = { x: grade(drawn(["postgres", "users", 3]), more) }
+    const now = { x: grade(warned(["postgres", "users", 3]), more) }
     expect(regressions(before, now)).toEqual([])
   })
 })

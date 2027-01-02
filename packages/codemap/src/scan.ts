@@ -1,21 +1,41 @@
+import { isBuiltin } from "node:module"
 import { posix } from "node:path"
 
 import {
   DATABASES,
   databaseForImport,
+  hasClient,
   FRAMEWORKS,
+  isHelper,
   isPlaceholderHost,
+  packageOf,
   serviceForHost,
   serviceForPackage,
   signInForEnv,
   titleOf,
+  unreadableStore,
   type DatabaseInfo,
   type ServiceInfo,
 } from "./catalog"
-import { extract, MODULE, type Decl, type FileFacts } from "./extract"
+import {
+  extract,
+  MODULE,
+  namesFile,
+  type Decl,
+  type FileFacts,
+} from "./extract"
+import {
+  ASSET,
+  Gaps,
+  isSettled,
+  languageOf,
+  PROJECT,
+  type Unread,
+} from "./gaps"
 import {
   definition,
   manifests,
+  offers,
   parseJson,
   Resolver,
   toSource,
@@ -42,7 +62,9 @@ const SKIP =
   /(^|\/)(node_modules|dist|build|out|coverage|vendor|_generated|generated|__generated__|\.[^/]+)\//
 const TEST =
   /(^|\/)(tests?|__tests__|__mocks__|e2e|cypress|playwright|fixtures|__fixtures__|testing|examples?|stories)\/|[.-](test|spec|stories|e2e|bench)\.[^/]+$|[./-]test-(support|utils?|helpers?|server)\.[^/]+$/
-const CONFIG = /(^|\/)[^/]+\.config\.[^/]+$|(^|\/)\.[^/]+$/
+const DOTFILE = /(^|\/)\.[^/]+$/
+/** Settings for a tool, unless the project's own code imports them. */
+const CONFIG = /(^|\/)[^/]+\.config\.[^/]+$/
 const DTS = /\.d\.[cm]?ts$/
 
 /** Files the map is made from. Tests describe the system; they are not it. */
@@ -50,13 +72,14 @@ export const isSource = (p: string) =>
   CODE.test(p) &&
   !SKIP.test(p) &&
   !TEST.test(p) &&
-  !CONFIG.test(p) &&
+  !DOTFILE.test(p) &&
   !DTS.test(p)
 
 /** Everything worth reading, and the only things ever read. Never `.env`. */
 export const isRelevant = (p: string) =>
   isSource(p) ||
   (!SKIP.test(p) &&
+    !DOTFILE.test(p) &&
     !TEST.test(p) &&
     /(^|\/)(package\.json|[tj]sconfig[^/]*\.json|convex\.json|vercel\.json|pnpm-workspace\.yaml|fly\.toml|wrangler\.(toml|jsonc?)|(docker-)?compose[^/]*\.ya?ml)$|\.(sql|prisma)$/.test(
       p
@@ -97,7 +120,8 @@ const PEERS: Record<string, string> = { "eve/client": "eve" }
 export function scan(
   files: Files,
   projectName: string,
-  cache: Cache = new Map()
+  cache: Cache = new Map(),
+  unread: Unread[] = []
 ): ArchMap {
   const broken: string[] = []
   const facts = new Map<string, FileFacts>()
@@ -119,13 +143,13 @@ export function scan(
     facts.set(path, f)
   }
   for (const p of cache.keys()) if (!files.has(p)) cache.delete(p)
-  return new Assembly(files, facts, projectName, broken.sort()).map()
+  return new Assembly(files, facts, projectName, broken.sort(), unread).map()
 }
 
 class Assembly {
   private nodes = new Map<string, MapNode>()
   private edges = new Map<string, MapEdge>()
-  private notes: string[] = []
+  private gaps = new Gaps()
   private packages: Manifest[]
   private resolver: Resolver
   private units: Unit[] = []
@@ -138,10 +162,28 @@ class Assembly {
     private files: Files,
     private facts: Map<string, FileFacts>,
     private projectName: string,
-    private broken: string[]
+    private broken: string[],
+    private unread: Unread[]
   ) {
     this.packages = manifests(files)
     this.resolver = new Resolver(files, this.packages)
+    this.dropToolSettings()
+  }
+
+  private dropToolSettings() {
+    const kept = new Set([...this.facts.keys()].filter((p) => !CONFIG.test(p)))
+    // A Set hands out what is added while it is being walked.
+    for (const p of kept) {
+      for (const s of this.facts.get(p)!.specs) {
+        const to = s.typeOnly ? null : this.resolver.resolve(s.spec, p)
+        if (to && this.facts.has(to)) kept.add(to)
+      }
+    }
+    for (const p of [...this.facts.keys()]) {
+      if (!kept.has(p)) this.facts.delete(p)
+    }
+    this.resolver.keepOnly((p) => this.facts.has(p))
+    this.broken = this.broken.filter((p) => this.facts.has(p))
   }
 
   map(): ArchMap {
@@ -151,6 +193,7 @@ class Assembly {
     this.addTables()
     this.addCodeEdges()
     const packages = this.follow()
+    this.findGaps()
     this.markUnused()
     const byId = <T extends { id: string }>(a: T, b: T) =>
       a.id < b.id ? -1 : a.id > b.id ? 1 : 0
@@ -162,7 +205,7 @@ class Assembly {
         .map(([, e]) => e),
       packages,
       broken: this.broken,
-      notes: this.notes,
+      gaps: this.gaps.all(),
     }
   }
 
@@ -346,7 +389,8 @@ class Assembly {
     }
   }
 
-  private service(info: ServiceInfo, unknown = false): string {
+  /** Nothing is drawn without the line that proves it. */
+  private service(info: ServiceInfo, at: Evidence, unknown = false): string {
     const id = `service:${info.id}`
     if (!this.nodes.has(id)) {
       this.nodes.set(id, {
@@ -358,10 +402,11 @@ class Assembly {
         evidence: [],
       })
     }
+    this.prove(id, at)
     return id
   }
 
-  private database(info: DatabaseInfo): string {
+  private database(info: DatabaseInfo, at: Evidence): string {
     const id = `database:${info.id}`
     if (!this.nodes.has(id)) {
       this.nodes.set(id, {
@@ -371,6 +416,7 @@ class Assembly {
         evidence: [],
       })
     }
+    this.prove(id, at)
     return id
   }
 
@@ -392,13 +438,13 @@ class Assembly {
               : i.name
           const base = databaseForImport(i.spec, member)
           const info = base ? null : serviceForPackage(i.spec)
+          const at = { file: path, line: r.line }
           const id = base
-            ? this.database(base)
+            ? this.database(base, at)
             : info
-              ? this.service(info)
+              ? this.service(info, at)
               : null
           if (!id) continue
-          this.prove(id, { file: path, line: r.line })
           this.use(path, name, id, r.line)
         }
         for (const r of d.refs) {
@@ -418,15 +464,16 @@ class Assembly {
             : m.model
           if (!i || !/^(ai|eve)$/.test(i.spec)) continue
           if (!model || !/^[a-z0-9-]+\/[\w.:-]+$/i.test(model)) continue
-          const id = this.service(serviceForPackage("@ai-sdk/gateway")!)
-          this.prove(id, { file: path, line: m.line })
+          const id = this.service(serviceForPackage("@ai-sdk/gateway")!, {
+            file: path,
+            line: m.line,
+          })
           this.use(path, name, id, m.line)
         }
         for (const e of d.env) {
           const info = signInForEnv(e.name)
           if (!info) continue
-          const id = this.service(info)
-          this.prove(id, { file: path, line: e.line })
+          const id = this.service(info, { file: path, line: e.line })
           this.use(path, name, id, e.line)
         }
         this.findAddresses(path, name, d, f)
@@ -454,30 +501,31 @@ class Assembly {
         u.called ||
         (u.host !== null && (d.requests || this.requestedVia(path, name, f)))
       if (!requested) continue
+      const at = { file: path, line: u.line }
       let id: string | null = null
       if (u.host === null) {
-        id = this.addressFromEnv(u.env!)
+        id = this.addressFromEnv(u.env!, at)
       } else if (!isPlaceholderHost(u.host)) {
         const known = serviceForHost(u.host)
         id = known
-          ? this.service(known)
+          ? this.service(known, at)
           : this.service(
               {
                 id: `host-${u.host}`,
                 name: u.host,
                 category: "unknown",
               },
+              at,
               true
             )
       }
       if (!id) continue
-      if (!id.startsWith("app:")) this.prove(id, { file: path, line: u.line })
       this.use(path, name, id, u.line)
     }
   }
 
   /** `SEARCH_AGENT_URL` names the app in `search-agent`, if there is one. */
-  private addressFromEnv(env: string): string | null {
+  private addressFromEnv(env: string, at: Evidence): string | null {
     const slug = env
       .toLowerCase()
       .replace(/^(next_public|vite|expo_public)_/, "")
@@ -493,6 +541,7 @@ class Assembly {
     if (app) return app.id
     return this.service(
       { id: `env-${slug}`, name: sentence(slug), category: "unknown" },
+      at,
       true
     )
   }
@@ -528,8 +577,10 @@ class Assembly {
         for (const [name, d] of Object.entries(this.facts.get(p)!.decls)) {
           const first = d.tableCalls.find((c) => c.viaDb)
           if (first) {
-            const id = this.database(DATABASES.convex)
-            this.prove(id, { file: p, line: first.line })
+            const id = this.database(DATABASES.convex, {
+              file: p,
+              line: first.line,
+            })
             this.use(p, name, id, first.line)
           }
           if (d.storage) this.storage(p, name, d.storage)
@@ -539,7 +590,7 @@ class Assembly {
   }
 
   private storage(file: string, decl: string, line: number) {
-    const db = this.database(DATABASES.convex)
+    const db = this.database(DATABASES.convex, { file, line })
     const id = "storage:convex"
     if (!this.nodes.has(id)) {
       this.nodes.set(id, {
@@ -598,10 +649,12 @@ class Assembly {
         const named = f.schemaRefs.flatMap((r) => {
           const hit = this.tableBehind(f, r.local)
           if (!hit) {
-            this.notes.push(
+            this.gaps.notFollowed(
+              this.database(DATABASES.convex, { file: p, line: 1 }),
               r.name === "*"
-                ? `${p} adds tables from ${r.local || "elsewhere"} that could not be followed`
-                : `${p}: the definition of table "${r.name}" could not be followed`
+                ? `${r.local || "a spread"} in the schema`
+                : r.name,
+              { file: p, line: 1 }
             )
             if (r.name === "*") return []
           }
@@ -612,10 +665,9 @@ class Assembly {
           ...named,
         ]
         if (!all.length) continue
-        const db = this.database(DATABASES.convex)
         for (const { t, name, file } of all) {
           const e = { file, line: t?.line ?? 1 }
-          this.prove(db, e)
+          const db = this.database(DATABASES.convex, e)
           const id = this.addTable(db, name, e, t?.fields ?? [])
           for (const r of t?.refs ?? []) {
             if (r.table === "_storage") continue
@@ -665,8 +717,11 @@ class Assembly {
               ? "database:mongodb"
               : null
             : this.sqlDatabase()
-        if (!db) continue
         const e = { file: p, line: t.line }
+        if (!db) {
+          this.gaps.noDatabase(sentence(t.source), e)
+          continue
+        }
         const id = this.addTable(db, t.name, e, t.fields)
         if (t.local) models.set(`${p}\0${t.local}`, id)
         if (t.source === "drizzle") {
@@ -700,6 +755,10 @@ class Assembly {
 
   /** Prisma's own schema names the database and every table. */
   private findPrisma() {
+    const drawn = new Map<string, string>()
+    const declared = [...this.files].filter(
+      ([p, text]) => p.endsWith(".prisma") && /^model\s/m.test(text)
+    )
     for (const [path, text] of this.files) {
       if (!path.endsWith(".prisma")) continue
       const provider = /datasource\s+\w+\s*\{[^}]*?provider\s*=\s*"(\w+)"/.exec(
@@ -727,11 +786,11 @@ class Assembly {
         }
       }
       if (!users.length) continue
-      const db = this.database(DATABASES[key])
-      this.prove(db, {
+      const db = this.database(DATABASES[key], {
         file: path,
         line: this.lineIn(path, /provider\s*=\s*"(?!prisma)/),
       })
+      drawn.set(path, db)
       for (const [p, name, line] of users) {
         this.prove(db, { file: p, line })
         this.use(p, name, db, line)
@@ -764,6 +823,12 @@ class Assembly {
       for (const [a, b, e, field] of refs) {
         if (this.nodes.has(b)) this.edge(a, b, "ref", e, field)
       }
+    }
+    const [db] = drawn.values()
+    for (const [file] of declared) {
+      if (drawn.has(file)) continue
+      if (db) this.gaps.otherModels(db, { file, line: 1 })
+      else this.gaps.noDatabase("Prisma", { file, line: 1 })
     }
   }
 
@@ -822,11 +887,16 @@ class Assembly {
               "database:mongodb",
               table,
               { file: p, line: c.line },
-              []
+              undefined
             )
             this.use(p, name, id, c.line)
           } else if (sql === "database:supabase" && c.method === "from") {
-            const id = this.addTable(sql, table, { file: p, line: c.line }, [])
+            const id = this.addTable(
+              sql,
+              table,
+              { file: p, line: c.line },
+              undefined
+            )
             this.use(p, name, id, c.line)
           } else if (unit?.convex && c.viaDb) {
             const id = `table:convex/${table}`
@@ -1088,13 +1158,158 @@ class Assembly {
     return packages
   }
 
+  /** Everything that was listed, imported or expected, and led nowhere. */
+  private findGaps() {
+    for (const { path, why } of this.unread) {
+      if (SKIP.test(path) || TEST.test(path)) continue
+      const language = languageOf(path)
+      if (why === "too-large") this.gaps.tooLarge(path)
+      else if (language) this.gaps.language(language, path)
+    }
+    const listed = new Set(this.unread.map((u) => u.path))
+    const installed = new Set(this.packages.flatMap((m) => [...m.named]))
+    const ours = new Set(this.packages.map((m) => m.name))
+    for (const [p, f] of this.facts) {
+      const on = this.unitOf.get(p)?.id ?? PROJECT
+      for (const s of f.specs) {
+        if (s.typeOnly || this.resolver.resolve(s.spec, p)) continue
+        const at = { file: p, line: s.line }
+        const store = unreadableStore(s.spec)
+        if (store) this.gaps.unreadable(on, store, at)
+        else if (isBuiltin(s.spec) || this.known(s.spec)) continue
+        else if (
+          !ours.has(packageOf(s.spec)) &&
+          (installed.has(packageOf(s.spec)) || /^[a-z][\w+.-]+:/.test(s.spec))
+        ) {
+          this.gaps.unknownLibrary(packageOf(s.spec), at)
+        } else if (
+          !isSettled(s.spec, (x) => this.resolver.places(x, p), listed) &&
+          this.runs(p)
+        ) {
+          this.gaps.notFollowed(on, s.spec, at)
+        }
+      }
+      if (!this.runs(p)) continue
+      for (const { line, ends } of f.computed) {
+        if (ASSET.test(ends)) continue
+        this.gaps.notFollowed(
+          on,
+          "an import that is worked out while running",
+          {
+            file: p,
+            line,
+          }
+        )
+      }
+      for (const [local, i] of Object.entries(f.imports)) {
+        const file = !i.typeOnly && this.resolver.resolve(i.spec, p)
+        // A name only used as a type is never followed, so it cannot be lost.
+        if (
+          !file ||
+          !Object.values(f.decls).some((d) =>
+            d.refs.some((r) => r.root === local)
+          ) ||
+          offers(this.facts, this.resolver, file, i.name) !== "no"
+        )
+          continue
+        if (i.name === "default" && !/\.[cm]?tsx?$/.test(file)) continue
+        this.gaps.notFollowed(on, `${i.name} from ${i.spec}`, {
+          file: p,
+          line: i.line,
+        })
+      }
+    }
+    const tables = [...this.nodes.values()].filter((n) => n.kind === "table")
+    for (const n of this.nodes.values()) {
+      if (n.kind !== "database") continue
+      const info = Object.values(DATABASES).find(
+        (d) => `database:${d.id}` === n.id
+      )!
+      if (info.tableWord === "key") continue
+      const own = tables.filter((t) => t.parent === n.id)
+      if (!own.length) {
+        this.gaps.noTables(n.id, n.name, info.tableWord, n.evidence[0])
+      }
+      for (const t of own) {
+        // `fields` is absent where the code has no place to declare them.
+        if (t.fields && !t.fields.length) {
+          this.gaps.noFields(n.id, t.name, t.evidence[0])
+        }
+      }
+    }
+  }
+
+  private runs(file: string) {
+    return [...Object.keys(this.facts.get(file)!.decls), MODULE].some((d) =>
+      this.reached.has(`${file}\0${d}`)
+    )
+  }
+
+  private known(spec: string) {
+    return (
+      isHelper(spec) ||
+      !!serviceForPackage(spec) ||
+      hasClient(spec) ||
+      !!PEERS[spec] ||
+      FRAMEWORKS.some(([re]) => re.test(packageOf(spec)))
+    )
+  }
+
+  /**
+   * Files that running code or a script mentions by name, and all they lead
+   * to. Whether they run cannot be told, so nothing in them is "not used".
+   */
+  private mentionedFiles(): Set<string> {
+    const words = new Set<string>()
+    for (const m of this.packages) {
+      for (const script of Object.values(m.scripts)) {
+        for (const w of script.split(/[\s"'=]+/)) if (namesFile(w)) words.add(w)
+      }
+    }
+    for (const [p, f] of this.facts) {
+      if (!this.runs(p)) continue
+      const imported = new Set(f.specs.map((s) => s.spec))
+      for (const w of f.mentions) if (!imported.has(w)) words.add(w)
+    }
+    const stem = (p: string) => p.replace(/\.[cm]?[jt]sx?$/, "")
+    const ends = new Set(
+      [...words].map((w) => stem(w.replace(/^(\.{0,2}\/)+/, "")))
+    )
+    const started = new Set(
+      this.units.filter((u) => u.kind === "app").flatMap((u) => this.entries(u))
+    )
+    const found = [...this.facts.keys()].filter((p) => {
+      if (started.has(p)) return false
+      const parts = stem(p)
+        .replace(/\/index$/, "")
+        .split("/")
+      return parts.some((_, i) => ends.has(parts.slice(i).join("/")))
+    })
+    const next = new Map<string, string[]>()
+    for (const e of this.edges.values()) {
+      if (e.kind !== "code") continue
+      next.set(e.from, [...(next.get(e.from) ?? []), e.to])
+    }
+    const ids = new Set(found.map((p) => `file:${p}`))
+    for (const id of ids) for (const to of next.get(id) ?? []) ids.add(to)
+    return ids
+  }
+
+  /**
+   * "Not used" is a claim about everything that runs, so it has to be earned:
+   * every file read, every import placed, and nothing that names its file.
+   */
   private markUnused() {
     const used = new Set(
       [...this.edges.values()].filter((e) => e.kind === "uses").map((e) => e.to)
     )
+    const closed =
+      this.units.some((u) => u.kind === "app") && !this.gaps.leavesDoubt()
+    const aside = closed ? this.mentionedFiles() : new Set<string>()
     for (const n of this.nodes.values()) {
       if ((n.kind === "service" || n.kind === "database") && !used.has(n.id)) {
-        n.unused = true
+        if (closed && !aside.has(n.id)) n.unused = true
+        else n.unclear = true
       }
     }
   }

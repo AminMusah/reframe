@@ -4,6 +4,7 @@ import { readFile, readdir, stat } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
+import type { Unread } from "./gaps"
 import { isRelevant, scan, type Cache } from "./scan"
 import type { ArchMap } from "./types"
 
@@ -21,14 +22,22 @@ export class Project {
 
   /** Re-read what changed on disk and work the map out again. */
   async scan(): Promise<ArchMap> {
-    const paths = (await this.list()).filter(isRelevant)
+    const listed = await this.list()
+    const paths = listed.filter(isRelevant)
+    const unread: Unread[] = listed
+      .filter((p) => !isRelevant(p))
+      .map((path) => ({ path, why: "not-wanted" }))
     const files = new Map<string, string>()
     const next = new Map<string, { stamp: string; text: string }>()
     await inBatches(paths, 64, async (p) => {
       try {
         const full = join(this.root, p)
         const s = await stat(full)
-        if (!s.isFile() || s.size > 1_000_000) return
+        if (!s.isFile()) return
+        if (s.size > 1_000_000) {
+          unread.push({ path: p, why: "too-large" })
+          return
+        }
         const stamp = `${s.mtimeMs}:${s.size}`
         const old = this.seen.get(p)
         const text =
@@ -41,7 +50,7 @@ export class Project {
     // Disk order is arbitrary; the map must not be.
     for (const p of [...next.keys()].sort()) files.set(p, next.get(p)!.text)
     this.seen = next
-    return scan(files, this.name, this.cache)
+    return scan(files, this.name, this.cache, unread)
   }
 
   /** Git knows what belongs to the project, uncommitted files included. */

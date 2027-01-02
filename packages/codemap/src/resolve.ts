@@ -1,4 +1,5 @@
 import ts from "typescript"
+import { isBuiltin } from "node:module"
 import { posix } from "node:path"
 
 import type { FileFacts } from "./extract"
@@ -10,6 +11,8 @@ export type Manifest = {
   dir: string
   name: string
   deps: Set<string>
+  /** `deps`, and what it expects or can do without. */
+  named: Set<string>
   scripts: Record<string, string>
   main: string[]
   bin: string[]
@@ -49,13 +52,18 @@ export function manifests(files: Files): Manifest[] {
           ? { ".": targets(exp) }
           : {}
     const pnpm = files.get(posix.join(dir, "pnpm-workspace.yaml"))
+    const named = (...keys: string[]) =>
+      new Set(keys.flatMap((k) => Object.keys((p[k] as object) ?? {})))
     out.push({
       dir,
       name: typeof p.name === "string" ? p.name : posix.basename(dir),
-      deps: new Set([
-        ...Object.keys((p.dependencies as object) ?? {}),
-        ...Object.keys((p.devDependencies as object) ?? {}),
-      ]),
+      deps: named("dependencies", "devDependencies"),
+      named: named(
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies"
+      ),
       scripts: (p.scripts as Record<string, string>) ?? {},
       main: [p.module, p.main].filter(
         (x): x is string => typeof x === "string"
@@ -97,7 +105,13 @@ export function toSource(files: Files, path: string): string | null {
   return null
 }
 
-type Paths = { base: string; paths: Record<string, string[]> }
+type Paths = {
+  /** `baseUrl`, if a config says it: every folder in it can be imported. */
+  root?: string
+  /** What the targets in `paths` are relative to. */
+  base: string
+  paths: Record<string, string[]>
+}
 
 export class Resolver {
   private configs = new Map<string, Paths | null>()
@@ -116,9 +130,44 @@ export class Resolver {
     return hit
   }
 
+  /** A file that is not part of the map must not be an answer either. */
+  keepOnly(kept: (path: string) => boolean) {
+    for (const [k, v] of this.cache) if (v && !kept(v)) this.cache.delete(k)
+    this.kept = kept
+  }
+  private kept: (path: string) => boolean = () => true
+
   private find(spec: string, dir: string): string | null {
+    const hit = this.search(spec.replace(/\?.*$/, ""), dir)
+    return hit && this.kept(hit) ? hit : null
+  }
+
+  /** Where in the project a path would be, whether or not it is code. */
+  places(spec: string, from: string): string[] {
+    const dir = posix.dirname(from)
+    if (spec.startsWith(".")) return [posix.join(dir, spec)]
+    const cfg = this.config(dir)
+    if (!cfg) return []
+    const out = cfg.root === undefined ? [] : [posix.join(cfg.root, spec)]
+    for (const [pattern, to] of Object.entries(cfg.paths)) {
+      const [pre, post = ""] = pattern.split("*")
+      if (!pattern.includes("*") || !spec.startsWith(pre)) continue
+      const mid = spec.slice(pre.length, spec.length - post.length)
+      out.push(...to.map((t) => posix.join(cfg.base, t.replace("*", mid))))
+    }
+    return out
+  }
+
+  private search(spec: string, dir: string): string | null {
     if (spec.startsWith(".")) {
-      return toSource(this.files, posix.join(dir, spec))
+      const at = posix.join(dir, spec)
+      const own = json(this.files.get(posix.join(at, "package.json")))?.main
+      return (
+        toSource(this.files, at) ??
+        (typeof own === "string"
+          ? toSource(this.files, posix.join(at, own))
+          : null)
+      )
     }
     const cfg = this.config(dir)
     for (const [pattern, to] of Object.entries(cfg?.paths ?? {})) {
@@ -138,6 +187,11 @@ export class Resolver {
         if (hit) return hit
       }
     }
+    if (isBuiltin(spec)) return null
+    const under =
+      cfg?.root !== undefined &&
+      toSource(this.files, posix.join(cfg.root, spec))
+    if (under) return under
     for (const p of this.packages) {
       if (spec !== p.name && !spec.startsWith(`${p.name}/`)) continue
       const sub = spec === p.name ? "." : `.${spec.slice(p.name.length)}`
@@ -174,7 +228,7 @@ export class Resolver {
       .map((f) => posix.join(dir, f))
       .find((f) => this.files.has(f))
     const found = own
-      ? this.readConfig(own, 0)
+      ? this.readConfig(own)
       : dir === "." || dir === ""
         ? null
         : this.config(posix.dirname(dir))
@@ -182,26 +236,29 @@ export class Resolver {
     return found
   }
 
-  private readConfig(path: string, depth: number): Paths | null {
-    const c = json(this.files.get(path))
-    if (!c || depth > 8) return null
-    const dir = posix.dirname(path)
-    const o = (c.compilerOptions ?? {}) as {
-      baseUrl?: string
-      paths?: Record<string, string[]>
+  /** Each setting is inherited on its own: the nearest file that has it wins. */
+  private readConfig(path: string): Paths {
+    let root: string | undefined
+    let paths: { in: string; to: Record<string, string[]> } | undefined
+    const queue = [path]
+    for (const p of queue) {
+      const c = json(this.files.get(p))
+      if (!c || queue.length > 20) continue
+      const dir = posix.dirname(p)
+      const o = (c.compilerOptions ?? {}) as {
+        baseUrl?: string
+        paths?: Record<string, string[]>
+      }
+      if (o.baseUrl) root ??= posix.join(dir, o.baseUrl)
+      if (o.paths) paths ??= { in: dir, to: o.paths }
+      // Of several parents, the last one wins.
+      for (const e of [c.extends].flat().reverse()) {
+        if (typeof e !== "string" || !e.startsWith(".")) continue
+        const at = posix.join(dir, e)
+        queue.push(this.files.has(at) ? at : `${at}.json`)
+      }
     }
-    if (o.paths)
-      return { base: posix.join(dir, o.baseUrl ?? "."), paths: o.paths }
-    for (const e of [c.extends].flat()) {
-      if (typeof e !== "string" || !e.startsWith(".")) continue
-      const p = posix.join(dir, e)
-      const hit = this.readConfig(
-        this.files.has(p) ? p : `${p}.json`,
-        depth + 1
-      )
-      if (hit) return hit
-    }
-    return null
+    return { root, base: root ?? paths?.in ?? ".", paths: paths?.to ?? {} }
   }
 }
 
@@ -246,6 +303,33 @@ export function definition(
   }
   // `const Order = require("./order")`: `Order.find` is a member of the whole.
   return f.whole ? local_(facts, resolver, f, f.whole, seen) : []
+}
+
+/**
+ * Whether a file has anything by this name. "outside" when it passes on a
+ * library's export, where the name cannot be checked.
+ */
+export function offers(
+  facts: ReadonlyMap<string, FileFacts>,
+  resolver: Resolver,
+  file: string,
+  name: string,
+  seen = new Set<string>()
+): "yes" | "outside" | "no" {
+  const f = facts.get(file)
+  if (!f || seen.has(file)) return "no"
+  seen.add(file)
+  if (name === "*" || f.whole || Object.hasOwn(f.exports, name)) return "yes"
+  let out: "outside" | "no" = "no"
+  for (const r of f.reexports) {
+    if (r.as === name) return "yes"
+    if (r.as !== "*") continue
+    const t = resolver.resolve(r.spec, file)
+    const there = t ? offers(facts, resolver, t, name, seen) : "outside"
+    if (there === "yes") return "yes"
+    if (there === "outside") out = "outside"
+  }
+  return out
 }
 
 function local_(
