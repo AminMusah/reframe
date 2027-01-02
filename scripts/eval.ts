@@ -12,6 +12,17 @@
  *
  * Text-only: the interviewer gets the graph but no PNG (Node cannot render
  * Excalidraw). Needs ANTHROPIC_API_KEY in the env or .env.local.
+ *
+ * Needed questions asked, of 16, and turns over all four fixtures, mean of 3
+ * (September 2026). Compare a new prompt with the numbers of the same model:
+ *   Sonnet 5        first prompt                             15     33.7 turns
+ *   Sonnet 5        1. stop when an engineer could build it  14.3   23.3
+ *   GPT-5.6 Terra   1. the same prompt                       11.7   27.7
+ *   GPT-5.6 Terra   2. always settle the scope: rejected     12.3   29.3
+ *   GPT-5.6 Terra   3. what is drawn first, then the scope   12.7   29.0
+ *   GPT-5.6 Terra   4. edits only when asked for             13.3   30.0
+ * 3 and 4 were never measured on Sonnet 5, and the rule of 4 has since been
+ * loosened: an answer that changes what the drawing states also changes it.
  */
 import { APICallError, generateText, Output, RetryError } from "ai"
 import fs from "node:fs"

@@ -7,6 +7,15 @@ export const PROVIDER_LABEL: Record<Provider, string> = {
   openrouter: "OpenRouter",
 }
 
+/**
+ * Every model here must accept pictures: the interviewer looks at the drawing.
+ * Groq is missing because it had no such model in September 2026, and from text
+ * alone its interviewer asked 2 of 4 needed questions where Sonnet 5 asked 4.
+ *
+ * Before adding one, run `pnpm eval --reps 3`: at least 13 of the 16 needed
+ * questions, and no fixture over its limit of turns. So far only Sonnet 5 has
+ * shown that.
+ */
 export const MODELS = [
   {
     id: "claude-fable-5-1",

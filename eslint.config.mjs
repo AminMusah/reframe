@@ -33,11 +33,11 @@ const eslintConfig = defineConfig([
   {
     files: [
       "app/**/*.{ts,tsx}",
-      "components/**/*.tsx",
-      "hooks/**/*.ts",
-      "lib/**/*.ts",
+      "components/**/*.{ts,tsx}",
+      "hooks/**/*.{ts,tsx}",
+      "lib/**/*.{ts,tsx}",
     ],
-    ignores: ["hooks/use-navigation.ts", "lib/leave.ts"],
+    ignores: ["hooks/use-navigation.ts", "lib/leave.ts", "**/*.test.ts"],
     rules: {
       "no-restricted-imports": [
         "error",
@@ -50,6 +50,13 @@ const eslintConfig = defineConfig([
                 'Going to another page has one owner: useNavigation() in hooks/use-navigation.ts. On the static export a plain replace("/") leaves the page blank. Add a way to go there in lib/navigation.ts.',
             },
             answerFormats.imports,
+          ],
+          patterns: [
+            {
+              regex: "packages/codemap/src(?!/(view|protocol|types)$)",
+              message:
+                "This brings the TypeScript compiler into the browser. The app reads the map through packages/codemap/src/view, protocol and types; move what you need there.",
+            },
           ],
         },
       ],

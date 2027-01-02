@@ -11,7 +11,7 @@ import {
 } from "@/lib/llm/models"
 
 // BYOK: the key lives in localStorage only and is sent per request to the
-// Convex action, which never stores it (see DESIGN.md).
+// Convex action, which never stores it.
 const KEY = "reframe:anthropic-key"
 const MODEL = "reframe:model"
 
