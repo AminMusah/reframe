@@ -123,7 +123,7 @@ export const eloquent: Library = {
         f.endsWith(".php") && /(^|\/)migrations\//i.test(f)
       // `schema:dump` writes down where the older migrations led.
       const dumps = all.filter((f) =>
-        /(^|\/)database\/schema\/.*\.sql$/.test(f)
+        /(^|\/)database\/schema\/.*\.(sql|dump)$/.test(f)
       )
       const own = byNumber(all.filter(php))
       return own.length ? [...dumps, ...own] : []

@@ -25,6 +25,8 @@ export type Ecosystem = {
   clients: [RegExp, Engine][]
   /** Imported module → the package in catalog.ts for the same service. */
   services: [RegExp, string][]
+  /** Namespaces that the settings open in every file. */
+  opens?: (path: string, text: string) => string[]
   /** Libraries that define tables in a way nothing here reads yet. */
   stores: [RegExp, string][]
   /**
@@ -235,6 +237,10 @@ const DOTNET: Ecosystem = {
         )
       : [],
   code: /\.cs$/,
+  opens: (path, text) =>
+    /\.(cs|vb)proj$|\.props$/.test(path)
+      ? all(text, /<Using\s+Include="([^"]+)"(?![^>]*\b(?:Alias|Static)=)/g)
+      : [],
   packages: (path, text) =>
     /\.csproj$/.test(path)
       ? [

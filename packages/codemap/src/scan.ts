@@ -54,6 +54,7 @@ import {
   type FileFacts,
   type Import,
   startsLocally,
+  TABLE_SQL,
 } from "./syntax/facts"
 import {
   ecosystemOf,
@@ -125,13 +126,18 @@ export const isSource = (p: string) =>
   !SMALL.test(p) &&
   !DTS.test(p)
 
+/** Laravel's `schema:dump` ends in .dump. Any other dump may hold data. */
+export const isSql = (p: string) =>
+  /\.sql$|(^|\/)database\/schema\/[^/]+-schema\.dump$/.test(p)
+
 /** Everything worth reading, and the only things ever read. Never `.env`. */
 export const isRelevant = (p: string) =>
   isSource(p) ||
+  (!skipped(p) && !DOTFILE.test(p) && isSql(p)) ||
   (!skipped(p) && !DOTFILE.test(p) && isPackageList(p)) ||
   (!skipped(p) &&
     !DOTFILE.test(p) &&
-    /(^|\/)(package\.json|[tj]sconfig[^/]*\.json|convex\.json|vercel\.json|pnpm-workspace\.yaml|fly\.toml|wrangler\.(toml|jsonc?)|(docker-)?compose[^/]*\.ya?ml|Dockerfile[^/]*|[^/]+\.Dockerfile|Procfile|Makefile|justfile|index\.html|(render|app|serverless|cloudbuild|docker-stack)\.ya?ml|(netlify|railway|nixpacks)\.toml|(ecosystem|app|railway|nodemon)[^/]*\.json)$|\.(sql|prisma|sh|service)$/.test(
+    /(^|\/)(package\.json|[tj]sconfig[^/]*\.json|convex\.json|vercel\.json|pnpm-workspace\.yaml|fly\.toml|wrangler\.(toml|jsonc?)|(docker-)?compose[^/]*\.ya?ml|Dockerfile[^/]*|[^/]+\.Dockerfile|Procfile|Makefile|justfile|index\.html|(render|app|serverless|cloudbuild|docker-stack)\.ya?ml|(netlify|railway|nixpacks)\.toml|Directory\.Build\.props|(ecosystem|app|railway|nodemon)[^/]*\.json)$|\.(prisma|sh|service)$/.test(
       p
     )) ||
   // What it starts is used, though not by the program itself.
@@ -257,8 +263,17 @@ class Assembly {
     this.packages = manifests(files)
     this.resolver = new Resolver(files, this.packages)
     this.dropToolSettings()
-    this.link = new Linker(facts, this.resolver, (m) =>
-      libraries.some((l) => l.modules.test(m))
+    const opened = new Map(
+      ECOSYSTEMS.flatMap((e) => {
+        const all = [...files].flatMap(([p, t]) => e.opens?.(p, t) ?? [])
+        return all.length ? [["cs", all] as const] : []
+      })
+    )
+    this.link = new Linker(
+      facts,
+      this.resolver,
+      (m) => libraries.some((l) => l.modules.test(m)),
+      opened
     )
   }
 
@@ -1190,7 +1205,7 @@ class Assembly {
     for (const library of this.libraries) {
       const { history } = library
       if (!history) continue
-      const sql = [...this.files.keys()].filter((p) => p.endsWith(".sql"))
+      const sql = [...this.files.keys()].filter(isSql)
       const files = history.files([...this.facts.keys(), ...sql])
       if (!files.length) continue
       const ledger = new Ledger()
@@ -1201,7 +1216,7 @@ class Assembly {
       }
       for (const file of files) {
         this.replayed.add(file)
-        if (file.endsWith(".sql")) {
+        if (isSql(file)) {
           replay([{ file, text: this.files.get(file)! }], ledger)
           continue
         }
@@ -1385,7 +1400,7 @@ class Assembly {
     const files = [...this.files]
       .filter(
         ([p]) =>
-          p.endsWith(".sql") &&
+          isSql(p) &&
           !this.replayed.has(p) &&
           !/(^|[./_-])(down|rollback|seeds?)([./_-]|$)/i.test(p)
       )
@@ -1407,7 +1422,10 @@ class Assembly {
                 (s, i) =>
                   !undoes(s) &&
                   (MIGRATION.test(file) ||
-                    (/\bcreate\s+table\b/i.test(s.text) &&
+                    (TABLE_SQL.test(s.text) &&
+                      /\bcreate\b/i.test(s.text) &&
+                      // For a moment, or an index to search in.
+                      !/\bcreate\s+(virtual|temp(orary)?)\b/i.test(s.text) &&
                       !goneAgain(s, d.sql.slice(i + 1))))
               )
               .map((s) => ({ file, text: s.text, line: s.line }))
@@ -1424,9 +1442,16 @@ class Assembly {
           : []
       )
     )
+    // Scripts for two databases spell one table as `OrderLines` and `order_lines`.
+    const spelled = new Set<string>()
+    const again = (name: string) => {
+      const bare = name.replaceAll("_", "").toLowerCase()
+      return spelled.has(bare) || !spelled.add(bare)
+    }
     const tables = [...ledger.tables.values()].filter(
       // SQLite keeps `sqlite_…` for itself.
-      (t) => !known.has(alike(t.name)) && !/^sqlite_/i.test(t.name)
+      (t) =>
+        !known.has(alike(t.name)) && !/^sqlite_/i.test(t.name) && !again(t.name)
     )
     const [first] = [...tables, ...ledger.lost]
     if (!first) return

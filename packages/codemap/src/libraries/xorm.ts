@@ -64,6 +64,22 @@ function isTable(shape: Shape, file: string, link: Linker): boolean {
   )
 }
 
+/** `Sync(new(Order))`. Where nearly all are handed over, the rest may be no table. */
+const isHanded = (shape: Shape, link: Linker) =>
+  link.made().has(shape) ||
+  !link.about("xorm handed", () => {
+    const all = link
+      .classes()
+      .filter(
+        ({ shape, file }) =>
+          tagsOf(shape, link, file).length &&
+          !/(^|\/)migrations?\//i.test(file) &&
+          isTable(shape, file, link)
+      )
+    const handed = all.filter((x) => link.made().has(x.shape)).length
+    return all.length > 9 && handed * 5 >= all.length * 4
+  })
+
 /** Here every table says its name, so one that does not may be no table. */
 const allNamed = (link: Linker) =>
   link.about("xorm names", () => {
@@ -92,7 +108,7 @@ export const xorm: Library = {
       // An older form of a table, kept for one step of its history.
       if (/(^|\/)migrations?\//i.test(file)) return []
       if (!isTable(shape, file, link)) return []
-      if (!named(shape) && allNamed(link))
+      if (!named(shape) && (allNamed(link) || !isHanded(shape, link)))
         return [{ unreadable: `the name of the table of ${shape.name}` }]
       const fieldsOf = (
         s: Shape,

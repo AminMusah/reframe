@@ -95,6 +95,8 @@ function configured(link: Linker) {
   /** Fields that are not stored, or stored as a value and not as a relation. */
   const without = new Map<Shape, Set<string>>()
   const values = new Map<Shape, Set<string>>()
+  /** Lists that are said to go both ways: `HasMany(…).WithMany(…)`. */
+  const both = new Map<Shape, Set<string>>()
   const note = (to: Map<Shape, Set<string>>, on: Shape, name: string | null) =>
     name && to.set(on, (to.get(on) ?? new Set()).add(name))
   /** Classes below another entity that still get a table of their own. */
@@ -196,11 +198,6 @@ function configured(link: Linker) {
     if (at < 0) continue
     const type = steps[at].call.types![0]
     const whole = classOf(type)
-    if (!whole) {
-      const name = method === "ToTable" && link.text(call.args[0], file)
-      if (name) outside.set(link.word(type, file), name)
-      continue
-    }
     if (steps[at].name === "UsingEntity") {
       const outer = steps.findIndex(
         (s, i) => i > at && s.call.types?.[0] && !WITHIN.test(s.name)
@@ -209,7 +206,15 @@ function configured(link: Linker) {
       const between = steps.slice(at, outer < 0 ? undefined : outer)
       const list = between.find((s) => s.name === "HasMany")
       const via = field(list?.call.args[0], file, link)
-      if (of && via) joins.push({ name: null, of, via })
+      // With a class of its own it is a table already; otherwise it has a name.
+      const name = whole ? null : link.text(steps[at].call.args[0], file)
+      if (of && via && (whole || name)) joins.push({ name, of, via })
+      if (!whole) continue
+    }
+    if (!whole) {
+      const name = method === "ToTable" && link.text(call.args[0], file)
+      if (name) outside.set(link.word(type, file), name)
+      continue
     }
     const inner = steps.slice(0, at)
     const ownedAt = inner.findLastIndex((s) => /^(Owns|Complex)/.test(s.name))
@@ -243,6 +248,10 @@ function configured(link: Linker) {
         const of = /^(Owns|Complex)/.test(s.name) ? whole : on
         note(values, of.shape, field(s.call.args[0], file, link))
       }
+    }
+    if (method === "WithMany") {
+      const list = inner.find((s) => s.name === "HasMany")
+      note(both, whole.shape, field(list?.call.args[0], file, link))
     }
     const join = inner.findIndex((s) => s.name === "UsingEntity")
     const given = link.text(call.args[0], file)
@@ -302,6 +311,7 @@ function configured(link: Linker) {
     ignored,
     without,
     values,
+    both,
     split,
     outside,
     joins,
@@ -410,7 +420,13 @@ export const efcore: Library = {
       const membersOf = (x: Found) =>
         link
           .members(x.shape, x.file)
-          .members.filter((m) => !told.without.get(x.shape)?.has(m.name))
+          .members.filter(
+            (m) =>
+              !told.without.get(x.shape)?.has(m.name) &&
+              !link
+                .marks(m.marks, m.file)
+                .some((k) => /^NotMapped/.test(last(k.origin)))
+          )
       const hasKey = (x: Found) =>
         link
           .members(x.shape, x.file)
@@ -471,8 +487,6 @@ export const efcore: Library = {
         const lists: { name: string; to: Shape }[] = []
         many.set(shape, lists)
         const fields = own.flatMap((m) => {
-          const marks = link.marks(m.marks, m.file).map((k) => last(k.origin))
-          if (marks.some((k) => /^NotMapped/.test(k))) return []
           const to = leads(x, m)
           if (to && (sets.has(to.shape) || told.isListed(to.shape))) {
             if (isMany(m.type)) lists.push({ name: m.name, to: to.shape })
@@ -509,7 +523,7 @@ export const efcore: Library = {
         const other = many.get(of.shape)?.find((x) => x.name === via)?.to
         if (!other) continue
         done.add([of.shape.name, other.name].sort().join("\0"))
-        if (!name) continue
+        if (!name || claims.some((c) => c.joins && c.name === name)) continue
         const refs = point(of.shape, other, [of.shape.name, other.name])
         const fields = refs.map((r) => ({ name: r.field, type: "" }))
         claims.push({ name, fields, refs, joins: true })
@@ -529,7 +543,10 @@ export const efcore: Library = {
                 c.refs.some((r) => "made" in r.to && r.to.made === b)
             )
           )
-          if (back.length !== 1 || single || one === to) continue
+          const said =
+            told.both.get(one)?.has(name) ||
+            back.some((x) => told.both.get(to)?.has(x.name))
+          if (back.length !== 1 || (single && !said) || one === to) continue
           if (lists.filter((x) => x.to === to).length > 1) continue
           if (done.has(pair.join("\0"))) continue
           done.add(pair.join("\0"))

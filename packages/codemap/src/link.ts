@@ -60,9 +60,11 @@ export class Linker {
     files: ReadonlyMap<string, FileFacts>,
     private resolver: Resolver,
     /** Of several places a name can be from, one that a library claims. */
-    private claimed: (module: string) => boolean = () => false
+    private claimed: (module: string) => boolean = () => false,
+    /** Language → namespaces that the project's settings open everywhere. */
+    opened: ReadonlyMap<string, string[]> = new Map()
   ) {
-    const { all, spaces, forAll } = withSpaces(files)
+    const { all, spaces, forAll } = withSpaces(files, opened)
     this.facts = all
     this.forAll = forAll
     resolver.addSpaces(spaces)
@@ -251,6 +253,11 @@ export class Linker {
   private loaded(call: Call, file: string): Value | null {
     const spec = call.args[0]
     if (spec?.is !== "text") return null
+    const { callee } = call
+    if (callee.is === "name" && callee.name === "config" && !callee.local)
+      return this.once("loaded", call, null, () =>
+        this.setting(spec.text, file)
+      )
     const by = this.origin(call.callee, file)
     return by?.path.join() === "createRequire()" &&
       /^(node:)?module$/.test(by.module)
@@ -259,6 +266,24 @@ export class Linker {
           spec: spec.text,
         }))
       : null
+  }
+
+  /** Laravel's `config("shop.tables")`: `tables` of what config/shop.php returns. */
+  private setting(path: string, file: string): Value | null {
+    if (!file.endsWith(".php")) return null
+    const [name, ...keys] = path.split(".")
+    let dir = file
+    while (dir) {
+      dir = dir.slice(0, Math.max(0, dir.lastIndexOf("/")))
+      const at = `${dir && `${dir}/`}config/${name}.php`
+      if (!this.facts.has(at)) continue
+      const whole: Value = { is: "module", spec: at, file: at }
+      return ["return", ...keys].reduce<Value>(
+        (of, key) => ({ is: "member", of, name: key }),
+        whole
+      )
+    }
+    return null
   }
 
   /** The library something comes from, or null when it is the project's own. */
@@ -277,8 +302,17 @@ export class Linker {
       const loaded = this.loaded(value, file)
       if (loaded) return this.origin(loaded, file)
       const o = this.origin(value.callee, file)
-      if (!o) return null
+      if (!o) {
+        // `open()`, a function of the project that gives a library's thing.
+        const [given] = this.values(value, file)
+        return given && given.value !== value
+          ? this.origin(given.value, given.file)
+          : null
+      }
       const last = o.path.at(-1)
+      // `Column = partial(db.Column, nullable=False)` is still that function.
+      if (o.module === "functools" && last === "partial" && value.args[0])
+        return this.origin(value.args[0], file)
       return last === undefined
         ? { ...o, path: ["()"] }
         : { ...o, path: [...o.path.slice(0, -1), `${last}()`] }
@@ -421,6 +455,25 @@ export class Linker {
   /** Something a library works out once about the whole project. */
   about<T>(key: string, work: (link: Linker) => T): T {
     return this.once<T>("about", key, null as T, () => work(this))
+  }
+
+  /** `new(Order)` in Go: what is made somewhere, as an empty one. */
+  made(): ReadonlySet<Shape> {
+    return this.about(
+      "made",
+      () =>
+        new Set(
+          [...this.facts].flatMap(([file, f]) =>
+            Object.values(f.decls).flatMap((d) =>
+              d.calls.flatMap((c) =>
+                c.callee.is === "name" && c.callee.name === "new"
+                  ? (this.classOf(c.args[0], file)?.shape ?? [])
+                  : []
+              )
+            )
+          )
+        )
+    )
   }
 
   /** What one function asks about types: `type.IsSubclassOf(typeof(Entity))`. */
@@ -973,9 +1026,12 @@ function inSpace(space: string, name: string): [string, string] {
  * becomes a file of its own here, which passes on what the real ones have. So
  * everything that follows names through files follows them through packages.
  */
-function withSpaces(files: ReadonlyMap<string, FileFacts>) {
+function withSpaces(
+  files: ReadonlyMap<string, FileFacts>,
+  opened: ReadonlyMap<string, string[]>
+) {
   const spaces = new Map<string, FileFacts>()
-  const forAll = new Map<string, string[]>()
+  const forAll = new Map(opened)
   for (const [path, f] of files) {
     const lang = languageOf(path)
     if (f.opensForAll) {

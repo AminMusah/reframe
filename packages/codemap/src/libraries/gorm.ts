@@ -246,7 +246,7 @@ function isTable(shape: Shape, file: string, link: Linker): boolean {
   if (model || members.some((m) => m.name === "TableName")) return true
   if (tags.some((t) => /primary_?key/i.test(t))) return true
   // Without a key it is a part of other structs.
-  if (!members.some((m) => m.name === "ID")) return false
+  if (!members.some((m) => /^I[Dd]$/.test(m.name))) return false
   // `gorm:"column:total"` alone may also be how an answer is read.
   return (
     tags.some((t) => !/^(-.*|\s*column:[^;]*;?)$/i.test(t)) ||
