@@ -31,6 +31,30 @@ const isTable = ({ path: [first = "", second, ...rest] }: Origin) =>
     : (second === "table" && SCHEMA.test(first)) ||
       (second === "withRLS" && TABLE.test(first)))
 
+/** `(t) => [foreignKey({ columns: [t.a], foreignColumns: [users.id] })]` */
+function foreignKeys(
+  extra: Value | undefined,
+  file: string,
+  link: Linker
+): Ref[] {
+  const given = extra?.is === "function" ? extra.gives : extra
+  return (given ? link.inside(given, file) : []).flatMap(({ value, file }) => {
+    if (value.is !== "call") return []
+    if (link.origin(value.callee, file)?.path.join() !== "foreignKey") return []
+    const list = (key: string) => {
+      const all = link.record(value.args[0], file)?.entries
+      const v = all?.find((e) => e.key === key)?.value
+      return v?.is === "list" ? v.items : []
+    }
+    const [to] = list("foreignColumns")
+    const table = to?.is === "member" && link.madeBy(to.of, file, isTable)
+    if (!table) return []
+    return list("columns").flatMap((c) =>
+      c.is === "member" ? [{ field: c.name, to: { made: table.call } }] : []
+    )
+  })
+}
+
 export const drizzle: Library = {
   name: "Drizzle",
   modules: /^drizzle-orm\/[a-z]+-core$/,
@@ -55,6 +79,7 @@ export const drizzle: Library = {
         }
         return { name: e.key, type: column(e.value, e.file, link) }
       })
+      refs.push(...foreignKeys(call.args[2], file, link))
       return [{ name, fields, partial: !body.whole, refs }]
     },
   },

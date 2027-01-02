@@ -625,6 +625,14 @@ export class Linker {
     const f = this.facts.get(file)
     return f && Object.hasOwn(f.values, name) ? f.values[name] : undefined
   }
+  /** Whether any file imports such a package. */
+  uses(name: string, specs: RegExp): boolean {
+    return this.about(`uses ${name}`, () =>
+      [...this.facts.values()].some((f) =>
+        f.specs.some((s) => specs.test(s.spec))
+      )
+    )
+  }
   files(): string[] {
     return this.about("files", () => [...this.facts.keys()])
   }

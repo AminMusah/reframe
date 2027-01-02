@@ -1093,3 +1093,34 @@ test.each([
 ])("%s as Hibernate and as Doctrine name it", (name, java, doctrine) => {
   expect([snakeJava(name), snakeDoctrine(name)]).toEqual([java, doctrine])
 })
+
+test("Drizzle: references written below the columns", () => {
+  const m = js(
+    'import { pgTable, text, foreignKey } from "drizzle-orm/pg-core"\nimport { drizzle } from "drizzle-orm/node-postgres"\nconst db = drizzle(url)\nconst users = pgTable("users", { id: text() }); const posts = pgTable("posts", { by: text() }, (t) => [foreignKey({ columns: [t.by], foreignColumns: [users.id] })]); const notes = pgTable("notes", { by: text() }, (t) => ({ fk: foreignKey({ columns: [t.by], foreignColumns: [users.id] }) }))',
+    ["drizzle-orm", "pg"]
+  )
+  expect(m.refs).toEqual(["notes → users", "posts → users"])
+})
+
+test.each([
+  [
+    "Spring Boot",
+    "import org.springframework.boot.SpringApplication;",
+    "a_marks",
+  ],
+  ["plain JPA", "", "a_b"],
+])("the join table of a list, in %s", (_, more, join) => {
+  const entity = (name: string, rest: string) =>
+    `package shop;\nimport jakarta.persistence.*;\n@Entity public class ${name} { @Id Long id; ${rest} }`
+  const m = look({
+    "pom.xml":
+      "<project><dependencies><dependency><artifactId>postgresql</artifactId></dependency><dependency><artifactId>spring-boot-starter-data-jpa</artifactId></dependency></dependencies></project>",
+    "src/main/java/shop/A.java": entity(
+      "A",
+      "@ManyToMany java.util.List<B> marks;"
+    ),
+    "src/main/java/shop/B.java": entity("B", ""),
+    "src/main/java/shop/Main.java": `package shop;\n${more}\npublic class Main { public static void main(String[] a) {} }`,
+  })
+  expect(Object.keys(m.tables).sort()).toEqual(["a", join, "b"].sort())
+})

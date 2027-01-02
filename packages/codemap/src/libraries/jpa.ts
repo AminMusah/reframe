@@ -104,6 +104,10 @@ function entities(o: {
       const what = `the name of the table of ${whose.shape.name}`
       return [{ unreadable: what }]
     }
+    // Spring Boot names a join table after the field, JPA after the other class.
+    const byField =
+      o.name === "JPA" &&
+      link.uses("Spring Boot", /^org\.springframework\.boot(\.|$)/)
     const refs: Ref[] = []
     const more: TableClaim[] = []
     /** Tables that hold some of its fields, and which. */
@@ -157,7 +161,7 @@ function entities(o: {
           !there &&
           !column &&
           (single ? o.listed && !given(many, ["mappedBy"], link) : true)
-            ? `${o.naming(shape.name)}_${o.naming(to.shape.name)}`
+            ? `${o.naming(shape.name)}_${o.naming(byField ? m.name : to.shape.name)}`
             : null)
         if (to && single && !join) {
           const field = column ?? there ?? m.name
