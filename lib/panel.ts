@@ -1,5 +1,11 @@
 /** Names shared by the canvas chrome and the interview panel (no Excalidraw import here: the panel is server-rendered). */
 export const PANEL = "reframe"
+/**
+ * Every pop-up of ours carries this class. It is Excalidraw's marker: while an
+ * element with it exists, a click outside its sidebar does not close the
+ * sidebar. On narrow windows a click in the pop-up would close the panel.
+ */
+export const KEEPS_PANEL_OPEN = "Dialog"
 /** Fired by ⌘/Ctrl+Enter: the panel opens and, when idle, starts the interview. */
 export const GENERATE_EVENT = "reframe:generate"
 

@@ -35,6 +35,7 @@ Each rule here has something that fails when it is broken. Add a rule only toget
 | What the interviewer can say, drawing edits included, is defined in `lib/llm/turn.ts` and derived everywhere else | ESLint in `convex/`; types |
 | Unsaved work has one owner, `lib/autosave.ts`; React only subscribes | `lib/autosave.test.ts` |
 | Pages change through `useNavigation()` or `leaveTo()` only | ESLint, `next/navigation` and `location`; `lib/navigation.test.ts` |
+| A file that nothing uses is deleted, not kept for later | `scripts/unused.test.ts` |
 | The scanner reads meaning, not spelling: the same code written another way gives the same map | `packages/codemap/test/spellings.test.ts` |
 | A table the scanner finds today is still found tomorrow, and none are invented | `pnpm corpus`, against `packages/codemap/corpus/scores.json` |
 | The scanner is also asked about tables that we did not list: a project's own tools did, in a file it never sees. A lost table or a crash fails | `EXAMINED` in `pnpm corpus`; `packages/codemap/test/generated.test.ts` proves that the file stays hidden |
