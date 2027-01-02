@@ -31,6 +31,7 @@ export { PANEL }
  */
 const CANVAS_BG = "#ffffff"
 const DRAWINGS = "drawings"
+const LOAD_AGAIN_MS = 3000
 
 export type CanvasProps = {
   projectId: Id<"projects">
@@ -68,10 +69,30 @@ export default function ExcalidrawCanvas({
     [onScene, scene, sceneHash]
   )
 
+  const current = React.useRef(project)
+  const left = React.useRef(false)
+  const [unread, setUnread] = React.useState(false)
+  React.useEffect(() => {
+    current.current = project
+  }, [project])
+  React.useEffect(() => {
+    left.current = false
+    return () => void (left.current = true)
+  }, [])
+
   // Read once on mount; later project updates are our own saves echoing back.
   const initialData = React.useMemo(
     () => async () => {
-      const { data, dirty } = await loadScene(projectId, project, held())
+      const before = held()
+      let loaded = await loadScene(projectId, project, before)
+      while (!loaded && !left.current) {
+        setUnread(true)
+        await new Promise((r) => setTimeout(r, LOAD_AGAIN_MS))
+        loaded = await loadScene(projectId, current.current, before)
+      }
+      if (!loaded) return null
+      setUnread(false)
+      const { data, dirty } = loaded
       prime(data, dirty)
       // Everything floats: Excalidraw's own sidebar (search, library) too.
       return {
@@ -147,6 +168,14 @@ export default function ExcalidrawCanvas({
 
   return (
     <div className="relative h-full w-full">
+      {unread && (
+        <p
+          role="status"
+          className="absolute top-1/2 left-1/2 z-1000 mt-12 -translate-x-1/2 text-center text-sm text-muted-foreground"
+        >
+          This drawing can’t be loaded right now. Trying again…
+        </p>
+      )}
       <AccountAvatar onOpenKey={() => setDialog("key")} />
       <Excalidraw
         initialData={initialData}

@@ -38,6 +38,8 @@ export type AutosaveDeps<Snapshot, Scene> = {
     confirm: (json: string, sceneHash: string) => void
     clear: () => void
   }
+  /** The server has no such drawing (any more), so trying again is no use. */
+  isGone?: (err: unknown) => boolean
   /** Nothing is left to do for a drawing that is no longer open. */
   onSettled?: () => void
 }
@@ -103,7 +105,9 @@ export function createAutosave<Snapshot, Scene>(
   const save = async () => {
     stopTimers()
     // An upload under way looks for newer work itself when it ends.
-    if (!latest || uploading || discarded) return
+    // Until then this browser has it.
+    if (uploading) return persist()
+    if (!latest || discarded) return
     uploading = true
     const snapshot = latest
     const version = deps.version(snapshot)
@@ -135,7 +139,9 @@ export function createAutosave<Snapshot, Scene>(
       set({ status: "error" })
       // Expected now and then (network blip, backend hiccup). Try again: now,
       // or when it is next opened if this browser has a copy until then.
-      if ((open || kept === null) && !discarded) {
+      if (deps.isGone?.(err)) {
+        if (!open) return deps.onSettled?.()
+      } else if ((open || kept === null) && !discarded) {
         console.warn("autosave failed, retrying", err)
         saveIn(MAX_WAIT_MS)
       }

@@ -4,6 +4,7 @@ import { getSceneVersion, serializeAsJSON } from "@excalidraw/excalidraw"
 import type { ExcalidrawElement } from "@excalidraw/excalidraw/element/types"
 import type { AppState, BinaryFiles } from "@excalidraw/excalidraw/types"
 import { useMutation } from "convex/react"
+import { ConvexError } from "convex/values"
 import * as React from "react"
 
 import { api } from "@/convex/_generated/api"
@@ -66,6 +67,8 @@ export function useAutosave(projectId: Id<"projects">) {
             confirmMirror(projectId, json, sceneHash),
           clear: () => clearMirror(projectId),
         },
+        isGone: (err) =>
+          err instanceof ConvexError && err.data?.code === "not_found",
         onSettled: () => openDrawings.release(projectId),
       })
     )

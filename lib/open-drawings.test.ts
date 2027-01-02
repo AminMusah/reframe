@@ -39,13 +39,14 @@ const dirty = (json: string) => ({
   savedAt: 0,
 })
 
-function open(upload: () => Promise<void>) {
+function open(upload: () => Promise<void>, isGone?: (err: unknown) => boolean) {
   const owner = createAutosave<Drawing, Drawing>({
     version: (d) => d.version,
     toJson: (d) => JSON.stringify({ elements: [d] }),
     toScene: (d) => d,
     hash: async (d) => `hash${d.version}`,
     upload,
+    isGone,
     mirror: {
       keep: (json) => writeMirror("a", dirty(json)),
       confirm: (json, hash) => confirmMirror("a", json, hash),
@@ -92,7 +93,7 @@ test("what the owner holds is loaded before any other copy", async () => {
   const held = { json: JSON.stringify({ elements: ["held"] }), dirty: true }
   const project = { sceneUrl: null }
   const loaded = async (h: typeof held | null) =>
-    (await loadScene("a", project, h)).data?.elements
+    (await loadScene("a", project, h))?.data?.elements
   expect(await loaded(held)).toEqual(["held"])
   expect(await loaded(null)).toEqual(["old"])
 })
@@ -153,4 +154,46 @@ test("work that is only in memory is tried again after leaving", async () => {
   await vi.advanceTimersByTimeAsync(MAX_WAIT_MS)
   expect(owner.getState().status).toBe("saved")
   expect(upload).toHaveBeenCalledTimes(2)
+})
+
+const server = (answer: () => Promise<unknown>) => {
+  vi.stubGlobal("fetch", vi.fn(answer))
+  return loadScene("a", { sceneHash: "new", sceneUrl: "https://x" }, null)
+}
+
+test.each<[string, () => Promise<unknown>]>([
+  ["an error", async () => ({ ok: false })],
+  ["no connection", async () => Promise.reject(new Error("offline"))],
+  ["half a file", async () => ({ ok: true, text: async () => '{"elem' })],
+])("a drawing that answers with %s is not an empty one", async (_, answer) => {
+  expect(await server(answer)).toBeNull()
+  // Nor is it the older one that this browser has.
+  writeMirror("a", { ...dirty('{"elements":["old"]}'), dirty: false })
+  expect(await server(answer)).toBeNull()
+})
+
+test("a copy here that is broken does not hide the server's", async () => {
+  writeMirror("a", dirty("{"))
+  const text = async () => '{"elements":["server"]}'
+  const loaded = await server(async () => ({ ok: true, text }))
+  expect(loaded?.data?.elements).toEqual(["server"])
+})
+
+test("a drawing that is gone from the server is not tried again", async () => {
+  const upload = vi.fn(async () => Promise.reject(new Error("gone")))
+  const owner = open(upload, () => true)
+  full()
+  owner.edited({ version: 2 })
+  owner.close()
+  await vi.advanceTimersByTimeAsync(MAX_WAIT_MS * 5)
+  expect(upload).toHaveBeenCalledTimes(1)
+})
+
+test("edits during an upload that hangs are kept here", async () => {
+  const owner = open(() => new Promise(() => {}))
+  owner.edited({ version: 2 })
+  await vi.advanceTimersByTimeAsync(IDLE_MS)
+  owner.edited({ version: 3 })
+  await vi.advanceTimersByTimeAsync(IDLE_MS)
+  expect(readMirror("a")?.json).toContain('"version":3')
 })
