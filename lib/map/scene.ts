@@ -1,6 +1,7 @@
 import type { ExcalidrawElement } from "@excalidraw/excalidraw/element/types"
 
 import { buildArrow } from "@/lib/edits/apply"
+import { router, type End } from "@/lib/edits/route"
 import type { Box, Line, Mark, View } from "@/packages/codemap/src/view"
 
 import { clip, DETAIL_CHARS, sizeOf, TITLE_CHARS, type Placed } from "./layout"
@@ -58,7 +59,21 @@ export function draw(
     rects.set(b.id, made[0])
     out.push(...made)
   }
-  const arrows = view.lines.flatMap((l) => arrow(l, view, at, convert, rects))
+  const ends = new Map(
+    view.boxes.map((b) => {
+      const { w, h } = sizeOf(b)
+      const box = { x: at[b.id][0], y: at[b.id][1], w, h }
+      return [b.id, { id: boxId(b.id), box }]
+    })
+  )
+  const lines = router(
+    [...ends.values()],
+    view.lines.map((l) => ({ from: ends.get(l.from)!, to: ends.get(l.to)! }))
+  )
+  const arrows = view.lines.flatMap((l) => {
+    const [from, to] = [ends.get(l.from)!, ends.get(l.to)!]
+    return arrow(l, from, to, lines, convert, rects)
+  })
   return [...arrows, ...out].map(
     (el) => ({ ...el, index: null }) as ExcalidrawElement
   )
@@ -142,18 +157,16 @@ function shapes(b: Box, [x, y]: [number, number], flash: boolean): Skeleton[] {
 
 function arrow(
   l: Line,
-  view: View,
-  at: Placed,
+  from: End,
+  to: End,
+  lines: ReturnType<typeof router>,
   convert: Convert,
   rects: Map<string, Mutable<ExcalidrawElement>>
 ) {
-  const end = (id: string) => {
-    const { w, h } = sizeOf(view.boxes.find((b) => b.id === id)!)
-    return { id: boxId(id), box: { x: at[id][0], y: at[id][1], w, h } }
-  }
-  const { arrow, created } = buildArrow(convert, end(l.from), end(l.to), {
+  const { arrow, created } = buildArrow(convert, from, to, {
     label: null,
     bidirectional: false,
+    lines,
   })
   if (!arrow) return created
   arrow.id = lineId(l.id)
