@@ -9,7 +9,8 @@ import { useTheme } from "next-themes"
 import * as React from "react"
 
 import type { Id } from "@/convex/_generated/dataModel"
-import { useAutosave, type SaveStatus } from "@/hooks/use-autosave"
+import { useAutosave } from "@/hooks/use-autosave"
+import type { SaveStatus } from "@/lib/autosave"
 import { libraryAdapter } from "@/lib/library-store"
 import type { SerializedScene } from "@/lib/serializer"
 
@@ -21,7 +22,7 @@ import { applyEdit } from "@/lib/edits/apply"
 import { serializeScene } from "@/lib/serializer"
 
 import { Chrome, type ChromeDialog } from "./chrome"
-import { loadScene } from "./load-scene"
+import { keepLoading, loadScene } from "./load-scene"
 
 export { PANEL }
 /**
@@ -56,7 +57,8 @@ export default function ExcalidrawCanvas({
   onApi,
 }: CanvasProps) {
   const { resolvedTheme } = useTheme()
-  const { onChange, status, scene, sceneHash, prime } = useAutosave(projectId)
+  const { onChange, status, scene, sceneHash, prime, held } =
+    useAutosave(projectId)
   const apiRef = React.useRef<ExcalidrawImperativeAPI | null>(null)
   const [dialog, setDialog] = React.useState<ChromeDialog>(null)
 
@@ -66,10 +68,29 @@ export default function ExcalidrawCanvas({
     [onScene, scene, sceneHash]
   )
 
+  const current = React.useRef(project)
+  const left = React.useRef(false)
+  const [unread, setUnread] = React.useState(false)
+  React.useEffect(() => {
+    current.current = project
+  }, [project])
+  React.useEffect(() => {
+    left.current = false
+    return () => void (left.current = true)
+  }, [])
+
   // Read once on mount; later project updates are our own saves echoing back.
   const initialData = React.useMemo(
     () => async () => {
-      const { data, dirty } = await loadScene(projectId, project)
+      const before = held()
+      const loaded = await keepLoading(
+        () => loadScene(projectId, current.current, before),
+        () => left.current,
+        () => setUnread(true)
+      )
+      if (!loaded) return null
+      setUnread(false)
+      const { data, dirty } = loaded
       prime(data, dirty)
       // Everything floats: Excalidraw's own sidebar (search, library) too.
       return {
@@ -145,6 +166,14 @@ export default function ExcalidrawCanvas({
 
   return (
     <div className="relative h-full w-full">
+      {unread && (
+        <p
+          role="status"
+          className="absolute top-1/2 left-1/2 z-1000 mt-12 -translate-x-1/2 text-center text-sm text-muted-foreground"
+        >
+          This drawing can’t be loaded right now. Trying again…
+        </p>
+      )}
       <AccountAvatar onOpenKey={() => setDialog("key")} />
       <Excalidraw
         initialData={initialData}

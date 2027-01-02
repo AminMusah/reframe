@@ -1,5 +1,5 @@
 // loadPng and toHistory are for the "use node" actions (Buffer); deleteFile is for mutations too.
-import type { HistoryEntry } from "../lib/llm/interview"
+import type { HistoryEntry } from "../lib/llm/turn"
 import type { Doc, Id } from "./_generated/dataModel"
 import type { ActionCtx } from "./_generated/server"
 
@@ -10,39 +10,21 @@ export async function loadPng(ctx: ActionCtx, id: Id<"_storage">) {
   return { base64, mediaType: blob.type || "image/png" }
 }
 
-/** Interview turns as the LLM modules expect them (role/kind flattened back out). */
+/** Stored turns as the interviewer said them: without who spoke and what was decided. */
 export function toHistory(turns: Doc<"interviews">["turns"]): HistoryEntry[] {
   return turns.map((t) => {
     if (t.role === "user") return { role: "user", answer: t.answer }
-    if (t.kind === "question") {
-      const { text, options, reason, elementIds } = t
-      return {
-        role: "assistant",
-        turn: {
-          kind: "question",
-          text,
-          options,
-          reason,
-          elementIds,
-          ops: t.ops ?? [],
-          change: t.change ?? null,
-        },
-      }
+    if (t.kind === "done") {
+      const { role, ...turn } = t
+      return { role, turn }
     }
-    if (t.kind === "edit") {
-      return {
-        role: "assistant",
-        turn: { kind: "edit", text: t.text, ops: t.ops },
-      }
-    }
-    if (t.kind === "sketch") {
-      const { text, instruction, mode } = t
-      return {
-        role: "assistant",
-        turn: { kind: "sketch", text, instruction, mode },
-      }
-    }
-    return { role: "assistant", turn: { kind: "done", summary: t.summary } }
+    const { role, applied, ...turn } = t
+    return turn.kind === "question"
+      ? {
+          role,
+          turn: { ...turn, ops: turn.ops ?? [], change: turn.change ?? null },
+        }
+      : { role, turn }
   })
 }
 

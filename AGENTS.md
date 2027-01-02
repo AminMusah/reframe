@@ -30,6 +30,9 @@ Each rule here has something that fails when it is broken. Add a rule only toget
 
 | Rule | Enforced by |
 | --- | --- |
+| What the interviewer can say, drawing edits included, is defined in `lib/llm/turn.ts` and derived everywhere else | ESLint in `convex/`; types |
+| Unsaved work has one owner, `lib/autosave.ts`; React only subscribes | `lib/autosave.test.ts` |
+| Pages change through `useNavigation()` or `leaveTo()` only | ESLint, `next/navigation` and `location`; `lib/navigation.test.ts` |
 | The scanner reads meaning, not spelling: the same code written another way gives the same map | `packages/codemap/test/spellings.test.ts` |
 | A table the scanner finds today is still found tomorrow, and none are invented | `pnpm corpus`, against `packages/codemap/corpus/scores.json` |
 | In the sample projects, one whose tables are missed has at least one gap that says so | `silent` in `pnpm corpus` must be empty; `packages/codemap/src/gaps.ts` is where a miss is reported |

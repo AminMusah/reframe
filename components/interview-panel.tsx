@@ -29,7 +29,13 @@ import { applyEdit } from "@/lib/edits/apply"
 import { describeProblems } from "@/lib/edits/layout"
 import { applySketch, placeSketch } from "@/lib/edits/sketch-apply"
 import { useApiKey, useModel } from "@/lib/llm-settings"
-import { consumeGenerate, GENERATE_EVENT } from "@/lib/panel"
+import { pointAt, type Canvas as HighlightCanvas } from "@/lib/highlight"
+import {
+  consumeGenerate,
+  GENERATE_EVENT,
+  isIdle,
+  startsFresh,
+} from "@/lib/panel"
 import {
   hashScene,
   serializeScene,
@@ -454,8 +460,7 @@ export function InterviewPanel({
   })
   const startIfIdle = () => {
     const { interview, busy, apiKey, nodeCount } = latest.current
-    const idle = !interview || interview.status === "done"
-    if (idle && !busy && apiKey && nodeCount > 0) void reframe()
+    if (isIdle(interview) && !busy && apiKey && nodeCount > 0) void reframe()
   }
   React.useEffect(() => {
     // Pressed while the panel was closed: the chrome opened it, and the
@@ -475,11 +480,8 @@ export function InterviewPanel({
 
   if (interview === undefined) return null
 
-  const idle = !interview || interview.status === "done"
-  // A cleared canvas with a finished interview behind it: the panel starts
-  // over (the old interview and prompt come back with the drawing, and
-  // "Interview again" would carry its answers forward anyway).
-  const cleared = idle && nodeCount === 0
+  const idle = isIdle(interview)
+  const fresh = startsFresh(interview, nodeCount)
   const needsKey = !apiKey || interview?.lastError === "bad_key"
   const editingQuestion =
     editing !== null && interview
@@ -497,7 +499,7 @@ export function InterviewPanel({
   return (
     <div className="flex h-full flex-col">
       <div className="flex-1 space-y-5 overflow-y-auto px-5 py-5">
-        {drawingChanged && !cleared && ignoredHash !== sceneHash && (
+        {drawingChanged && !fresh && ignoredHash !== sceneHash && (
           <Notice tone="warn" className="enter">
             <p className="font-medium">
               The drawing changed since this interview started.
@@ -521,9 +523,9 @@ export function InterviewPanel({
           </Notice>
         )}
 
-        {(!interview || cleared) && <EmptyState nodeCount={nodeCount} />}
+        {fresh && <EmptyState nodeCount={nodeCount} />}
 
-        {interview && !cleared && (
+        {interview && !fresh && (
           <Transcript
             turns={interview.turns}
             editing={editing}
@@ -706,7 +708,7 @@ export function InterviewPanel({
         </div>
       )}
 
-      {(!interview || cleared) && !needsKey && (
+      {fresh && !needsKey && (
         <div className="space-y-2 px-5 py-4">
           <div className="space-y-1.5 pb-1">
             <p className="font-mono text-[11px] tracking-wide text-muted-foreground uppercase">
@@ -1357,8 +1359,6 @@ export async function exportPng(
  * clear the selection when there is nothing to show. Short ids map back to
  * Excalidraw ids through the serializer's idMap.
  */
-let highlightSeq = 0
-
 function useHighlight(
   excalidrawApi: React.RefObject<ExcalidrawImperativeAPI | null>,
   elementIds: string[] | null,
@@ -1368,38 +1368,31 @@ function useHighlight(
   React.useEffect(() => {
     const api = excalidrawApi.current
     if (!api || !idMap) return
-    const seq = ++highlightSeq
     const ids = (key ? key.split(",") : [])
       .map((short) => idMap[short])
       .filter((id): id is string => !!id)
-    const elements = api.getSceneElements().filter((el) => ids.includes(el.id))
-    void import("@excalidraw/excalidraw").then(({ CaptureUpdateAction }) => {
-      api.updateScene({
-        appState: {
-          selectedElementIds: Object.fromEntries(ids.map((id) => [id, true])),
-        },
-        captureUpdate: CaptureUpdateAction.NEVER,
-      })
-    })
-    // Selecting is how we point at things, but it also opens the shape
-    // properties island. Hide that until the author touches the canvas.
     const container = document.querySelector<HTMLElement>(".excalidraw")
-    const release = (e?: Event) => {
-      // Only a touch on the canvas itself counts, not the panel or menus.
-      if (e && !(e.target instanceof HTMLCanvasElement)) return
-      container?.removeAttribute("data-highlighting")
-      container?.removeEventListener("pointerdown", release)
+    const canvas: HighlightCanvas = {
+      select: async (ids) => {
+        const { CaptureUpdateAction } = await import("@excalidraw/excalidraw")
+        api.updateScene({
+          appState: {
+            selectedElementIds: Object.fromEntries(ids.map((id) => [id, true])),
+          },
+          captureUpdate: CaptureUpdateAction.NEVER,
+        })
+      },
+      hideIsland: (hidden) =>
+        container?.toggleAttribute("data-highlighting", hidden),
     }
-    if (ids.length > 0 && container) {
-      container.setAttribute("data-highlighting", "")
-      container.addEventListener("pointerdown", release)
-    } else if (container) {
-      // Nothing to point at: let the island back once the previous
-      // selection has been cleared (that clear is queued ahead of this).
-      void import("@excalidraw/excalidraw").then(() => {
-        if (highlightSeq === seq) container.removeAttribute("data-highlighting")
-      })
+    void pointAt(canvas, ids)
+    // The author touching the canvas itself (not the panel or a menu) takes over.
+    const release = (e: Event) => {
+      if (e.target instanceof HTMLCanvasElement) canvas.hideIsland(false)
     }
+    container?.addEventListener("pointerdown", release)
+
+    const elements = api.getSceneElements().filter((el) => ids.includes(el.id))
     if (elements.length > 0 && !inView(api, elements)) {
       void api.setViewport({
         target: elements,
@@ -1410,27 +1403,7 @@ function useHighlight(
     }
     return () => {
       container?.removeEventListener("pointerdown", release)
-      // The panel closing or the question moving on takes the selection with
-      // it. The island stays hidden until the selection is actually gone —
-      // and stays hidden altogether when the next question has already
-      // taken over — otherwise it flashes in between.
-      const done = () => {
-        if (highlightSeq === seq)
-          container?.removeAttribute("data-highlighting")
-      }
-      if (ids.length > 0) {
-        void import("@excalidraw/excalidraw").then(
-          ({ CaptureUpdateAction }) => {
-            api.updateScene({
-              appState: { selectedElementIds: {} },
-              captureUpdate: CaptureUpdateAction.NEVER,
-            })
-            done()
-          }
-        )
-      } else {
-        done()
-      }
+      if (ids.length > 0) void pointAt(canvas, [])
     }
     // idMap changes with every autosave; only the question should retrigger.
     // eslint-disable-next-line react-hooks/exhaustive-deps

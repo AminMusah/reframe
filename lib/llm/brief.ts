@@ -1,7 +1,7 @@
 import { streamText, type ModelMessage } from "ai"
 
 import { classifyError } from "./errors"
-import type { HistoryEntry } from "./interview"
+import type { HistoryEntry } from "./turn"
 import type { ModelId } from "./models"
 import { languageModel, supportsVision } from "./provider"
 

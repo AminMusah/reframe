@@ -10,15 +10,15 @@ import { InterviewPanel } from "@/components/interview-panel"
 import { Button } from "@/components/ui/button"
 import { api } from "@/convex/_generated/api"
 import type { Id } from "@/convex/_generated/dataModel"
-import type { SaveStatus } from "@/hooks/use-autosave"
-import { useGoHome } from "@/hooks/use-go-home"
+import { useNavigation } from "@/hooks/use-navigation"
+import type { SaveStatus } from "@/lib/autosave"
 import type { SerializedScene } from "@/lib/serializer"
 import { cn } from "@/lib/utils"
 
 export function Workspace() {
   const params = useSearchParams()
   const projectId = params.get("p") as Id<"projects"> | null
-  const goHome = useGoHome()
+  const { goHome } = useNavigation()
 
   // `/` without a project: open the most recent one (creating it if needed).
   React.useEffect(() => {
@@ -39,7 +39,7 @@ export function Workspace() {
  * interview panel all live in Excalidraw's own slots (see canvas/chrome.tsx).
  */
 function Project({ projectId }: { projectId: Id<"projects"> }) {
-  const goHome = useGoHome()
+  const { goHome } = useNavigation()
   const project = useQuery(api.projects.get, { id: projectId })
   const interview = useQuery(api.interviews.latestForProject, { projectId })
   // Deleted, or a link to someone else's drawing: go to the latest one.

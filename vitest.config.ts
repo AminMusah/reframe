@@ -7,6 +7,7 @@ export default defineConfig({
   },
   test: {
     include: [
+      "convex/**/*.test.ts",
       "lib/**/*.test.ts",
       "scripts/**/*.test.ts",
       "packages/**/*.test.ts",
