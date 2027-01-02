@@ -35,9 +35,28 @@ export async function loadScene(
   return { data: mirror ? parse(mirror.json) : null, dirty: false }
 }
 
+const LOAD_AGAIN_MS = 3000
+
+/** Tries until it is there. Null once the drawing was left: nobody may use it. */
+export async function keepLoading<Loaded>(
+  load: () => Promise<Loaded | null>,
+  hasLeft: () => boolean,
+  onWait: () => void
+): Promise<Loaded | null> {
+  while (!hasLeft()) {
+    const loaded = await load()
+    if (hasLeft()) return null
+    if (loaded) return loaded
+    onWait()
+    await new Promise((r) => setTimeout(r, LOAD_AGAIN_MS))
+  }
+  return null
+}
+
 function parse(json: string): ExcalidrawInitialDataState | null {
   try {
     const { elements, appState, files } = JSON.parse(json)
+    if (!Array.isArray(elements)) return null
     // Only restore what should survive a reload; the rest of AppState is session state.
     const { viewBackgroundColor, scrollX, scrollY, zoom } = appState ?? {}
     return {

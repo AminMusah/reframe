@@ -182,14 +182,10 @@ export function createAutosave<Snapshot, Scene>(
 
     /** Call as often as you like: only a new version counts as an edit. */
     edited: (snapshot: Snapshot) => {
+      // Not loaded yet: this would replace a drawing that nobody has seen.
+      if (seenVersion === null) return
       const version = deps.version(snapshot)
       latest = snapshot
-      if (seenVersion === null) {
-        // Never primed: this is where we start from.
-        seenVersion = version
-        set({ scene: deps.toScene(snapshot) })
-        return
-      }
       if (version === seenVersion) return
       seenVersion = version
       schedule()

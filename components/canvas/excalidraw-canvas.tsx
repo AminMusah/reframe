@@ -22,7 +22,7 @@ import { applyEdit } from "@/lib/edits/apply"
 import { serializeScene } from "@/lib/serializer"
 
 import { Chrome, type ChromeDialog } from "./chrome"
-import { loadScene } from "./load-scene"
+import { keepLoading, loadScene } from "./load-scene"
 
 export { PANEL }
 /**
@@ -31,7 +31,6 @@ export { PANEL }
  */
 const CANVAS_BG = "#ffffff"
 const DRAWINGS = "drawings"
-const LOAD_AGAIN_MS = 3000
 
 export type CanvasProps = {
   projectId: Id<"projects">
@@ -84,12 +83,11 @@ export default function ExcalidrawCanvas({
   const initialData = React.useMemo(
     () => async () => {
       const before = held()
-      let loaded = await loadScene(projectId, project, before)
-      while (!loaded && !left.current) {
-        setUnread(true)
-        await new Promise((r) => setTimeout(r, LOAD_AGAIN_MS))
-        loaded = await loadScene(projectId, current.current, before)
-      }
+      const loaded = await keepLoading(
+        () => loadScene(projectId, current.current, before),
+        () => left.current,
+        () => setUnread(true)
+      )
       if (!loaded) return null
       setUnread(false)
       const { data, dirty } = loaded

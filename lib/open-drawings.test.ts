@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest"
 
-import { loadScene } from "@/components/canvas/load-scene"
+import { keepLoading, loadScene } from "@/components/canvas/load-scene"
 
 import { createAutosave, IDLE_MS, MAX_WAIT_MS } from "./autosave"
 import { discardDrawing, openDrawings } from "./open-drawings"
@@ -164,6 +164,7 @@ const server = (answer: () => Promise<unknown>) => {
 test.each<[string, () => Promise<unknown>]>([
   ["an error", async () => ({ ok: false })],
   ["no connection", async () => Promise.reject(new Error("offline"))],
+  ["something else", async () => ({ ok: true, text: async () => "{}" })],
   ["half a file", async () => ({ ok: true, text: async () => '{"elem' })],
 ])("a drawing that answers with %s is not an empty one", async (_, answer) => {
   expect(await server(answer)).toBeNull()
@@ -196,4 +197,51 @@ test("edits during an upload that hangs are kept here", async () => {
   owner.edited({ version: 3 })
   await vi.advanceTimersByTimeAsync(IDLE_MS)
   expect(readMirror("a")?.json).toContain('"version":3')
+})
+
+test("loading goes on until it works, and stops when the drawing is left", async () => {
+  let answer: string | null = null
+  let left = false
+  const load = vi.fn(async () => answer)
+  const start = () =>
+    keepLoading(
+      load,
+      () => left,
+      () => {}
+    )
+  const first = start()
+  await vi.advanceTimersByTimeAsync(7000)
+  expect(load).toHaveBeenCalledTimes(3)
+  answer = "scene"
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(await first).toBe("scene")
+
+  answer = null
+  const second = start()
+  await vi.advanceTimersByTimeAsync(0)
+  left = true
+  answer = "the work of whoever opened it again"
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(await second).toBeNull()
+  expect(load).toHaveBeenCalledTimes(5)
+})
+
+test("nothing is saved for a drawing that has not loaded", async () => {
+  const upload = vi.fn(async () => {})
+  const owner = createAutosave<Drawing, Drawing>({
+    version: (d) => d.version,
+    toJson: (d) => JSON.stringify({ elements: [d] }),
+    toScene: (d) => d,
+    hash: async () => "hash",
+    upload,
+    mirror: { keep: () => true, confirm: () => {}, clear: () => {} },
+  })
+  owner.resume()
+  owner.edited({ version: 5 })
+  owner.edited({ version: 6 })
+  await vi.advanceTimersByTimeAsync(MAX_WAIT_MS)
+  owner.close()
+  await vi.advanceTimersByTimeAsync(MAX_WAIT_MS)
+  expect(upload).not.toHaveBeenCalled()
+  expect(owner.held()).toBeNull()
 })
