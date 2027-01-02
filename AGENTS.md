@@ -37,6 +37,8 @@ Each rule here has something that fails when it is broken. Add a rule only toget
 | Pages change through `useNavigation()` or `leaveTo()` only | ESLint, `next/navigation` and `location`; `lib/navigation.test.ts` |
 | The scanner reads meaning, not spelling: the same code written another way gives the same map | `packages/codemap/test/spellings.test.ts` |
 | A table the scanner finds today is still found tomorrow, and none are invented | `pnpm corpus`, against `packages/codemap/corpus/scores.json` |
+| The scanner is also asked about tables that we did not list: a project's own tools did, in a file it never sees. A lost table or a crash fails | `EXAMINED` in `pnpm corpus`; `packages/codemap/test/generated.test.ts` proves that the file stays hidden |
+| Twice the code is not many times the work, and no scan runs forever or crashes | `packages/codemap/test/growth.test.ts`; add a shape to `growth.shapes.ts` before fixing one |
 | In the sample projects, one whose tables are missed has at least one gap that says so | `silent` in `pnpm corpus` must be empty; `packages/codemap/src/gaps.ts` is where a miss is reported |
 | "Not used" is not said while a file or an import went unread, or while some text names the file it is in | `packages/codemap/test/scan.test.ts`, "what the map does not know" |
 | Only `packages/codemap/src/syntax/` knows how a language is written; everything else sees Values | ESLint, `typescript` import |
