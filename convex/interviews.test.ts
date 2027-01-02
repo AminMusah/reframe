@@ -5,26 +5,27 @@ vi.mock("./auth", () => ({
 }))
 
 import {
-  changeDrawing,
   finish,
   rebase,
+  rejectEdit,
   rewind,
   setPicture,
   submitAnswer,
 } from "./interviews"
 import { memoryConvex } from "./memory.fake"
+import { saveScene } from "./projects"
 
 /** An interview whose last question wants a shop in the drawing "d". */
 let convex: ReturnType<typeof memoryConvex>
 let first: string
 const put = (table: string, _id: string, row: object) =>
   convex.table(table).set(_id, { ...row, ...({ _id } as object) })
-const question = { role: "assistant", kind: "question" }
+const question = { role: "assistant", kind: "question", text: "Done?" }
 const withShop = { ...question, ops: [{}], change: "Added a shop" }
 beforeEach(() => {
   convex = memoryConvex()
   first = convex.store("first")
-  put("projects", "d", { ownerId: "me", sceneFileId: first, sceneHash: "h" })
+  put("projects", "d", { ownerId: "me", name: "Shop", sceneFileId: first })
   const turns = [question, { role: "user", answer: "a shop" }, withShop]
   const more = { sceneHash: "h", graph: "g", turns }
   put("interviews", "i", {
@@ -34,121 +35,127 @@ beforeEach(() => {
     ...more,
   })
 })
-const drawing = () => {
-  const { sceneFileId, sceneHash } = convex.projects.get("d")!
-  return [convex.files.get(sceneFileId!), sceneHash]
-}
+const current = () => convex.projects.get("d")!.sceneFileId as string
+const drawing = () => convex.files.get(current())
 const asked = () =>
   convex.interviews.get("i") as unknown as {
     turns: { applied?: boolean }[]
     sceneHash: string
-    graph: string
     pngFileId?: string
   }
-const change = (content: string, more: object = {}) =>
-  convex.run<boolean>(changeDrawing, {
-    id: "i",
-    turnIndex: 2,
-    made: true,
-    from: first,
+const applied = () => asked().turns[2]?.applied
+const SHOP = { interview: "i", turn: 2, text: "Done?", made: true }
+type Saved = { id: string; name: string }
+const save = (content: string, more: object = {}) =>
+  convex.run<Saved>(saveScene, {
+    id: "d",
     storageId: convex.store(content),
-    sceneHash: `hash of ${content}`,
-    graph: `graph of ${content}`,
+    sceneHash: "",
+    basedOn: [current()],
+    drawn: false,
+    decided: [SHOP],
     ...more,
   })
-const current = () => convex.projects.get("d")!.sceneFileId as string
+
+test("a version says what was decided in it, and the last word counts", async () => {
+  await save("shop")
+  expect([drawing(), applied()]).toEqual(["shop", true])
+  await save("without", { decided: [SHOP, { ...SHOP, made: false }] })
+  expect([drawing(), applied()]).toEqual(["without", false])
+  await save("more", { decided: [] })
+  expect(applied()).toBe(false)
+})
 
 // 01db032: each page made it in its own canvas, and the second save of it
 // became "(other version)" although nobody drew.
-test("of two pages that bring the same change, one gets it", async () => {
-  const taken = await Promise.all([change("shop"), change("shop too")])
-  expect(taken).toEqual([true, false])
-  expect(drawing()).toEqual(["shop", "hash of shop"])
-  expect([...convex.files.values()]).toEqual(["shop"])
+test("a change alone that comes too late is dropped, and nothing says it is there", async () => {
+  await save("newer", { decided: [] })
+  const late = await save("shop", { basedOn: [first] })
+  expect(late).toEqual({ id: "d", name: "Shop" })
+  expect([drawing(), applied()]).toEqual(["newer", undefined])
+  expect([...convex.files.values()]).toEqual(["newer"])
   expect(convex.projects.size).toBe(1)
 })
 
-test("with the drawing go the decision and what the interview is about", async () => {
-  await change("shop")
-  expect(asked()).toMatchObject({
-    sceneHash: "hash of shop",
-    graph: "graph of shop",
-  })
-  expect(asked().turns[2].applied).toBe(true)
-  expect(await change("shop again", { from: current() })).toBe(false)
-  expect(drawing()[0]).toBe("shop")
+test.each([
+  ["a page that says so", { drawn: true }],
+  ["a tab from before pages said so", { drawn: undefined, decided: undefined }],
+])("what was drawn on %s is never dropped", async (_, more) => {
+  await save("newer", { decided: [] })
+  const late = await save("drawn", { basedOn: [first], ...more })
+  expect(late.id).not.toBe("d")
+  expect([...convex.files.values()].sort()).toEqual(["drawn", "newer"])
+  // The change is in the other one.
+  expect(applied()).toBeUndefined()
+  const again = { basedOn: [convex.projects.get(late.id)!.sceneFileId] }
+  expect((await save("drawn more", { ...again, drawn: true })).id).toBe(late.id)
+  expect(applied()).toBeUndefined()
 })
 
-test("one that was made from an older version is not taken, and can come again", async () => {
-  const newer = convex.store("newer")
-  convex.projects.get("d")!.sceneFileId = newer as never
-  convex.files.delete(first)
-  expect(await change("shop")).toBe(false)
-  expect(drawing()[0]).toBe("newer")
-  expect(asked().turns[2].applied).toBeUndefined()
-  expect([...convex.files.values()]).toEqual(["newer"])
-  expect(await change("newer and shop", { from: newer })).toBe(true)
+describe("a change that is not in the drawing when the interview goes on", () => {
+  const goesOn: [string, () => Promise<unknown>][] = [
+    ["an answer", () => convex.run(submitAnswer, { id: "i", answer: "next" })],
+    [
+      "a question asked again",
+      () => {
+        asked().turns.push({ role: "user", answer: "x" } as object)
+        return convex.run(rewind, { id: "i", turnIndex: 3 })
+      },
+    ],
+    ["the end", () => convex.run(finish, { id: "i" })],
+  ]
+  test.each(goesOn)("is left out after %s", async (_, goOn) => {
+    await goOn()
+    expect(applied()).toBe(false)
+  })
+  // 60d3a37: with a slow upload it was lost.
+  test.each(goesOn)(
+    "is in it after %s too, once it arrives",
+    async (_, goOn) => {
+      await goOn()
+      await save("shop")
+      expect([drawing(), applied()]).toEqual(["shop", true])
+    }
+  )
 })
 
-describe("a change that nobody made before the interview went on", () => {
-  test("is not made later, and the interview says so", async () => {
-    await convex.run(submitAnswer, { id: "i", answer: "next" })
-    expect(asked().turns[2].applied).toBe(false)
-    convex.interviews.get("i")!.status = "awaiting_answer"
-    expect(await change("shop")).toBe(false)
-    expect(drawing()[0]).toBe("first")
-  })
-
-  test("nor when its question is asked again", async () => {
-    asked().turns.push({ role: "user", answer: "x" } as object)
-    await convex.run(rewind, { id: "i", turnIndex: 3 })
-    expect(asked().turns).toHaveLength(3)
-    expect(asked().turns[2].applied).toBe(false)
-  })
-
-  test("nor after the interview has ended", async () => {
-    await convex.run(finish, { id: "i" })
-    expect(await change("shop")).toBe(false)
-    expect(drawing()[0]).toBe("first")
-  })
+test("a decision is only for the turn it was about", async () => {
+  await save("one", { decided: [{ ...SHOP, text: "Something else" }] })
+  await save("two", { decided: [{ ...SHOP, turn: 0 }] })
+  await save("three", { decided: [{ ...SHOP, turn: 9 }] })
+  await save("four", { decided: [{ ...SHOP, interview: "gone" }] })
+  expect(asked().turns.map((t) => t.applied)).toEqual(Array(3).fill(undefined))
+  expect(drawing()).toBe("four")
 })
 
-test("an undo takes back what was made, from the version it is in", async () => {
-  const undo = (from: string) => change("without", { made: false, from })
-  expect(await undo(first)).toBe(false)
-  await change("shop")
-  expect(await undo(first)).toBe(false)
-  expect(await undo(current())).toBe(true)
-  expect(drawing()[0]).toBe("without")
-  expect(asked().turns[2].applied).toBe(false)
-  expect(await undo(current())).toBe(false)
+test("nor is one taken for an interview about another drawing", async () => {
+  convex.interviews.get("i")!.projectId = "v" as never
+  await save("shop")
+  expect(applied()).toBeUndefined()
 })
 
-test("a change that a tab from before the release made is not made again", async () => {
-  await convex.run(rebase, {
-    id: "i",
-    sceneHash: "x",
-    graph: "x",
-    turnIndex: 2,
-  })
-  expect(asked().turns[2].applied).toBe(true)
-  expect(await change("shop")).toBe(false)
+test("tabs from before this tell it as they did", async () => {
+  const pin = { id: "i", sceneHash: "x", graph: "x" }
+  await convex.run(rebase, pin)
+  expect(applied()).toBeUndefined()
+  await convex.run(rebase, { ...pin, turnIndex: 2 })
+  expect(applied()).toBe(true)
+  await convex.run(rejectEdit, { id: "i", turnIndex: 2 })
+  expect(applied()).toBe(false)
 })
 
-test("someone else's interview, drawing or file is not touched", async () => {
+test("a file that is someone else's, or not there, is not taken", async () => {
   const theirs = convex.store("theirs")
   put("projects", "v", { ownerId: "them", sceneFileId: theirs })
-  await expect(change("x", { storageId: theirs })).rejects.toMatchObject({
-    data: { code: "file_taken" },
-  })
-  convex.interviews.get("i")!.projectId = "v" as never
-  expect(await change("x", { from: theirs })).toBe(false)
-  convex.interviews.get("i")!.ownerId = "them"
-  await expect(change("x")).rejects.toMatchObject({
-    data: { code: "not_found" },
-  })
+  const refused = (code: string) => ({ data: { code } })
+  await expect(save("x", { storageId: theirs })).rejects.toMatchObject(
+    refused("file_taken")
+  )
+  await expect(save("x", { storageId: "nothing" })).rejects.toMatchObject(
+    refused("file_missing")
+  )
+  expect([drawing(), applied()]).toEqual(["first", undefined])
   expect(convex.files.get(theirs)).toBe("theirs")
-  expect(drawing()[0]).toBe("first")
 })
 
 // 01db032: a picture that came late pinned the interview to another version.

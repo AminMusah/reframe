@@ -1,4 +1,4 @@
-import { clearAllMirrors, clearMirror } from "./scene-store"
+import { forgetAllDrawings, forgetDrawing } from "./scene-store"
 
 /**
  * One owner of unsaved work per drawing, also while a drawing that was just
@@ -47,12 +47,12 @@ export const openDrawings = {
 export function discardDrawing(id: string) {
   owners.get(id)?.discard()
   owners.delete(id)
-  clearMirror(id)
+  forgetDrawing(id)
 }
 
 /** After the account is deleted: the same for every drawing. */
 export function discardAllDrawings() {
   owners.forEach((owner) => owner.discard())
   owners.clear()
-  clearAllMirrors()
+  forgetAllDrawings()
 }

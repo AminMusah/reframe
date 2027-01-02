@@ -1,15 +1,20 @@
 # Interview
 
-A person asks for a prompt, gives their own model key, and answers a few questions about the drawing. The journey goes up to the start; the questions need a key that costs money.
+A person asks for a prompt, gives their own model key, and answers a few questions about the drawing. The interviewer may change the drawing. Journeys that answer use the scripted interviewer, so they need no paid key.
 
 ## Sub-features
 
 - `interview-example` puts an example drawing on an empty canvas.
 - `interview-key` asks for a key and says whose it looks like.
 - `interview-start` can start once there is a key and a drawing.
+- `interview-answers` answers, gets a box, and keeps a redrawn flow.
+- `interview-slow-upload` makes two changes at once while every upload takes 9 s.
+- `interview-draw-after-undo` keeps what is drawn right after `Undo`, which is still offered after the panel was closed.
+- `interview-right-click` starts, follows and changes the drawing after a right click.
+- `open-drawing-with-change` opens a drawing that holds a change, which saves nothing.
 - `interview-open-twice` makes a change to the drawing once when the interview is open on several pages. See [Two devices](./two-devices.md).
 - `interview-two-devices` keeps a half-typed answer when a newer drawing arrives. See [Two devices](./two-devices.md).
-- `interview-answers` asks questions and writes the prompt. *Not driven: needs a paid key. `pnpm eval` tests the questions themselves.*
+- `interview-prompt` writes the prompt at the end. *Not driven: needs a paid key. `pnpm eval` tests the questions of a real model.*
 
 ## How to get to it (user POV)
 
@@ -20,13 +25,19 @@ A person asks for a prompt, gives their own model key, and answers a few questio
 
 Preconditions: the baseline. No real key, here or anywhere near it.
 
-Run `node .claude/skills/verify-reframe/scripts/drive.mjs interview`.
+Run `node .claude/skills/verify-reframe/scripts/drive.mjs interview interview-answers interview-slow-upload interview-draw-after-undo interview-right-click open-drawing-with-change`. It takes about three minutes.
 
 - **Example.** `Load an example drawing` fills the canvas.
 - **Open.** `Generate prompt` opens the panel, which says `Bring your own model`.
 - **Key.** A made-up key that begins with `sk-ant-` gives `Looks like an Anthropic key.`
 - **Save key.** `Start the interview` is there and can be clicked within 4 s.
 - **Privacy.** The key is in no row of `projects` or `interviews`.
+- **Answer.** `Customers` is pressed. `Shop` is in the drawing at once, and the interview goes on by itself after a change without a question.
+- **Redraw.** Two boxes appear with `Keep it`. After that the interview is about the version the server has.
+- **Slow connection.** Both changes are on the canvas within 2 s of their question, and in the end on another device.
+- **Undo.** `Shop` is gone at once. A shape drawn right after it is there on another device.
+- **Right click.** The page starts an interview, follows another device, and makes a change.
+- **Only open it.** The row keeps its file, also when the stored drawing lacks what the canvas fills in (`index`).
 
 ## Gotchas
 

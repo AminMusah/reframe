@@ -1,5 +1,5 @@
 import { deleteFile, requireFree } from "./helpers"
-import { ConvexError, v } from "convex/values"
+import { ConvexError, v, type Infer } from "convex/values"
 
 import { authComponent } from "./auth"
 import type { Doc, Id } from "./_generated/dataModel"
@@ -11,6 +11,7 @@ import {
   type QueryCtx,
 } from "./_generated/server"
 import {
+  type decision,
   doneTurn,
   editTurn,
   errorCode,
@@ -195,7 +196,7 @@ export const finish = mutation({
       status: "done",
       lastError: undefined,
       turns: [
-        ...interview.turns,
+        ...leaveOut(interview.turns),
         {
           role: "assistant",
           kind: "done",
@@ -221,60 +222,6 @@ export const appendAssistantTurn = internalMutation({
   },
 })
 
-/**
- * The interviewer's change to the drawing (`made`), or its undo. Every page
- * that has the interview open may come with one; this takes the first that was
- * made from the version the drawing has now. The new version, the decision and
- * what the interview is about change together, and only after that does the
- * page show it: a page that dies has either done all of it or nothing.
- * False when it was not taken. Then the file is gone.
- */
-export const changeDrawing = mutation({
-  args: {
-    id: v.id("interviews"),
-    turnIndex: v.number(),
-    made: v.boolean(),
-    /** The version it was made from; null is the empty drawing. */
-    from: v.union(v.id("_storage"), v.null()),
-    storageId: v.id("_storage"),
-    sceneHash: v.string(),
-    graph: v.string(),
-  },
-  handler: async (
-    ctx,
-    { id, turnIndex, made, from, storageId, sceneHash, graph }
-  ): Promise<boolean> => {
-    const interview = await ownedInterview(ctx, id)
-    const project = await ctx.db.get(interview.projectId)
-    const turn = interview.turns[turnIndex]
-    const open =
-      project?.ownerId === interview.ownerId &&
-      interview.status === "awaiting_answer" &&
-      hasChange(turn) &&
-      // A change belongs to the question that is open; an undo may come later.
-      (made
-        ? !turn.applied && turnIndex === interview.turns.length - 1
-        : !!turn.applied)
-    if (!project || !open || (project.sceneFileId ?? null) !== from) {
-      await deleteFile(ctx, storageId)
-      return false
-    }
-    await requireFree(ctx, storageId)
-    await ctx.db.patch(project._id, {
-      sceneFileId: storageId,
-      sceneHash,
-      updatedAt: Date.now(),
-    })
-    await ctx.db.patch(id, {
-      sceneHash,
-      graph,
-      turns: markChange(interview.turns, made, turnIndex),
-    })
-    if (from) await deleteFile(ctx, from)
-    return true
-  },
-})
-
 /** A picture of the drawing that the interview is about, unless that moved on. */
 export const setPicture = mutation({
   args: {
@@ -296,7 +243,8 @@ export const setPicture = mutation({
 
 /**
  * Pin the interview to the drawing as it is now: hash, graph and PNG. Tabs from
- * before `changeDrawing` also report a change they made this way, and name it.
+ * before decisions came with the drawing (`saveScene`) also report a change
+ * they made this way, and name it.
  */
 export const rebase = mutation({
   args: {
@@ -322,7 +270,7 @@ export const rebase = mutation({
   },
 })
 
-/** An undo by a tab from before `changeDrawing`, which does both in one step. */
+/** An undo by a tab from before decisions came with the drawing. */
 export const rejectEdit = mutation({
   args: { id: v.id("interviews"), turnIndex: v.optional(v.number()) },
   handler: async (ctx, { id, turnIndex }) => {
@@ -350,12 +298,30 @@ function markChange(turns: Turns, applied: boolean, turnIndex?: number): Turns {
   return [...turns.slice(0, i), { ...t, applied }, ...turns.slice(i + 1)]
 }
 
-/** The interview goes on: a change that no page has made yet is not made later. */
+/**
+ * The interview goes on, and the drawing that the server has is without the
+ * change. So it is left out, until a version comes that has it.
+ */
 const leaveOut = (turns: Turns) => {
   const last = turns[turns.length - 1]
   return hasChange(last) && last.applied === undefined
     ? markChange(turns, false)
     : turns
+}
+
+/** A version of this drawing was taken: what is in it, its interviews say. */
+export async function recordDecisions(
+  ctx: MutationCtx,
+  projectId: Id<"projects">,
+  decided: Infer<typeof decision>[]
+) {
+  for (const { interview: id, turn, text, made } of decided) {
+    const interview = await ctx.db.get(id)
+    const said = interview?.turns[turn]
+    if (interview?.projectId !== projectId) continue
+    if (hasChange(said) && said.text === text)
+      await ctx.db.patch(id, { turns: markChange(interview.turns, made, turn) })
+  }
 }
 
 /** A picture that was sent only to be redrawn. False when it is in use. */

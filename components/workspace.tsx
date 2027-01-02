@@ -6,7 +6,11 @@ import { useSearchParams } from "next/navigation"
 import * as React from "react"
 
 import { Canvas } from "@/components/canvas"
-import { InterviewPanel, type Drawing } from "@/components/interview-panel"
+import {
+  InterviewPanel,
+  type Drawing,
+  type MadeChange,
+} from "@/components/interview-panel"
 import { Button } from "@/components/ui/button"
 import { api } from "@/convex/_generated/api"
 import type { Id } from "@/convex/_generated/dataModel"
@@ -57,16 +61,20 @@ function Project({ projectId }: { projectId: Id<"projects"> }) {
     },
     []
   )
-  // Here and not in the panel, which is there only while it is open.
-  const [replaced, setReplaced] = React.useState(0)
-  const onReplaced = React.useCallback(() => setReplaced((n) => n + 1), [])
-  const drawing = React.useRef<Drawing | null>(null)
+  // Here and not in the panel, which is there only while it is open. Once
+  // another version is on the canvas, what was done here is not in that one.
+  const [change, setChange] = React.useState<MadeChange | null>(null)
+  const onReplaced = React.useCallback(() => setChange(null), [])
+  const [drawing, setDrawing] = React.useState<Drawing | null>(null)
   const onApi = React.useCallback(
-    (api: ExcalidrawImperativeAPI | null, owner: DrawingOwner) => {
-      drawing.current = api && { api, owner }
-    },
+    (api: ExcalidrawImperativeAPI, owner: DrawingOwner) =>
+      setDrawing({ api, owner }),
     []
   )
+  const latestInterview = React.useRef(interview)
+  React.useEffect(() => {
+    latestInterview.current = interview
+  }, [interview])
 
   if (!project) return null
 
@@ -91,7 +99,9 @@ function Project({ projectId }: { projectId: Id<"projects"> }) {
             sceneHash={sceneHash}
             savedHash={project.sceneHash ?? null}
             drawing={drawing}
-            replaced={replaced}
+            change={change}
+            setChange={setChange}
+            latestInterview={latestInterview}
           />
         }
         onStatus={setStatus}

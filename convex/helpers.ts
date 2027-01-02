@@ -76,9 +76,9 @@ export async function deleteFile(
 }
 
 /**
- * A file that a client hands in must be one that nothing uses yet, except what
- * it is for (the same request again). Taking over another's file would let the
- * caller read it.
+ * A file that a client hands in must exist, and be one that nothing uses yet,
+ * except what it is for (the same request again). Taking over another's file
+ * would let the caller read it.
  */
 export async function requireFree(
   ctx: MutationCtx,
@@ -89,5 +89,10 @@ export async function requireFree(
     throw new ConvexError({
       code: "file_taken",
       message: "That file is already in use",
+    })
+  if (!(await ctx.db.system.get("_storage", file)))
+    throw new ConvexError({
+      code: "file_missing",
+      message: "That file does not exist",
     })
 }

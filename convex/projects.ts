@@ -2,6 +2,8 @@ import { deleteFile, requireFree } from "./helpers"
 import { ConvexError, v } from "convex/values"
 
 import { authComponent } from "./auth"
+import { recordDecisions } from "./interviews"
+import { decision } from "./schema"
 import type { Doc, Id } from "./_generated/dataModel"
 import {
   mutation,
@@ -174,6 +176,9 @@ export const generateUploadUrl = mutation({
  * which version is current: a save made from another version than the one it
  * has never replaces that one, and becomes a drawing of its own instead.
  *
+ * What was decided about the interviewer's changes is recorded with the version
+ * it is true for, and only if that is now the drawing's own.
+ *
  * Gives the drawing that has the work now, or null when there is no room for
  * another one: then nothing was saved.
  */
@@ -187,12 +192,26 @@ export const saveScene = mutation({
      */
     basedOn: v.optional(v.array(v.union(v.id("_storage"), v.null()))),
     sceneHash: v.string(),
+    /**
+     * False when nothing in it is by a person's hand. The page that made the
+     * interviewer's change can make that again, in the newer version.
+     */
+    drawn: v.optional(v.boolean()),
+    decided: v.optional(v.array(decision)),
     // A title read off the drawing; adopted only while the project is unnamed.
     suggestedName: v.optional(v.string()),
   },
   handler: async (
     ctx,
-    { id, storageId, basedOn, sceneHash, suggestedName }
+    {
+      id,
+      storageId,
+      basedOn,
+      sceneHash,
+      drawn = true,
+      decided = [],
+      suggestedName,
+    }
   ): Promise<{ id: Id<"projects">; name: string } | null> => {
     const opened = await ownedProject(ctx, id)
     const title = suggestedName?.trim()
@@ -215,6 +234,10 @@ export const saveScene = mutation({
       project = mine.find(
         (p) => p.sceneFileId && includes.includes(p.sceneFileId)
       )
+      if (!project && !drawn) {
+        for (const file of includes) if (file) await deleteFile(ctx, file)
+        return { id, name: opened.name }
+      }
       if (!project && mine.length >= MAX_WITH_RESCUED) {
         // Not an error, which would undo this and leave a file per attempt.
         await deleteFile(ctx, storageId)
@@ -232,6 +255,7 @@ export const saveScene = mutation({
         updatedAt: Date.now(),
         name: saved.name,
       })
+      if (project._id === id) await recordDecisions(ctx, id, decided)
     } else {
       const name = rescuedName(nameFor(opened))
       const rescued = await ctx.db.insert("projects", {

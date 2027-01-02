@@ -13,6 +13,8 @@ import os from "node:os"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
+import { installIn } from "./interviewer.mjs"
+
 export const repo = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
   "../../../.."
@@ -178,6 +180,7 @@ async function launch() {
     fs.mkdirSync(path.dirname(to), { recursive: true })
     fs.copyFileSync(path.join(repo, f), to)
   }
+  installIn(app)
 
   const lock = sha(fs.readFileSync(path.join(app, "pnpm-lock.yaml")))
   const installed = path.join(home, "installed")

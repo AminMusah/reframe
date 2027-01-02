@@ -25,6 +25,7 @@ On a slow machine run `launch` in the background: it ends by itself, and the app
 
 - a **local Convex backend** with an empty database, in Convex's agent mode. It gets a home folder of its own, so it cannot see the person's Convex login, and `launch` stops if the address it gets is not local.
 - **`next dev`** on the first free port from 3120.
+- **a scripted interviewer** in place of the model, for keys that `keyFor()` makes (`scripts/interviewer.mjs`). It is written into the copy only. The app in this repo has nothing of it, so it cannot be reached where the app is deployed.
 
 Ready is the line `ready: http://localhost:…`. It is printed after a new visitor was signed in and got a canvas, not when a port answers.
 
@@ -53,6 +54,7 @@ To check something that has no journey yet, add one to `journeys` in `scripts/dr
 | Read the save label | `me.saveLabel()` gives `Unsaved`, `Saving…`, `Save failed — retrying`, `No room to save this…`, or nothing. It reads the text; the canvas lies over the label except for `No room` |
 | Switch drawings | `me.choose("First")` |
 | Be the same person on another device | `await me.elsewhere()`. It has no copy in the browser, so it shows what the server has |
+| Go through an interview | `interview(me, { turns })` in `drive.mjs`, with turns from `scripts/interviewer.mjs`; then `answer(page)` |
 | Break the network | `context.route(UPLOAD, …)` and `context.route(FILE, …)` |
 | Read the database | `rows("projects")`, or `saved(id)` for one drawing |
 
@@ -65,7 +67,7 @@ What counts as proof:
 - The way a person does it: clicks, drags and keys. Not `updateScene`, not a mutation called by hand.
 - Two views of a result. "Saved" on screen is a claim; the row in the database, or the drawing on another device, is the proof.
 - For a fix: the journey **fails on the old code**. Put the old files in the instance's `app/` folder (`git show <commit>:<file>`), run it, then `stop` and `launch` for the real code.
-- Only the network is ever faked, to make it fail. The backend and sign-in are real.
+- Only the network is ever faked, to make it fail, and what the model says. The panel, the backend and sign-in are real.
 
 Not proven here, and to be said in a report: GitHub and Google sign-in, real model answers (they need the person's own paid key; never take one from `.env.local`), Chrome only, and the static build that is deployed (this runs `next dev`).
 

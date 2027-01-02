@@ -45,6 +45,15 @@ export const turn = v.union(
   answerTurn
 )
 
+/** What a save says of a turn's change: it is in this version, or not any more. */
+export const decision = v.object({
+  interview: v.id("interviews"),
+  turn: v.number(),
+  /** What the turn said. After a rewind another one can have its place. */
+  text: v.string(),
+  made: v.boolean(),
+})
+
 export const interviewStatus = v.union(
   v.literal("thinking"),
   v.literal("awaiting_answer"),

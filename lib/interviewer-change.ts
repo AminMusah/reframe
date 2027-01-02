@@ -1,70 +1,70 @@
+import type { Doc } from "@/convex/_generated/dataModel"
+
 import type { Autosave } from "./autosave"
+import type { Decision } from "./scene-store"
 
 /**
- * How a page makes what the interviewer wants to change in the drawing, or
- * undoes it. Every page that has the interview open tries; the server takes one
- * (`changeDrawing`), and the others follow the drawing (lib/autosave.ts).
+ * What the interviewer wants to change in the drawing. The page that the answer
+ * was given on makes it, at once and on its canvas, and it is saved like an
+ * edit by hand (`change` in lib/autosave.ts). Other pages follow the drawing.
  */
 
-/** The page that the answer was given on goes first, since it can undo. */
-export const OTHERS_WAIT_MS = 2000
-/** So long for whoever made a change to go on with the interview. */
-export const GO_ON_MS = 10_000
-const LOOK_AGAIN_MS = 250
-const TRY_AGAIN_MS = 5000
+type Turn = Doc<"interviews">["turns"][number]
+export type ChangeTurn = Extract<Turn, { text: string; kind: string }>
 
-const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
-
-// Of the page, and not of the panel: that is there only while it is open.
-let asked: { interview: string; turns: number } | null = null
-/** This page sends an answer; the next turn makes it so many. */
-export const askingFor = (interview: string, turns: number) =>
-  void (asked = { interview, turns })
-export const askedHere = (interview: string, turns: number) =>
-  asked?.interview === interview && asked.turns === turns
+/** So long before another page offers to do it, should the first be gone. */
+export const OFFER_MS = 10_000
 
 /**
- * Waits until the canvas shows the version the server has, with nothing unsaved.
- * False when that takes too long: no connection, or no room for the work here.
+ * The change that came with the latest turn: ops attached to a question, a
+ * standalone edit, or a sketch. `key` is how many turns there are.
  */
-export async function untilCurrent(
-  owner: Pick<Autosave<unknown, unknown>, "flush" | "isCurrent">,
-  ms = 15_000
-): Promise<boolean> {
-  owner.flush()
-  for (let waited = 0; waited < ms; waited += LOOK_AGAIN_MS) {
-    if (owner.isCurrent()) return true
-    await wait(LOOK_AGAIN_MS)
-  }
-  return owner.isCurrent()
+export function changeAsked(
+  interview: Pick<Doc<"interviews">, "status" | "turns"> | null | undefined
+): { turn: ChangeTurn; key: number } | null {
+  const turn = interview?.turns.at(-1)
+  return interview?.status === "awaiting_answer" &&
+    turn?.role === "assistant" &&
+    (turn.kind === "edit" ||
+      turn.kind === "sketch" ||
+      (turn.kind === "question" && !!turn.ops?.length))
+    ? { turn, key: interview.turns.length }
+    : null
 }
 
+/** Which change it is, wherever the decision about it goes. */
+export const changeOf = (
+  interview: string,
+  { turn, key }: { turn: ChangeTurn; key: number }
+): Omit<Decision, "made"> => ({ interview, turn: key - 1, text: turn.text })
+
+type Asked = { turn: ChangeTurn; key: number }
+type Owner = Pick<Autosave<unknown, unknown>, "decided" | "getState">
+
+/** Nobody has made it or undone it, as far as the server and this page know. */
+export const isUndecided = (
+  owner: Pick<Owner, "decided">,
+  interview: string,
+  asked: Asked
+): boolean =>
+  asked.turn.applied === undefined &&
+  owner.decided(changeOf(interview, asked)) === undefined
+
 /**
- * Tries until the server takes it from this page, or `isOver`: another page made
- * it, or it is not wanted any more.
+ * Is it still the change that waits to be made, and can it be made on this
+ * canvas now? Asked right before, since work may have gone on meanwhile.
  */
-export async function makeChange<Snapshot, Scene>({
-  owner,
-  make,
-  commit,
-  isOver,
-  onTrouble,
-}: {
-  owner: Pick<Autosave<Snapshot, Scene>, "flush" | "isCurrent" | "change">
-  make: Parameters<Autosave<Snapshot, Scene>["change"]>[0]
-  commit: Parameters<Autosave<Snapshot, Scene>["change"]>[1]
-  isOver: () => boolean
-  onTrouble?: (err: unknown) => void
-}): Promise<boolean> {
-  owner.flush()
-  while (!isOver()) {
-    try {
-      if (owner.isCurrent() && (await owner.change(make, commit))) return true
-      await wait(LOOK_AGAIN_MS)
-    } catch (err) {
-      onTrouble?.(err)
-      await wait(TRY_AGAIN_MS)
-    }
-  }
-  return false
+export function canMake(
+  owner: Owner,
+  latest: Doc<"interviews"> | null | undefined,
+  interview: string,
+  key: number
+): boolean {
+  const now = changeAsked(latest)
+  return (
+    latest?._id === interview &&
+    now?.key === key &&
+    isUndecided(owner, interview, now) &&
+    owner.getState().ready
+  )
 }

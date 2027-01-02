@@ -8,8 +8,16 @@ import { execFileSync, spawn } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 
-import { Device, launchChrome, poll, Proof } from "./browser.mjs"
+import { canvasReady, Device, launchChrome, poll, Proof } from "./browser.mjs"
 import { app, convex, env, home, kill, repo, state } from "./instance.mjs"
+import {
+  adds,
+  addsFirst,
+  keyFor,
+  question,
+  redraws,
+  twoBoxes,
+} from "./interviewer.mjs"
 
 /** The rows as the database has them. */
 const rows = (table) => {
@@ -38,7 +46,7 @@ const rescuedFrom = (id, known) =>
     Boolean,
     20_000
   )
-/** Rows that a person cannot make here: a question needs a paid key. */
+/** Rows that would take a person too long to make here. */
 const add = (table, list) => {
   const file = path.join(home, `${table}.jsonl`)
   fs.writeFileSync(file, list.map((row) => JSON.stringify(row)).join("\n"))
@@ -50,29 +58,36 @@ const add = (table, list) => {
     if (rows(table).length !== before + list.length) throw e
   }
 }
-const ask = (projectId, question = {}, about = saved(projectId).sceneHash) => {
-  const { ownerId } = saved(projectId)
-  const turn = {
-    role: "assistant",
-    kind: "question",
-    text: "Who signs in here?",
-    options: ["Customers", "Staff"],
-    reason: "The box has no label.",
-    elementIds: [],
-    ...question,
-  }
-  const more = { graph: "", model: "verify", status: "awaiting_answer" }
-  add("interviews", [
-    {
-      projectId,
-      ownerId,
-      sceneHash: about,
-      ...more,
-      turns: [turn],
-      createdAt: Date.now(),
-    },
-  ])
+/** The interview that the panel of this drawing shows. */
+const interviewOf = (projectId) =>
+  rows("interviews")
+    .filter((row) => row.projectId === projectId)
+    .sort((a, b) => b.createdAt - a.createdAt)[0]
+const toggle = (page) => page.getByTitle(/^A short interview/).first()
+/** Opens the panel, gives the key and starts, until the first question is there. */
+const begin = async ({ page }, script) => {
+  await toggle(page).click()
+  await page.getByPlaceholder(/^sk-ant/).fill(keyFor(script))
+  await page.getByRole("button", { name: "Save key" }).click()
+  await page.getByRole("button", { name: "Start the interview" }).click()
+  await page.getByText(script.turns[0].text).waitFor()
 }
+/** The same for a new visitor, who draws a box first. */
+const interview = async (me, script) => {
+  const id = me.drawing()
+  await me.draw(300)
+  await savedAgain(id)
+  await poll(me.saveLabel, (l) => l === "")
+  await begin(me, script)
+  return id
+}
+const answer = (page) =>
+  page.getByRole("button", { name: "Customers" }).first().click()
+const rightClick = async (page) => {
+  await page.mouse.click(700, 700, { button: "right" })
+  await page.keyboard.press("Escape")
+}
+
 const note = (device) =>
   device.page.getByText("This drawing was changed somewhere else too")
 /** Can it be pressed: on the screen, and nothing over it? */
@@ -82,28 +97,6 @@ const pressable = (locator) =>
     () => false
   )
 
-/** The interviewer goes on, with a change to the drawing. Needs no key this way. */
-const goesOn = (projectId, label, question = {}) => {
-  const asked = rows("interviews")
-    .filter((row) => row.projectId === projectId)
-    .sort((a, b) => b.createdAt - a.createdAt)[0]
-  const place = { relative: "right", of: "r1" }
-  const turn = {
-    ...asked.turns[0],
-    text: `What is in ${label}?`,
-    change: `Added ${label}`,
-    ops: [{ op: "add", ref: "new1", type: "rectangle", label, place }],
-    ...question,
-  }
-  delete turn.applied
-  try {
-    const args = JSON.stringify({ id: asked._id, turn })
-    convex("run", "interviews:appendAssistantTurn", args)
-  } catch {
-    // As in `add`; what waits for the question sees whether it is there.
-  }
-  return () => rows("interviews").find((row) => row._id === asked._id)
-}
 const labels = (page) =>
   page.evaluate(() =>
     window.__reframe.api
@@ -437,11 +430,9 @@ const journeys = {
 
   async "two-devices-interview"({ proof, me }) {
     const { page } = me
-    const id = me.drawing()
-    await me.draw(380)
-    const first = await savedAgain(id)
-    await poll(me.saveLabel, (l) => l === "")
-    ask(id)
+    const turns = [question("Who signs in here?"), adds("Shop")]
+    const id = await interview(me, { turns })
+    const first = saved(id).sceneFileId
     const other = await me.elsewhere()
     await other.page.getByText("Who signs in here?").waitFor()
 
@@ -514,11 +505,11 @@ const journeys = {
     const newer = await ids(other)
     await other.close()
     const known = drawingsWith(id).map((p) => p._id)
-    const asked = goesOn(id, "Shop")
+    await box.press("Enter")
     await page.getByText("What is in Shop?").waitFor()
     await page.waitForTimeout(4000)
     await proof.see(
-      "a change by the interviewer waits for what is unsaved here",
+      "a change by the interviewer waits for the newer drawing",
       same(await ids(me), mine) &&
         (await page.getByText("Updating the drawing…").isVisible()),
       page
@@ -528,13 +519,13 @@ const journeys = {
     await page.getByText("Drawing updated").waitFor()
     await page.waitForTimeout(4000)
     const withShop = await ids(me)
-    const made = asked().turns.at(-1)
+    const made = interviewOf(id).turns.at(-1)
     await proof.see(
       "it is made once, in the newer drawing, and the interview is about that",
       newer.every((shape) => withShop.includes(shape)) &&
         (await labels(page)).filter((text) => text === "Shop").length === 1 &&
         made.applied === true &&
-        asked().sceneHash === saved(id).sceneHash &&
+        interviewOf(id).sceneHash === saved(id).sceneHash &&
         drawingsWith(id).length === known.length + 1,
       page,
       { newer: newer.length, withShop: withShop.length, made }
@@ -616,71 +607,69 @@ const journeys = {
         drawingsWith(id).length === 1,
       me.page
     )
-    const where = (page) =>
-      page.evaluate(() =>
-        window.__reframe.api.getSceneElements().map((e) => [e.id, e.x, e.y])
-      )
-    await other.page.mouse.move(...(await other.edge(both.length - 1)))
+    // Dragged, and not let go of yet; on a slow connection, so not saved either.
+    const letGo = await hold(other)
+    const [x, y] = await other.edge(both.length - 1)
+    await other.page.mouse.move(x, y)
     await other.page.mouse.down()
+    await other.page.mouse.move(x + 60, y + 30, { steps: 5 })
     file = saved(id).sceneFileId
     await me.draw(820, 700)
     await savedAgain(id, file)
+    const newest = await ids(me)
     await other.page.waitForTimeout(3000)
     const held = await ids(other)
     await other.page.mouse.up()
+    await letGo()
     await poll(
       () => ids(other),
-      (there) => there.length === both.length + 1
+      (there) => same(there, newest),
+      25_000
     )
     await proof.see(
-      "a shape that is held stays until it is let go, and then it follows",
-      same(held, both) && same(await where(other.page), await where(me.page)),
+      "a shape that is being dragged stays until it is let go; then both versions are kept",
+      same(held, both) &&
+        same(await ids(other), newest) &&
+        (await note(other).isVisible()) &&
+        drawingsWith(id).length === 2,
       other.page,
-      {
-        held: held.length,
-        both: both.length,
-        there: await where(other.page),
-        here: await where(me.page),
-      }
+      { held: held.length, both: both.length, newest: newest.length }
     )
     await other.close()
   },
 
   async "interview-open-twice"({ proof, me }) {
-    const id = me.drawing()
-    await me.draw(380)
-    await savedAgain(id)
-    await poll(me.saveLabel, (l) => l === "")
-    ask(id)
+    const id = await interview(me, {
+      turns: [
+        question("Who signs in here?"),
+        adds("Shop"),
+        adds("Stock"),
+        adds("Till"),
+      ],
+    })
     const other = await me.elsewhere()
     const tab = await me.context.newPage()
     await tab.goto(me.page.url())
-    const pages = [me.page, other.page, tab]
+    let pages = [me.page, other.page, tab]
     for (const page of pages)
       await page.getByText("Who signs in here?").waitFor()
     await tab.waitForTimeout(1500)
-    const shop = ({ length }) => length === 1
-    const shops = (page) =>
-      labels(page).then((all) => all.filter((text) => text === "Shop"))
+    const count = (page, label) =>
+      labels(page).then((all) => all.filter((text) => text === label).length)
+    const counts = (label) => Promise.all(pages.map((p) => count(p, label)))
+    const changeIs = (at) => interviewOf(id).turns[at].applied
 
-    let asked = goesOn(id, "Shop")
-    for (const page of pages) {
-      await page.getByText("Drawing updated").waitFor()
-      await poll(() => shops(page), shop)
-    }
+    await answer(other.page)
+    for (const page of pages) await poll(() => count(page, "Shop"), Boolean)
     const undo = (page) =>
       page.locator(".reframe-panel").getByRole("button", { name: "Undo" })
-    const offers = []
-    for (const page of pages) if (await undo(page).count()) offers.push(page)
     // Longer than any of them waits before it saves or tries again.
     await tab.waitForTimeout(12_000)
-    const seen = []
-    for (const page of pages) seen.push((await shops(page)).length)
     await proof.see(
       "two devices and a second tab: the change is made once, and nobody drew",
-      same(seen, [1, 1, 1]) && drawingsWith(id).length === 1,
-      pages.find((page) => page !== offers[0]),
-      { seen, drawings: drawingsWith(id).map((p) => p.name) }
+      same(await counts("Shop"), [1, 1, 1]) && drawingsWith(id).length === 1,
+      me.page,
+      { shops: await counts("Shop"), drawings: drawingsWith(id).length }
     )
     let quiet = true
     for (const page of pages)
@@ -690,59 +679,345 @@ const journeys = {
       ])
         quiet &&= !(await page.getByText(text).isVisible())
     await proof.see("without a message or a warning on any of them", quiet)
+    const offers = await Promise.all(pages.map((page) => undo(page).count()))
     await proof.see(
-      "one of them can undo it",
-      offers.length === 1,
-      offers[0],
-      offers.length
+      "the one that was answered on can undo it",
+      same(offers, [0, 1, 0]),
+      other.page,
+      offers
     )
-    await undo(offers[0]).click()
+    await undo(other.page).click()
     for (const page of pages)
       await poll(
-        () => shops(page),
-        (s) => !s.length
+        () => count(page, "Shop"),
+        (n) => !n
       )
     await tab.waitForTimeout(6000)
-    const left = []
-    for (const page of pages) left.push((await shops(page)).length)
     await proof.see(
       "the undo arrives on all, and the change does not come back",
-      same(left, [0, 0, 0]) &&
-        asked().turns.at(-1).applied === false &&
+      same(await counts("Shop"), [0, 0, 0]) &&
+        changeIs(2) === false &&
         drawingsWith(id).length === 1,
-      pages.find((page) => page !== offers[0]),
-      left
+      me.page,
+      await counts("Shop")
     )
 
     // A page that stops in the middle of it.
     await other.close()
-    await tab.close()
     const letGo = await hold(me)
-    asked = goesOn(id, "Stock")
-    await me.page.getByText("Updating the drawing…").waitFor()
-    await me.page.waitForTimeout(3000)
-    const before = await labels(me.page)
+    await answer(me.page)
+    await poll(() => count(me.page, "Stock"), Boolean)
     await me.page.reload()
     await letGo()
     await me.ready()
-    await me.page.getByText("Drawing updated").waitFor()
+    pages = [me.page, tab]
+    for (const page of pages) await poll(() => count(page, "Stock"), Boolean)
     await me.page.waitForTimeout(4000)
-    const stock = (await labels(me.page)).filter((text) => text === "Stock")
     await proof.see(
-      "reloading while it is being made: it is made once",
-      !before.includes("Stock") &&
-        stock.length === 1 &&
-        asked().turns.at(-1).applied === true &&
+      "reloading while it is being saved: it is there once",
+      same(await counts("Stock"), [1, 1]) &&
+        changeIs(4) === true &&
         drawingsWith(id).length === 1,
       me.page,
-      { before, stock }
+      await counts("Stock")
     )
     await me.page.reload()
     await me.ready()
     await me.page.waitForTimeout(5000)
     await proof.see(
       "and not again after another reload",
-      (await labels(me.page)).filter((text) => text === "Stock").length === 1,
+      (await count(me.page, "Stock")) === 1,
+      me.page
+    )
+
+    // The page that was answered on is gone for good: another device.
+    await tab.close()
+    const gone = await me.elsewhere()
+    await gone.page.getByText("What is in Stock?").waitFor()
+    await gone.context.route(/./, (r) => r.abort())
+    await answer(gone.page)
+    await me.page.getByText("What is in Till?").waitFor()
+    await gone.close()
+    const here = me.page.getByRole("button", { name: "Do it here" })
+    await here.waitFor({ timeout: 20_000 })
+    await proof.see(
+      "when the device that was answered on is gone, the change is offered",
+      (await count(me.page, "Till")) === 0,
+      me.page
+    )
+    await here.click()
+    await poll(() => changeIs(6), Boolean)
+    await proof.see(
+      "and is made here once",
+      (await count(me.page, "Till")) === 1 && drawingsWith(id).length === 1,
+      me.page
+    )
+  },
+
+  // 60d3a37: after a right click the page neither followed nor made changes.
+  async "interview-right-click"({ proof, me }) {
+    const id = me.drawing()
+    await me.draw(300)
+    await savedAgain(id)
+    await rightClick(me.page)
+    await begin(me, { turns: [question("Who signs in here?"), adds("Shop")] })
+    await proof.see("an interview starts after a right click", true, me.page)
+    const other = await me.elsewhere()
+    await rightClick(me.page)
+    await other.draw(300, 560)
+    const both = await ids(other)
+    await poll(
+      () => ids(me),
+      (now) => same(now, both)
+    )
+    await proof.see(
+      "after a right click the page still follows the other device",
+      same(await ids(me), both),
+      me.page
+    )
+    await rightClick(me.page)
+    await answer(me.page)
+    await me.page.getByText("What is in Shop?").waitFor()
+    await poll(
+      () => labels(me.page),
+      (all) => all.includes("Shop"),
+      5000
+    )
+    await proof.see(
+      "and makes the change by the interviewer",
+      (await labels(me.page)).includes("Shop"),
+      me.page
+    )
+    await other.close()
+  },
+
+  // 60d3a37: the first change was lost, and the second one never came.
+  async "interview-slow-upload"({ proof, me }) {
+    const last = question("Anything else?")
+    const id = await interview(me, {
+      turns: [
+        question("Who signs in here?"),
+        adds("Shop"),
+        adds("Stock"),
+        last,
+      ],
+    })
+    const slowly = async (route) => {
+      const json = /json/.test(route.request().headers()["content-type"])
+      if (json) await new Promise((r) => setTimeout(r, 9000))
+      await route.continue().catch(() => {})
+    }
+    await me.context.route(UPLOAD, slowly)
+    for (const label of ["Shop", "Stock"]) {
+      await answer(me.page)
+      await me.page.getByText(`What is in ${label}?`).waitFor()
+      const before = Date.now()
+      await poll(
+        () => labels(me.page),
+        (all) => all.includes(label),
+        5000
+      )
+      await proof.see(
+        `${label} is in the drawing at once, with uploads of 9 s`,
+        Date.now() - before < 2000,
+        me.page,
+        Date.now() - before
+      )
+    }
+    await answer(me.page)
+    await me.page.getByText(last.text).waitFor()
+    const made = () =>
+      interviewOf(id)
+        .turns.filter((turn) => turn.ops?.length)
+        .map((turn) => turn.applied)
+    await poll(made, (all) => same(all, [true, true]), 40_000)
+    await poll(me.saveLabel, (l) => l === "", 30_000)
+    const there = await me.elsewhere()
+    await proof.see(
+      "another device gets both, once, and the interview says so",
+      same(made(), [true, true]) &&
+        same((await labels(there.page)).sort(), ["Shop", "Stock"]) &&
+        drawingsWith(id).length === 1,
+      there.page,
+      { made: made(), labels: await labels(there.page) }
+    )
+    await there.close()
+  },
+
+  // 60d3a37: Undo put back a canvas from before, without what was just drawn.
+  async "interview-draw-after-undo"({ proof, me }) {
+    const turns = [question("Who signs in here?"), adds("Shop")]
+    const id = await interview(me, { turns })
+    await answer(me.page)
+    await poll(
+      () => labels(me.page),
+      (all) => all.includes("Shop")
+    )
+    const undo = me.page
+      .locator(".reframe-panel")
+      .getByRole("button", { name: "Undo" })
+    await undo.waitFor()
+    await toggle(me.page).click()
+    await undo.waitFor({ state: "hidden" })
+    await toggle(me.page).click()
+    await proof.see(
+      "Undo is still offered after the panel was closed and opened",
+      await undo.waitFor().then(
+        () => true,
+        () => false
+      ),
+      me.page
+    )
+    await undo.click()
+    const gone = !(await labels(me.page)).includes("Shop")
+    await me.draw(300, 560)
+    const drawn = (await ids(me)).at(-1)
+    await proof.see("Undo works at once", gone, me.page)
+    await me.page.waitForTimeout(8000)
+    const there = await me.elsewhere()
+    await proof.see(
+      "a shape drawn right after Undo stays, here and on the server",
+      (await ids(me)).includes(drawn) &&
+        (await ids(there)).includes(drawn) &&
+        !(await labels(there.page)).includes("Shop") &&
+        interviewOf(id).turns.at(-1).applied === false &&
+        drawingsWith(id).length === 1,
+      me.page
+    )
+    await there.close()
+  },
+
+  // 60d3a37: both tabs saved the same unsaved work, and a copy appeared.
+  async "second-tab"({ proof, me }) {
+    const id = me.drawing()
+    const seen = []
+    for (const [i, ms] of [0, 300, 600, 900].entries()) {
+      await me.draw(300 + 130 * i)
+      await me.page.waitForTimeout(ms)
+      const tab = await me.context.newPage()
+      await tab.goto(me.page.url())
+      await canvasReady(tab)
+      const now = await ids(me)
+      const shows = await poll(
+        () => ids({ shapes: () => me.shapesOn(tab) }),
+        (there) => same(there, now)
+      )
+      await tab.waitForTimeout(3000)
+      seen.push([shows.length, drawingsWith(id).length])
+      if (i === 3)
+        await proof.see(
+          "a second tab opened right after an edit shows it, and nobody gets a second drawing",
+          same(seen, [
+            [1, 1],
+            [2, 1],
+            [3, 1],
+            [4, 1],
+          ]),
+          tab,
+          seen
+        )
+      await tab.close()
+    }
+    const tab = await me.context.newPage()
+    await tab.goto(me.page.url())
+    await canvasReady(tab)
+    await me.draw(300, 560)
+    const now = await ids(me)
+    await me.page.close({ runBeforeUnload: false })
+    const shows = await poll(
+      () => ids({ shapes: () => me.shapesOn(tab) }),
+      (there) => same(there, now),
+      25_000
+    )
+    await proof.see(
+      "the edit of a tab that was closed right after it arrives in the other tab",
+      same(shows, now) && drawingsWith(id).length === 1,
+      tab
+    )
+  },
+
+  // 60d3a37: the change had been stored without what the canvas fills in, so
+  // every page that opened it saved it again.
+  async "open-drawing-with-change"({ proof, me }) {
+    const turns = [question("Who signs in here?"), adds("Shop")]
+    const id = await interview(me, { turns })
+    await answer(me.page)
+    await poll(() => interviewOf(id).turns.at(-1).applied, Boolean)
+    await poll(me.saveLabel, (l) => l === "")
+    // And one that is stored without it, as 60d3a37 did.
+    let stripped = 0
+    const bare = async (route) => {
+      const response = await route.fetch()
+      const scene = JSON.parse(await response.text())
+      for (const element of scene.elements) element.index = null
+      stripped++
+      await route.fulfill({ response, json: scene })
+    }
+    const file = saved(id).sceneFileId
+    for (const old of [false, true])
+      for (let i = 0; i < 2; i++) {
+        const there = await me.elsewhere()
+        if (old) {
+          await there.context.route(FILE, bare)
+          await there.page.reload()
+          await there.ready()
+        }
+        await there.page.waitForTimeout(4000)
+        if (i) {
+          await proof.see(
+            old
+              ? "nor when it was stored as an earlier version did"
+              : "opening a drawing that holds a change saves nothing",
+            saved(id).sceneFileId === file &&
+              drawingsWith(id).length === 1 &&
+              (!old || stripped > 0) &&
+              (await labels(there.page)).includes("Shop"),
+            there.page
+          )
+        }
+        await there.close()
+      }
+  },
+
+  async "interview-answers"({ proof, me }) {
+    const id = await interview(me, {
+      turns: [
+        question("Who signs in here?"),
+        addsFirst("Shop"),
+        question("What is next?"),
+        redraws,
+        question("Is that the flow?"),
+      ],
+      sketch: twoBoxes,
+    })
+    await answer(me.page)
+    await me.page.getByText("What is next?").waitFor()
+    await proof.see(
+      "a box is added, the interviewer goes on by itself, and it can be undone",
+      (await labels(me.page)).includes("Shop") &&
+        (await me.page
+          .locator(".reframe-panel")
+          .getByRole("button", { name: "Undo" })
+          .isVisible()),
+      me.page
+    )
+    await answer(me.page)
+    const keep = me.page.getByRole("button", { name: "Keep it" })
+    await keep.waitFor()
+    await proof.see(
+      "a flow is drawn, and waits for an answer",
+      same((await labels(me.page)).sort(), ["Alpha", "Beta", "Shop"]),
+      me.page,
+      await labels(me.page)
+    )
+    await keep.click()
+    await me.page.getByText("Is that the flow?").waitFor()
+    await poll(me.saveLabel, (l) => l === "")
+    await poll(() => interviewOf(id).sceneHash === saved(id).sceneHash, Boolean)
+    await proof.see(
+      "the interview goes on with the drawing that was kept",
+      interviewOf(id).sceneHash === saved(id).sceneHash &&
+        drawingsWith(id).length === 1,
       me.page
     )
   },

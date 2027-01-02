@@ -12,31 +12,21 @@ import {
   loadScene,
 } from "@/components/canvas/load-scene"
 import type { Doc } from "@/convex/_generated/dataModel"
-import {
-  appendAssistantTurn,
-  changeDrawing,
-  submitAnswer,
-} from "@/convex/interviews"
+import { appendAssistantTurn, submitAnswer } from "@/convex/interviews"
 import { memoryConvex } from "@/convex/memory.fake"
 import { get, remove, saveScene } from "@/convex/projects"
 
-import { createAutosave, type Autosave } from "./autosave"
-import { askedHere, askingFor, makeChange } from "./interviewer-change"
-import {
-  clearMirror,
-  confirmMirror,
-  noteMirror,
-  readMirror,
-  writeMirror,
-  type BasedOn,
-} from "./scene-store"
+import { createAutosave, saveLeftWork, type Autosave } from "./autosave"
+import { fakeBrowser } from "./browser.fake"
+import { canMake, changeAsked, changeOf } from "./interviewer-change"
+import type { BasedOn, SceneStore, Work } from "./scene-store"
 
 /**
  * Plays random sequences of what people, the interviewer and networks do
- * against the real code that saves: the owner of unsaved work, the copy in the
- * browser, loading, making the interviewer's changes, and the functions on the
- * server. It knows nothing about how they work, and checks only what was
- * promised:
+ * against the real code that saves: the owner of unsaved work, the copies in the
+ * browser, loading, which page makes the interviewer's change and when, and the
+ * functions on the server. It knows nothing about how they work, and checks only
+ * what was promised:
  *
  * 1. What the server had once stays in one of the drawings, until someone
  *    deletes or undoes it or a tab from before the rule replaces it.
@@ -44,24 +34,29 @@ import {
  *    page was closed when the browser had had no room to keep it.
  * 3. In the end every open page shows what the server has, by itself.
  * 4. Every drawing has a file, and a file has one drawing.
- * 5. One device on a working network never makes a second drawing by itself,
- *    and neither do several on which nobody draws.
- * 6. A change by the interviewer is in a drawing once or not at all, as the
- *    interview says, and in the end no change is left waiting.
+ * 5. One person who draws in one place on a working network never gets a second
+ *    drawing, wherever else it is open; and nobody does who does not draw.
+ * 6. A change by the interviewer is in a drawing once or not at all, at every
+ *    moment as the interview says, and in the end none is left waiting.
  *
- * Two tabs of one browser share one copy of a drawing in it, and the one that
- * writes last can cost the other its last edit. That is older than these tests
- * and known, so nobody draws where they are played.
+ * Known, and about one in two thousand of these: a tab takes over what another
+ * left, and someone draws in a third that shows the version before it. That is
+ * drawing in two places.
+ *
+ * The canvas is as the real one where it matters: it fills in what a drawing
+ * lacks when that is loaded, and Undo puts back all that was there before.
  */
 type Options = {
   /** Pages with the same drawing open, each on a device of its own. Or tabs. */
   pages?: number
   tabs?: boolean
-  /** Nobody draws; people only look, answer, undo, reload and leave. */
+  /** On how many of them is drawn, answered and undone; all by default. */
+  active?: number
+  /** Nobody draws or undoes; people only look, answer, reload and leave. */
   handsOff?: boolean
   /** An interviewer asks, and changes the drawing. */
   interviewer?: boolean
-  /** 01db032: every page made the change by itself, in its own canvas. */
+  /** 01db032: every page made the change, not only the one that was asked. */
   eachMakesIt?: boolean
   /** Another device saves at any moment, without a page of its own here. */
   device?: boolean
@@ -77,36 +72,40 @@ type Options = {
 }
 /**
  * A drawing is the edits it has; "c…" is a colour, which its hash leaves out,
- * and "i…" is by the interviewer.
+ * and "i…" is by the interviewer. One with a "?" lacks what the canvas fills in.
  */
 type Draw = string[]
 type Saved = { id: string; name: string } | null
-type Interview = Pick<Doc<"interviews">, "turns" | "status">
+type Interview = Doc<"interviews">
+const filledIn = (draw: Draw) => draw.map((e) => e.replace("?", ""))
+
+type Left = { json: string; basedOn?: BasedOn } & Partial<Work>
 
 const immediately = setImmediate
 const settle = () => new Promise((r) => immediately(r))
 
-type Loaded = { draw: Draw; dirty: boolean; basedOn?: BasedOn }
-
 type Screen = {
   id: string
   owner: Autosave<Draw, Draw>
+  /** What the canvas holds, once it has loaded. */
   draw: Draw | null
-  left: boolean
+  left: AbortController
 }
 /** What one page of the app has for itself; a reload begins another one. */
 type Page = {
   n: number
   /** Another number after a reload. */
   load: number
-  browser: Map<string, string>
+  browser: ReturnType<typeof fakeBrowser>
+  tab: ReturnType<ReturnType<typeof fakeBrowser>["open"]>
   owners: typeof import("./open-drawings")
   screen: Screen | null
   /** As this page heard it last. */
   interview: Interview | null
-  making: boolean
-  /** A change was sent and has not been answered. */
-  changing: boolean
+  /** What the panel remembers of the change it made. */
+  made: { key: number; of: ReturnType<typeof changeOf>; before: Draw } | null
+  /** What it waits for to make the next one. */
+  waits: { for: string; over: AbortController } | null
 }
 
 /** Only the page that set a timer runs it. The network is not on a page. */
@@ -170,11 +169,12 @@ const versionOf = (draw: Draw) => {
   return versions.get(key)!
 }
 const toJson = (draw: Draw) => JSON.stringify({ elements: draw })
-const fromJson = (json: string): Draw => JSON.parse(json).elements
+const fromJson = (json: string): Draw => filledIn(JSON.parse(json).elements)
 
 async function play(seed: number, options: Options) {
   const { device, trouble, oldTab, interviewer, handsOff } = options
   const { pages: many = 1, tabs, eachMakesIt, rule = true } = options
+  const { active = many } = options
   let s = (seed * 2654435761) >>> 0
   const random = () =>
     (s = (Math.imul(s ^ (s >>> 15), 2246822519) + 0x9e3779b9) >>> 0) / 2 ** 32
@@ -189,6 +189,12 @@ async function play(seed: number, options: Options) {
   timers = []
   versions.clear()
   let full = false
+  /** From then on nothing larger than what is there already fits. */
+  const fill = (now: boolean) => {
+    full = now
+    for (const { browser } of pages)
+      browser.state.limit = full ? browser.used() : Infinity
+  }
   let wasFull = false
   let loses = false
   let up = true
@@ -196,35 +202,45 @@ async function play(seed: number, options: Options) {
   let delay = pick([50, 4000])
   let edits = 0
   let copies = false
-  let excused = false
 
   const convex = memoryConvex()
-  const shared = new Map<string, string>()
-  const pages = Array.from({ length: many }, (_, n): Page => ({
-    n,
-    load: ++ids,
-    browser: tabs ? shared : new Map(),
-    owners: modules[n],
-    screen: null,
-    interview: null,
-    making: false,
-    changing: false,
-  }))
-  const here = () => on.getStore()!
-  vi.stubGlobal("localStorage", {
-    getItem: (k: string) => here().browser.get(k) ?? null,
-    removeItem: (k: string) => void here().browser.delete(k),
-    setItem: (k: string, v: string) => {
-      if (full) throw new Error("quota")
-      here().browser.set(k, v)
-    },
+  const enter = (page: Page) => {
+    const load = (page.load = ++ids)
+    page.tab = page.browser.open(page.tab?.session, (then) => {
+      if (page.load === load) on.run(page, then)
+    })
+    page.made = page.waits = null
+  }
+  const shared = fakeBrowser()
+  const pages = Array.from({ length: many }, (_, n) => {
+    const browser = tabs ? shared : fakeBrowser()
+    const page = { n, browser, owners: modules[n] } as Page
+    page.screen = page.interview = null
+    enter(page)
+    return page
   })
+  const active1 = () => pick(pages.slice(0, active))
+  const here = () => on.getStore()!
+  const storage = () => here().browser.storage
+  vi.stubGlobal(
+    "localStorage",
+    new Proxy({} as Storage, {
+      ownKeys: () => Object.keys(storage()),
+      getOwnPropertyDescriptor: (_, key) =>
+        Object.getOwnPropertyDescriptor(storage(), key),
+      get: (_, key) =>
+        key === "setItem"
+          ? (k: string, v: string) =>
+              here().tab.writing(() => storage().setItem(k, v))
+          : storage()[key as keyof Storage],
+    })
+  )
   vi.stubGlobal("fetch", async (file: string) => {
     if (!down) throw new Error("offline")
     const text = convex.files.get(file)
     return { ok: text !== undefined, text: async () => text }
   })
-  const start = convex.store(toJson(["a0"]))
+  const start = convex.store(toJson(["a0?"]))
   const put = (id: string, sceneFileId?: string) =>
     convex.projects.set(id, {
       ownerId: "me",
@@ -246,22 +262,21 @@ async function play(seed: number, options: Options) {
     const file = convex.files.get(convex.projects.get(id)?.sceneFileId ?? "")
     return file === undefined ? null : fromJson(file)
   }
-  const copyIn = (page: Page, id: string) =>
-    on.run(page, () => fromJson(readMirror(id)?.json ?? '{"elements":[]}'))
+  /** Unsaved work in the browser of that page, whoever's it is. */
+  const copiesIn = (page: Page, id: string): Draw[] =>
+    Object.entries(page.browser.storage)
+      .filter(([k]) => k.startsWith(`reframe:scene:${id}:`))
+      .map(([, copy]) => fromJson(JSON.parse(copy).json))
   const everywhere = () =>
     new Set([...convex.projects.keys()].flatMap((id) => contentOf(id) ?? []))
 
   const had = new Set<string>()
   /** Deleted or undone by the person, or replaced by a tab that knows no better. */
   const given = new Set<string>()
+  /** Changes that were in the drawing and are not any more. */
+  const been = new Set<string>()
+  const undone = new Set<string>()
 
-  /** What the last turn of an interview changes, and whether that was decided. */
-  const changeIn = (talk: Interview | null) => {
-    const turn = talk?.turns.at(-1)
-    return turn?.role === "assistant" && turn.kind === "question" && turn.change
-      ? { name: turn.change, applied: turn.applied, turns: talk!.turns.length }
-      : null
-  }
   const check = () => {
     const files = [...convex.projects.values()].flatMap(
       (p) => p.sceneFileId ?? []
@@ -275,18 +290,17 @@ async function play(seed: number, options: Options) {
       const made = (contentOf(id) ?? []).filter((e) => e[0] === "i")
       if (new Set(made).size < made.length) wrong(`${id} has a change twice`)
     }
-    if (eachMakesIt) return
-    for (const turn of interview()?.turns ?? [])
-      if (
-        turn.role === "assistant" &&
-        turn.kind === "question" &&
-        turn.change
-      ) {
-        if (turn.applied && !had.has(turn.change))
-          wrong(`the interview says that ${turn.change} was made`)
-        if (!turn.applied && contentOf("d")?.includes(turn.change))
-          wrong(`the interview says that ${turn.change} was not made`)
-      }
+    for (const turn of interview()?.turns ?? []) {
+      if (oldTab || turn.role !== "assistant" || turn.kind !== "question")
+        continue
+      const { text, applied } = turn
+      const isThere = !!contentOf("d")?.includes(text)
+      if (!!applied !== isThere)
+        wrong(`the interview says of ${text}: ${applied}`)
+      if (isThere) been.add(text)
+      else if (been.has(text)) undone.add(text)
+      if (undone.has(text) && isThere) wrong(`${text} came back`)
+    }
   }
   /** Every page hears of it, each at its own moment. */
   const tell = () => {
@@ -302,7 +316,8 @@ async function play(seed: number, options: Options) {
     who: string,
     id: string,
     storageId: string,
-    basedOn?: BasedOn
+    basedOn?: BasedOn,
+    work?: Work
   ) => {
     if (!basedOn)
       for (const e of contentOf(id) ?? [])
@@ -312,6 +327,7 @@ async function play(seed: number, options: Options) {
       storageId,
       sceneHash: "",
       ...(rule && basedOn && { basedOn }),
+      ...work,
     })
     if (!saved) say(`${who}: no room`)
     else {
@@ -345,94 +361,114 @@ async function play(seed: number, options: Options) {
   /** What was drawn here, and may not be lost. */
   const drawn = new Set<string>()
 
-  const ownerOf = (page: Page, id: string) =>
-    page.owners.openDrawings.get<Autosave<Draw, Draw>>(id, () => {
-      const { load } = page
-      return createAutosave<Draw, Draw>({
-        id,
-        version: versionOf,
-        toJson,
-        toScene: (d) => d,
-        hash: async (d) => d.filter((e) => e[0] !== "c").join(),
-        upload: async (json) => {
-          await overNetwork(delay)
-          if (page.load !== load) return gone()
-          if (!up) throw new Error("offline")
-          return convex.store(json)
-        },
-        commit: ({ file, basedOn }) =>
-          send(() => commit(`page ${page.n}`, id, file, basedOn)),
-        isGone: (err) =>
-          (err as { data?: { code: string } }).data?.code === "not_found",
-        mirror: {
-          keep: (to, json, basedOn) =>
-            writeMirror(to, { json, basedOn, dirty: true, savedAt: now }),
-          note: noteMirror,
-          confirm: confirmMirror,
-          clear: clearMirror,
-        },
-        onRescued: page.owners.openDrawings.rescued,
-        onSettled: page.owners.openDrawings.release,
-      })
+  const ownerOf = (
+    page: Page,
+    id: string,
+    mirror: ReturnType<SceneStore["copiesOf"]>,
+    onSettled: (id: string) => void
+  ) => {
+    const { load } = page
+    return createAutosave<Draw, Draw>({
+      id,
+      version: versionOf,
+      toJson,
+      toScene: (d) => d,
+      hash: async (d) => d.filter((e) => e[0] !== "c").join(),
+      upload: async (json) => {
+        await overNetwork(delay)
+        if (page.load !== load) return gone()
+        if (!up) throw new Error("offline")
+        return convex.store(json)
+      },
+      commit: ({ file, basedOn, drawn, decided }) =>
+        send(() =>
+          commit(`page ${page.n}`, id, file, basedOn, { drawn, decided })
+        ),
+      isGone: (err) =>
+        (err as { data?: { code: string } }).data?.code === "not_found",
+      mirror,
+      onRescued: page.owners.openDrawings.rescued,
+      onSettled,
     })
+  }
 
   const open = (page: Page, id: string) =>
     on.run(page, () => {
-      const owner = ownerOf(page, id)
-      const mine: Screen = { id, owner, draw: null, left: false }
+      const { store } = page.tab
+      const { openDrawings } = page.owners
+      const owner = openDrawings.get<Autosave<Draw, Draw>>(id, () =>
+        ownerOf(page, id, store, openDrawings.release)
+      )
+      const left = new AbortController()
+      const mine: Screen = { id, owner, draw: null, left }
       page.screen = mine
-      page.owners.openDrawings.keep(id, owner)
-      owner.resume((draw) => {
-        say(`page ${page.n} puts ${draw.join(" ")} on the canvas`)
-        return (mine.draw = draw)
+      openDrawings.keep(id, owner)
+      owner.resume({
+        read: () => mine.draw!,
+        show: (draw) => (mine.draw = filledIn(draw)),
       })
       owner.setBusy(true)
+      const saveLeft = (
+        { json, basedOn, drawn = true, decided = [] }: Left,
+        of: string
+      ) => {
+        say(`page ${page.n} saves what another one left`)
+        return saveLeftWork(
+          (onSettled) => ownerOf(page, id, store.copiesOf(of), onSettled),
+          [JSON.parse(json).elements, true, basedOn, { drawn, decided }],
+          left.signal
+        )
+      }
+      store.watchOthers(id, saveLeft, left.signal)
       owner.serverHas(convex.projects.get(id)?.sceneFileId ?? null)
       say(`page ${page.n} opened ${id}`)
       type Server = { sceneFileId?: string; sceneUrl: string | null }
-      const load = async (held?: ReturnType<typeof owner.held>) => {
+      const load = async <Loaded>(
+        from: (project: Server) => Promise<Loaded | null>
+      ) => {
         const loaded = await keepLoading(
           async () => {
             const project = await convex.run<Server | null>(get, { id })
-            if (!project) return null
-            return held === undefined
-              ? loadSaved(id, project)
-              : loadScene(id, project, held)
+            return project && from(project)
           },
-          () => mine.left,
+          () => left.signal.aborted,
           () => {}
         )
         await new Promise<void>((r) => later(r, pick([0, 0, 600])))
-        if (mine.left) return null
-        return (
-          loaded && {
-            ...loaded,
-            draw: [...((loaded.data?.elements ?? []) as unknown as Draw)],
-          }
-        )
+        return left.signal.aborted ? null : loaded
       }
-      const show = ({ draw, dirty, basedOn }: Loaded) => {
-        mine.draw = draw
-        say(`page ${page.n} shows ${draw.join(" ") || "nothing"}`)
-        owner.prime(draw, dirty, basedOn)
-      }
+      const drawingOf = (loaded: { data: unknown }) =>
+        ((loaded.data as { elements: Draw } | null)?.elements ?? []).slice()
       // As the canvas does when the server has a version that was never here.
       let loading = false
       const follow = async () => {
         if (loading || !mine.draw || !owner.getState().outdated) return
         loading = true
-        const loaded = await load()
+        const loaded = await load((project) => loadSaved(id, project, store))
         loading = false
-        if (loaded && owner.getState().outdated) show(loaded)
-        else void follow()
+        if (!loaded || !owner.getState().outdated) return void follow()
+        mine.draw = filledIn(drawingOf(loaded))
+        say(`page ${page.n} follows: ${mine.draw.join(" ")}`)
+        owner.replaced(mine.draw, loaded.basedOn)
+        page.made = null
+        panel(page)
       }
-      owner.subscribe(() => void follow())
-      void load(owner.held()).then((loaded) => {
-        if (!loaded) return
-        show(loaded)
-        owner.setBusy(false)
+      owner.subscribe(() => {
         void follow()
+        panel(page)
       })
+      const held = owner.held()
+      void load((project) => loadScene(id, project, held, store)).then(
+        (loaded) => {
+          if (!loaded) return
+          const draw = drawingOf(loaded)
+          owner.prime(draw, loaded.dirty, loaded.basedOn, loaded.work)
+          mine.draw = filledIn(draw)
+          say(`page ${page.n} shows ${mine.draw.join(" ") || "nothing"}`)
+          owner.edited(mine.draw)
+          owner.setBusy(false)
+        }
+      )
       hear(page)
     })
 
@@ -441,78 +477,47 @@ async function play(seed: number, options: Options) {
     if (!screen) return
     screen.owner.serverHas(convex.projects.get(screen.id)?.sceneFileId ?? null)
     page.interview = interview() && structuredClone(interview())
-    void makeWhatIsAsked(page, screen)
+    panel(page)
   }
-  // As the panel does when a question with a change arrives.
-  const makeWhatIsAsked = async (page: Page, screen: Screen) => {
-    const change = changeIn(page.interview)
-    if (!change || change.applied !== undefined || screen.id !== "d") return
-    if (page.making) return
-    page.making = true
-    const first = askedHere("talk", change.turns)
-    await new Promise<void>((r) => later(r, first || eachMakesIt ? 0 : 2000))
-    const isOver = () => {
-      const last = changeIn(page.interview)
-      return (
-        screen.left ||
-        last?.turns !== change.turns ||
-        last.applied !== undefined
-      )
-    }
-    if (eachMakesIt) {
-      if (screen.draw && !isOver()) {
-        screen.draw = [...screen.draw, change.name]
-        screen.owner.edited(screen.draw)
-        await overNetwork(delay)
-        const turns = interview()!.turns.map((t) =>
-          "change" in t && t.change === change.name
-            ? { ...t, applied: true }
-            : t
-        )
-        convex.interviews.set("talk", { ...talk, ...interview(), turns })
-        tell()
-      }
-    } else
-      await makeChange({
-        owner: watched(page, screen.owner),
-        make: (draw) => [...draw, change.name],
-        commit: (save) => commitChange(page, change.turns, true, save),
-        isOver,
-      })
-    page.making = false
-    if (page.screen && page.screen !== screen) hear(page)
-  }
-  const commitChange = (
-    page: Page,
-    turns: number,
-    made: boolean,
-    save: { file: string; from: string | null }
-  ) =>
-    send(async () => {
-      const taken = await convex.run<boolean>(changeDrawing, {
-        id: "talk",
-        turnIndex: turns - 1,
-        made,
-        from: save.from,
-        storageId: save.file,
-        sceneHash: "",
-        graph: "",
-      })
-      const what = made ? "changes" : "undoes a change of"
-      say(
-        `page ${page.n} ${what} d: ${taken ? contentOf("d")?.join(" ") : "no"}`
-      )
-      if (taken) contentOf("d")!.forEach((e) => had.add(e))
-      tell()
-      return taken
+  /** As the panel does, each time something changed. */
+  const panel = (page: Page) => {
+    const { screen, interview, made } = page
+    const asked = screen?.id === "d" ? changeAsked(interview) : null
+    const ready = screen?.owner.getState().ready && made?.key !== asked?.key
+    const waitsFor = asked && ready ? `${asked.key} ${page.load}` : ""
+    if (waitsFor === (page.waits?.for ?? "")) return
+    page.waits?.over.abort()
+    page.waits = null
+    if (!asked || !waitsFor) return
+    const over = new AbortController()
+    page.waits = { for: waitsFor, over }
+    const { store } = page.tab
+    const isMine = eachMakesIt
+      ? Promise.resolve(true)
+      : store.askedHere("d", "talk", asked.key, over.signal)
+    void isMine.then((mine) => {
+      if (mine && !over.signal.aborted) later(() => make(page, asked.key))
     })
+  }
+  const make = (page: Page, key: number) => {
+    const { screen, interview } = page
+    if (!screen || !canMake(screen.owner, interview, "talk", key)) return
+    const asked = changeAsked(interview)!
+    const before = screen.draw!
+    const of = changeOf("talk", asked)
+    const add = (draw: Draw) => [...draw, `${asked.turn.text}?`]
+    say(`page ${page.n} makes ${asked.turn.text}`)
+    page.made = { key, of, before }
+    screen.owner.change(add, { ...of, made: true })
+  }
 
   const leave = (page: Page) =>
     on.run(page, () => {
       if (!page.screen) return
-      page.screen.left = true
+      page.screen.left.abort()
       page.screen.owner.close()
-      page.screen = null
+      page.screen = page.made = null
+      panel(page)
     })
   const forget = (page: Page) => {
     for (const id of convex.projects.keys())
@@ -522,44 +527,27 @@ async function play(seed: number, options: Options) {
     say(`page ${page.n} reloads`)
     on.run(page, () => page.screen?.owner.persist())
     const safe = everywhere()
-    for (const id of convex.projects.keys())
-      for (const e of copyIn(page, id)) safe.add(e)
     for (const other of pages)
-      if (other !== page)
-        for (const id of convex.projects.keys())
-          for (const e of [
-            ...copyIn(other, id),
-            ...(other.screen?.draw ?? []),
-            ...heldBy(other, id),
-          ])
-            safe.add(e)
+      for (const id of convex.projects.keys())
+        for (const e of [
+          ...copiesIn(other, id).flat(),
+          ...(other === page
+            ? []
+            : [...(other.screen?.draw ?? []), ...heldBy(other, id)]),
+        ])
+          safe.add(e)
     for (const e of drawn)
       if (!safe.has(e) && !given.has(e)) {
         if (!wasFull) wrong(`reloading lost ${e}`)
         drawn.delete(e)
       }
-    // Known: a change may still arrive after the page that sent it is gone. What
-    // is drawn in that moment does not have it, and is kept apart.
-    if (page.changing) excused = true
     forget(page)
     const id = page.screen?.id ?? home()
-    if (page.screen) page.screen.left = true
-    page.load = ++ids
-    page.making = page.changing = false
+    page.screen = null
+    page.tab.die()
+    enter(page)
     open(page, id)
   }
-  const watched = (page: Page, owner: Autosave<Draw, Draw>) => ({
-    ...owner,
-    change: (async (...args) => {
-      page.changing = true
-      const { load } = page
-      try {
-        return await owner.change(...args)
-      } finally {
-        if (page.load === load) page.changing = false
-      }
-    }) as typeof owner.change,
-  })
   const heldBy = (page: Page, id: string) => {
     const nobody = { held: () => null, discard: () => {} }
     type Holder = Pick<Autosave<Draw, Draw>, "held" | "discard">
@@ -572,15 +560,14 @@ async function play(seed: number, options: Options) {
     return [...convex.projects.keys()][0]
   }
   const duplicate = () => {
-    const page = pick(pages)
+    const page = active1()
     if (!page.screen?.draw || convex.projects.size >= 10) return
     const id = `copy${++edits}`
     say(`page ${page.n} duplicated as ${id}`)
     put(id)
     const json = toJson(page.screen.draw)
-    on.run(page, () =>
-      writeMirror(id, { json, basedOn: [null], dirty: true, savedAt: now })
-    )
+    const work = { drawn: true, decided: [] }
+    on.run(page, () => page.tab.store.keep(id, json, [null], work))
     leave(page)
     open(page, id)
   }
@@ -592,7 +579,7 @@ async function play(seed: number, options: Options) {
     for (const page of pages)
       for (const e of [
         ...(contentOf(id) ?? []),
-        ...copyIn(page, id),
+        ...copiesIn(page, id).flat(),
         ...heldBy(page, id),
         ...(page.screen?.id === id ? (page.screen.draw ?? []) : []),
       ])
@@ -607,33 +594,28 @@ async function play(seed: number, options: Options) {
   }
   const ask = async () => {
     if (interview()?.status !== "awaiting_answer") return
-    const page = pick(pages)
+    const page = active1()
+    if (page.screen?.id !== "d") return
     const turns = interview()!.turns.length
-    const args = { id: "talk" }
-    on.run(page, () => askingFor("talk", turns + 2))
-    await convex.run(submitAnswer, { ...args, answer: "yes" })
-    const change = `i${++edits}`
-    say(`asked on page ${page.n}; the interviewer wants ${change}`)
-    const turn = { role: "assistant", kind: "question", change, ops: [{}] }
-    await convex.run(appendAssistantTurn, { ...args, turn })
+    on.run(page, () => page.tab.store.asking("d", "talk", turns + 2))
+    await convex.run(submitAnswer, { id: "talk", answer: "yes" })
+    const text = `i${++edits}`
+    say(`asked on page ${page.n}; the interviewer wants ${text}`)
+    const turn = { role: "assistant", kind: "question", text, ops: [{}] }
+    await convex.run(appendAssistantTurn, { id: "talk", turn })
     tell()
   }
-  const undo = async () => {
-    const page = pick(pages)
-    const change = changeIn(page.interview)
-    const { screen } = page
-    if (!change?.applied || screen?.id !== "d" || !screen.draw) return
-    if (!screen.draw.includes(change.name)) return
-    say(`page ${page.n} undoes ${change.name}`)
-    given.add(change.name)
-    const end = now + 15_000
-    void on.run(page, () =>
-      makeChange({
-        owner: watched(page, screen.owner),
-        make: (draw) => draw.filter((e) => e !== change.name),
-        commit: (save) => commitChange(page, change.turns, false, save),
-        isOver: () => now > end || screen.left,
-      })
+  const undo = () => {
+    const page = active1()
+    const { screen, made } = page
+    if (!screen?.draw || !made) return
+    if (made.key !== changeAsked(page.interview)?.key) return
+    say(`page ${page.n} undoes ${made.of.text}`)
+    // As on `master`: with what was drawn since the change.
+    for (const e of screen.draw) if (!made.before.includes(e)) given.add(e)
+    page.made = null
+    on.run(page, () =>
+      screen.owner.change(() => made.before, { ...made.of, made: false })
     )
   }
 
@@ -670,7 +652,7 @@ async function play(seed: number, options: Options) {
       [
         8,
         () => {
-          const page = pick(pages)
+          const page = active1()
           const { screen } = page
           if (!screen?.draw) return
           const edit = `${random() < 0.3 ? "c" : "a"}${++edits}`
@@ -683,14 +665,16 @@ async function play(seed: number, options: Options) {
             // In the middle of the next shape for a while.
             screen.owner.setBusy(true)
             // A canvas that is gone says nothing more.
-            later(() => screen.left || screen.owner.setBusy(false), 2500)
+            later(() => {
+              if (!screen.left.signal.aborted) screen.owner.setBusy(false)
+            }, 2500)
           })
         },
       ],
       [0.5, duplicate],
       [0.4, remove1]
     )
-  if (interviewer) acts.push([2, ask], [0.5, undo])
+  if (interviewer) acts.push([2, ask], [handsOff ? 0 : 1, undo])
   if (trouble)
     acts.push(
       [1, () => say(`uploads ${(up = !up) ? "work" : "fail"}`)],
@@ -698,7 +682,8 @@ async function play(seed: number, options: Options) {
       [
         1,
         () => {
-          say(`browser storage ${(full = !full) ? "full" : "free"}`)
+          fill(!full)
+          say(`browser storage ${full ? "full" : "free"}`)
           wasFull ||= full
         },
       ],
@@ -712,10 +697,10 @@ async function play(seed: number, options: Options) {
         2,
         async () => {
           if (!convex.projects.has("d")) return
-          const draw = [...other.draw, `${pick(["a", "c"])}${++edits}x`]
+          const draw = [...other.draw, `${pick(["a", "c"])}${++edits}x?`]
           const file = convex.store(toJson(draw))
           const saved = await commit("other device", "d", file, [other.file])
-          if (saved?.id === "d") other = { draw, file }
+          if (saved?.id === "d") other = { draw: filledIn(draw), file }
           else look()
         },
       ]
@@ -752,14 +737,15 @@ async function play(seed: number, options: Options) {
   if (!problem) {
     say("calm")
     up = down = true
-    full = loses = false
+    loses = false
+    fill(false)
     delay = 50
     for (const page of pages) if (!page.screen) open(page, home())
     await pass(60_000)
     pages.forEach(isShown)
     for (const page of pages) {
-      const unsaved = [...convex.projects.keys()].filter((id) =>
-        on.run(page, () => readMirror(id)?.dirty)
+      const unsaved = [...convex.projects.keys()].filter(
+        (id) => copiesIn(page, id).length
       )
       for (const id of [...unsaved, home()]) {
         leave(page)
@@ -768,9 +754,22 @@ async function play(seed: number, options: Options) {
         isShown(page)
       }
     }
-    const waiting = changeIn(interview())
-    if (waiting && waiting.applied === undefined)
-      wrong(`${waiting.name} is still waiting`)
+    for (const page of pages)
+      for (const id of convex.projects.keys())
+        if (copiesIn(page, id).length) wrong(`${id} is still unsaved here`)
+    const waiting = changeAsked(interview())
+    if (waiting && waiting.turn.applied === undefined) {
+      // This browser had no room to note where the answer was given.
+      if (!wasFull) wrong(`${waiting.turn.text} is still waiting`)
+      // Somebody presses the button that is there then.
+      leave(pages[0])
+      open(pages[0], "d")
+      await pass(60_000)
+      on.run(pages[0], () => make(pages[0], waiting.key))
+      await pass(60_000)
+      if (changeAsked(interview())?.turn.applied !== true)
+        wrong(`${waiting.turn.text} cannot be made`)
+    }
     const there = everywhere()
     for (const e of drawn)
       if (!there.has(e) && !given.has(e)) wrong(`${e} is nowhere`)
@@ -779,7 +778,7 @@ async function play(seed: number, options: Options) {
     leave(page)
     forget(page)
   }
-  return { seed, problem, log, copies: copies && (handsOff || !excused) }
+  return { seed, problem, log, copies }
 }
 
 const RUNS = Number(process.env.SAVING_RUNS ?? 500)
@@ -809,6 +808,14 @@ test.each<[string, Options]>([
   [
     "two devices, nobody draws",
     { pages: 2, interviewer: true, handsOff: true },
+  ],
+  [
+    "two devices, one person who draws on one",
+    { pages: 2, active: 1, interviewer: true },
+  ],
+  [
+    "three tabs of one browser, one person who draws in one",
+    { pages: 3, tabs: true, active: 1, interviewer: true },
   ],
   [
     "three tabs of one browser, nobody draws",
@@ -844,6 +851,11 @@ test.each<[string, Options]>([
   ["a device", { device: true }],
   ["a page", { pages: 2 }],
   ["a page, an interviewer", { pages: 2, interviewer: true }],
+  ["two more tabs", { pages: 3, tabs: true, interviewer: true }],
+  [
+    "two more tabs, trouble",
+    { pages: 3, tabs: true, interviewer: true, trouble: true },
+  ],
   ["a page, a device", { pages: 2, device: true, trouble: true }],
   [
     "a page, an interviewer, trouble",
@@ -861,12 +873,14 @@ test.each<[string, Options]>([
 )
 
 // 01db032: with an interview open twice, every page made the change and saved
-// it, and a second drawing appeared although nobody drew.
-test("when each page makes the interviewer's change, there are two drawings", async () => {
+// it, and a second drawing appeared although nobody drew. Now the server alone
+// would prevent that.
+test("even when each page makes the change, it is there once", async () => {
   const options = { pages: 2, interviewer: true, handsOff: true }
-  const r = await playAll({ ...options, eachMakesIt: true }, 100)
-  expect(r.copied).toBeGreaterThan(50)
-})
+  const r = await playAll({ ...options, eachMakesIt: true })
+  expect(r.broken, told(r.first)).toBe(0)
+  expect(r.copied, told(r.copy)).toBe(0)
+}, 60_000)
 
 // be085a0: the last save won, whatever it replaced. Without the rule these
 // sequences find that, so the tests above can fail.

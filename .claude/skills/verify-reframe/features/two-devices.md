@@ -5,14 +5,15 @@ When one drawing is open in two places and changed in one, the other shows the c
 ## Sub-features
 
 - `two-devices-follow` shows what the other device saved, without a message, and leaves the view and the selection as they are.
-- `interview-open-twice` makes a change by the interviewer once, whatever number of pages has the interview open, and also when a page stops halfway.
+- `interview-open-twice` makes a change by the interviewer once, on the page that was answered on. The others follow. When that page is gone, another one offers it.
+- `second-tab` opens a tab right after an edit, and closes one right after an edit.
 - `two-devices-rescue` shows the newer drawing, and says in one line, with a link, where the work done here went.
 - `two-devices-reopen` does the same for unsaved work that this browser still had from before.
 - `two-devices-at-once` keeps both of two saves that arrive at the same moment.
 - `two-devices-limit` keeps rescued work beyond the 10 drawings a person may make, up to 20.
 - `two-devices-full` is at 20 drawings: it says that one has to be deleted, keeps the work in the browser, and saves it by itself once there is room.
 - `two-devices-while-typing` waits with showing the newer drawing until a text on the canvas is finished. *Not driven.*
-- `two-devices-interview` leaves the open panel as it is when the newer drawing arrives: a half-typed answer, the focus. A change by the interviewer waits for unsaved work, and is then made in the newer drawing.
+- `two-devices-interview` leaves the open panel as it is when the newer drawing arrives: a half-typed answer, the focus. A change by the interviewer waits for the newer drawing, and is made in that.
 
 ## How to get to it (user POV)
 
@@ -22,11 +23,13 @@ When one drawing is open in two places and changed in one, the other shows the c
 
 Preconditions: the baseline.
 
-Run `node .claude/skills/verify-reframe/scripts/drive.mjs two-devices two-devices-follow interview-open-twice two-devices-interview`. It takes about six minutes.
+Run `node .claude/skills/verify-reframe/scripts/drive.mjs two-devices two-devices-follow second-tab interview-open-twice two-devices-interview`. It takes about seven minutes.
 
-- **Only look.** The second device has a shape selected and is scrolled. The first one draws; the shape appears on the second, whose view and selection stay. Undo there does nothing. For 12 s the row keeps its file: neither saves it again. Drawing on there goes on in the same drawing. While a shape is held with the mouse, nothing is replaced.
-- **The interview on three pages.** Two devices and a second tab. `goesOn` adds a question that brings a change. All three show one `Shop`, there is one drawing, no message and no banner, and one page offers `Undo`. The undo arrives on all.
+- **Only look.** The second device has a shape selected and is scrolled. The first one draws; the shape appears on the second, whose view and selection stay. Undo there does nothing. For 12 s the row keeps its file: neither saves it again. Drawing on there goes on in the same drawing. While a shape is dragged, nothing is replaced; then both versions are kept.
+- **The interview on three pages.** Two devices and a second tab; one is answered on. All three show one `Shop`, there is one drawing, no message and no banner, and that page offers `Undo`. The undo arrives on all.
 - **A page that stops.** Its upload is held, it is reloaded, and the change is there once.
+- **A device that is gone.** It is cut off and closed after the answer. After about 10 s the other one offers `Do it here`, and then the change is there once.
+- **A second tab.** It is opened 0 to 0.9 s after an edit, four times: it shows the edit, and there is one drawing. A tab is closed right after an edit: the other one shows it within about 10 s.
 - **Draw on both.** Uploads of the first device are held while it draws, and the second one saves first. `projects` gets a second row, `Untitled (other version)`, and the first row keeps its file.
 - **See the newer one.** The first device now shows what the second one drew, and `This drawing was changed somewhere else too. Your version is saved as …`.
 - **Follow the link.** It opens the other version. Together the two have all three shapes. Drawing on there makes no third.
@@ -43,6 +46,6 @@ Run `node .claude/skills/verify-reframe/scripts/drive.mjs two-devices two-device
 - An open page follows within a second. For two versions, hold its uploads (`hold`) before it draws.
 - Compare shapes by `id`. A drawing may open scrolled, so places differ per device.
 - The older drawing stays until the newer one is loaded, and the message comes with the newer one. `poll`.
-- Questions and the nine rows are put in the database with `add` and `ask`, since a real question needs a paid key. Never click an answer: that sends a request to the provider.
+- The nine rows are put in the database with `add`.
 - `projects` has the rows of every visitor of this instance. Use `drawingsWith(id)`.
 - Without the rule, the second save wins and a shape is gone: put `saveScene` and the client files of `be085a0` in `app/` to see the journey fail.
