@@ -717,7 +717,7 @@ export function InterviewPanel({
                 </>
               ) : (
                 <>
-                  {(change ? change.failed : offered) && (
+                  {undecided && (change ? change.failed : offered) && (
                     <Button
                       size="sm"
                       onClick={takeOver}
