@@ -1484,6 +1484,14 @@ class Assembly {
   private addCollections() {
     const mongo = this.nodes.has("database:mongodb")
     const sql = this.sqlDatabase()
+    // `model("User")` keeps its documents in the collection `users`.
+    const modelled = new Map(
+      [...this.nodes.values()].flatMap((n) =>
+        n.kind === "table" && n.parent === "database:mongodb"
+          ? [[alike(n.name), n.name] as const]
+          : []
+      )
+    )
     for (const [p, f] of this.facts) {
       const unit = this.unitOf.get(p)
       for (const [name, d] of Object.entries(f.decls)) {
@@ -1502,7 +1510,7 @@ class Assembly {
           if (mongo && c.method === "collection") {
             const id = this.addTable(
               "database:mongodb",
-              table,
+              modelled.get(alike(table)) ?? table,
               { file: p, line: c.line },
               undefined
             )

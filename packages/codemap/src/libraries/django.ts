@@ -14,6 +14,7 @@ import {
 /** What base classes that are not in the project bring along. */
 const BUILT_IN: Partial<Record<string, string[]>> = {
   TimeStampedModel: ["created", "modified"],
+  SoftDeleteModel: ["deleted_at", "restored_at", "transaction_id"],
   AbstractBaseUser: ["password", "last_login"],
   PermissionsMixin: ["is_superuser"],
   AbstractUser: [
@@ -29,6 +30,15 @@ const BUILT_IN: Partial<Record<string, string[]>> = {
     "date_joined",
   ],
 }
+
+/** What django-simple-history adds to a copy of the table. */
+const HISTORY = [
+  "history_id",
+  "history_date",
+  "history_change_reason",
+  "history_type",
+  "history_user",
+]
 
 function meta(members: Member[]) {
   const own = members.find((m) => m.name === "Meta")?.value
@@ -107,7 +117,7 @@ export const django: Library = {
   name: "Django",
   modules: /^django(\.|$)/,
   beyond:
-    /^(model_utils|django_extensions|mptt|treebeard|polymorphic|wagtail|parler|modelcluster|simple_history|oscar|taggit|ordered_model|solo)(\.|$)/,
+    /^(model_utils|django_extensions|mptt|treebeard|polymorphic|wagtail|parler|modelcluster|simple_history|oscar|taggit|ordered_model|solo|django_softdelete|softdelete|safedelete)(\.|$)/,
   database: () => "sql",
   settings: (name, value, file, link) => {
     if (name !== "DATABASES") return []
@@ -199,12 +209,37 @@ export const django: Library = {
       if (!name) {
         return [{ unreadable: `the name of the table of ${shape.name}` }]
       }
+      const own: TableClaim = {
+        name,
+        fields: [...inherited, ...fields],
+        partial: !all,
+        refs,
+      }
+      const history = members
+        .flatMap((m) => (m.value ? link.marks([m.value], m.file) : []))
+        .find(
+          (x) =>
+            /^simple_history(\.|$)/.test(x.origin.module) &&
+            /^HistoricalRecords/.test(x.origin.path.at(-1) ?? "")
+        )
+      if (!history) return [own]
+      // Every version of a row is kept in a second table.
+      const called = history.call && byName(history.call.args, "table_name")
+      const second = called
+        ? link.text(called, history.file)
+        : `${labelOf(shape, file, link)}_historical${shape.name.toLowerCase()}`
+      if (!second)
+        return [own, { unreadable: `the history table of ${shape.name}` }]
+      const added = HISTORY.map((name) => ({ name, type: "" }))
       return [
+        own,
         {
-          name,
-          fields: [...inherited, ...fields],
-          partial: !all,
-          refs,
+          name: second,
+          joins: true,
+          fields: own.fields && [...own.fields, ...added],
+          partial: own.partial,
+          refs: own.refs,
+          at: { file: history.file, line: history.call?.line ?? shape.line },
         },
       ]
     },

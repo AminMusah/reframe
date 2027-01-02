@@ -10,7 +10,7 @@ import {
   called,
   clip,
   show,
-  within,
+  parts,
   type Call,
   type Entry,
   type Member,
@@ -635,20 +635,26 @@ export class Linker {
     return this.values(value, file)[0] ?? { value, file }
   }
 
-  /** Every value inside a value, also in the variables it is made from. */
+  /**
+   * Every value inside a value, each once, also in the variables it is made
+   * from. What a function gives is only mentioned: `() => users.id` leads to
+   * another table, which is not part of this one.
+   */
   inside(value: Value, file: string): Found[] {
     return this.once<Found[]>("inside", value, [], () => {
-      const out: Found[] = []
-      for (const v of within(value)) {
-        out.push({ value: v, file })
+      const out = new Map<Value, Found>()
+      const todo: Found[] = [{ value, file }]
+      for (let next = todo.pop(); next; next = todo.pop()) {
+        if (out.has(next.value)) continue
+        out.set(next.value, next)
+        const { value: v, file } = next
+        if (v.is === "function") continue
+        for (const part of parts(v)) todo.push({ value: part, file })
         if (v.is !== "name") continue
-        for (const f of this.values(v, file)) {
-          if (f.value !== v && f.value.is !== "module") {
-            out.push(...this.inside(f.value, f.file))
-          }
-        }
+        for (const f of this.values(v, file))
+          if (f.value.is !== "module") todo.push(f)
       }
-      return out
+      return [...out.values()]
     })
   }
 

@@ -4,6 +4,14 @@ export const snake = (name: string) =>
     .replace(/([a-z\d])([A-Z])|([A-Z])([A-Z][a-z])/g, "$1$3_$2$4")
     .toLowerCase()
 
+/** Hibernate's rule: `URLShortener` stays one word, and so does `OrderX`. */
+export const snakeJava = (name: string) =>
+  name.replace(/(?<=[a-z\d])[A-Z](?=[a-z\d])/g, "_$&").toLowerCase()
+
+/** Doctrine's: `OAuth2Client` is oauth2_client. */
+export const snakeDoctrine = (name: string) =>
+  name.replace(/(?<=[a-z\d])[A-Z]/g, "_$&").toLowerCase()
+
 /** `OrderItem`, `order_items` and `shop.order_item` are one table. */
 export const alike = (name: string) =>
   name

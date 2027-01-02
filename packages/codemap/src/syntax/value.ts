@@ -175,28 +175,26 @@ export function called(
 /** Every value inside a value, itself first. */
 export function* within(v: Value): Generator<Value> {
   yield v
+  for (const part of parts(v)) yield* within(part)
+}
+
+/** The values that a value is directly made of. */
+export function parts(v: Value): Value[] {
   switch (v.is) {
     case "member":
-      yield* within(v.of)
-      break
+      return [v.of]
     case "call":
-      yield* within(v.callee)
-      for (const a of v.args) yield* within(a)
-      break
+      return [v.callee, ...v.args]
     case "record":
-      for (const e of v.entries) yield* within(e.value)
-      for (const s of v.spreads) yield* within(s)
-      break
+      return [...v.entries.map((e) => e.value), ...v.spreads]
     case "joined":
-      for (const p of v.parts) yield* within(p)
-      break
+      return v.parts
     case "list":
-      for (const i of v.items) yield* within(i)
-      break
+      return v.items
     case "either":
-      for (const o of v.options) yield* within(o)
-      break
+      return v.options
     case "function":
-      if (v.gives) yield* within(v.gives)
+      return v.gives ? [v.gives] : []
   }
+  return []
 }
