@@ -10,7 +10,7 @@ import { memoryConvex } from "@/convex/memory.fake"
 import { saveScene } from "@/convex/projects"
 
 import { createAutosave, IDLE_MS } from "./autosave"
-import { canMake, changeAsked, changeOf } from "./interviewer-change"
+import { canMake, changeAsked, changeOf, isCurrent } from "./interviewer-change"
 import type { BasedOn, Work } from "./scene-store"
 
 /** Pages with one drawing open, whose interviewer wants a shop in it. */
@@ -231,4 +231,24 @@ test("a page that hears late of its own save does not take it for another's", as
   expect(owner.getState().outdated).toBe(true)
   owner.setBusy(true)
   expect(owner.getState().outdated).toBe(false)
+})
+
+// While the earlier one counted as the one that is open, the next was not made.
+test("a change before a question is open until that brings one of its own", () => {
+  const made = { of: { interview: "i", turn: 0, text: "Shop" }, kind: "edit" }
+  const edit = { role: "assistant", kind: "edit", text: "Shop", ops: [{}] }
+  const answer = { role: "user", answer: "" }
+  const next = { role: "assistant", kind: "question", text: "?" }
+  const after = (...turns: object[]) =>
+    isCurrent(made, {
+      ...talk(),
+      turns: turns as Doc<"interviews">["turns"],
+    })
+  expect(after(edit)).toBe(true)
+  expect(after(edit, answer, next)).toBe(true)
+  expect(after(edit, answer, { ...next, ops: [{}] })).toBe(false)
+  expect(after(edit, answer, next, answer, next)).toBe(false)
+  expect(isCurrent({ ...made, kind: "question" }, talk())).toBe(true)
+  made.of.interview = "another"
+  expect(after(edit)).toBe(false)
 })

@@ -38,6 +38,22 @@ export const changeOf = (
   { turn, key }: { turn: ChangeTurn; key: number }
 ): Omit<Decision, "made"> => ({ interview, turn: key - 1, text: turn.text })
 
+/**
+ * Is that the change to talk about now? The one that came with the latest turn,
+ * or else the standalone edit just before a question: Undo is offered until the
+ * next answer.
+ */
+export function isCurrent(
+  made: { of: Omit<Decision, "made">; kind: string },
+  interview: Pick<Doc<"interviews">, "_id" | "status" | "turns">
+): boolean {
+  if (made.of.interview !== interview._id) return false
+  const asked = changeAsked(interview)
+  return asked
+    ? asked.key === made.of.turn + 1
+    : made.kind === "edit" && made.of.turn + 3 === interview.turns.length
+}
+
 type Asked = { turn: ChangeTurn; key: number }
 type Owner = Pick<Autosave<unknown, unknown>, "decided" | "getState">
 

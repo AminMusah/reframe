@@ -33,6 +33,7 @@ import {
   canMake,
   changeAsked,
   changeOf,
+  isCurrent,
   isUndecided,
   OFFER_MS,
 } from "@/lib/interviewer-change"
@@ -133,13 +134,8 @@ export function InterviewPanel({
   const nodeCount = scene?.graph.nodes.length ?? 0
   const interviewId = interview?._id
 
-  // What was done on this page about that change, or about the standalone edit
-  // just before a question: Undo is offered until the next answer.
   const change =
-    changeState?.of.interview === interviewId &&
-    changeState &&
-    (changeKey === changeState.of.turn + 1 ||
-      (changeState.kind === "edit" && changeState.of.turn + 3 === turnCount))
+    changeState && interview && isCurrent(changeState, interview)
       ? changeState
       : null
 

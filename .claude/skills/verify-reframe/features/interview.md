@@ -33,7 +33,7 @@ Run `node .claude/skills/verify-reframe/scripts/drive.mjs interview interview-an
 - **Save key.** `Start the interview` is there and can be clicked within 4 s.
 - **Privacy.** The key is in no row of `projects` or `interviews`.
 - **Answer.** `Customers` is pressed. `Shop` is in the drawing at once, and the interview goes on by itself after a change without a question.
-- **Redraw.** Two boxes appear with `Keep it`. After that the interview is about the version the server has.
+- **Redraw.** Two boxes appear with `Keep it`. After that `Stock` comes without a question and `Till` with the next one. The interview is about the version the server has.
 - **Slow connection.** Both changes are on the canvas within 2 s of their question, and in the end on another device.
 - **Undo.** `Shop` is gone at once. A shape drawn right after it is there on another device.
 - **Right click.** The page starts an interview, follows another device, and makes a change.

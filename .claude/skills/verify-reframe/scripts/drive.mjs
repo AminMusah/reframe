@@ -986,7 +986,8 @@ const journeys = {
         addsFirst("Shop"),
         question("What is next?"),
         redraws,
-        question("Is that the flow?"),
+        addsFirst("Stock"),
+        adds("Till"),
       ],
       sketch: twoBoxes,
     })
@@ -1011,11 +1012,22 @@ const journeys = {
       await labels(me.page)
     )
     await keep.click()
-    await me.page.getByText("Is that the flow?").waitFor()
+    await me.page.getByText("What is in Till?").waitFor()
+    const all = ["Alpha", "Beta", "Shop", "Stock", "Till"]
+    await poll(
+      () => labels(me.page),
+      (now) => same(now.sort(), all)
+    )
+    await proof.see(
+      "a change without a question and one with the next are both made",
+      same((await labels(me.page)).sort(), all),
+      me.page,
+      await labels(me.page)
+    )
     await poll(me.saveLabel, (l) => l === "")
     await poll(() => interviewOf(id).sceneHash === saved(id).sceneHash, Boolean)
     await proof.see(
-      "the interview goes on with the drawing that was kept",
+      "the interview is about the drawing as it is now",
       interviewOf(id).sceneHash === saved(id).sceneHash &&
         drawingsWith(id).length === 1,
       me.page
