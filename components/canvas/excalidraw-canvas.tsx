@@ -34,7 +34,7 @@ const DRAWINGS = "drawings"
 
 export type CanvasProps = {
   projectId: Id<"projects">
-  project: { name: string; sceneHash?: string; sceneUrl: string | null }
+  project: { name: string; sceneFileId?: string; sceneUrl: string | null }
   /** The interview panel, rendered inside Excalidraw's sidebar slot. */
   panel: React.ReactNode
   /** Open the panel as soon as the canvas is ready (an interview is underway). */

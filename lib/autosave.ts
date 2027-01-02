@@ -24,10 +24,11 @@ export type AutosaveDeps<Snapshot, Scene> = {
   toJson: (snapshot: Snapshot) => string
   toScene: (snapshot: Snapshot) => Scene
   hash: (scene: Scene) => Promise<string>
+  /** Gives the id that the server has it under. */
   upload: (
     saved: { json: string; sceneHash: string },
     snapshot: Snapshot
-  ) => Promise<void>
+  ) => Promise<string>
   mirror: {
     /**
      * Keep a copy in this browser that the server does not have yet. False
@@ -35,7 +36,7 @@ export type AutosaveDeps<Snapshot, Scene> = {
      */
     keep: (json: string) => boolean
     /** The server has exactly this copy; a newer one stays unsaved. */
-    confirm: (json: string, sceneHash: string) => void
+    confirm: (json: string, savedAs: string) => void
     clear: () => void
   }
   /** The server has no such drawing (any more), so trying again is no use. */
@@ -116,14 +117,14 @@ export function createAutosave<Snapshot, Scene>(
       const json = deps.toJson(snapshot)
       keep(json)
       const sceneHash = await describe(snapshot)
-      await deps.upload({ json, sceneHash }, snapshot)
+      const savedAs = await deps.upload({ json, sceneHash }, snapshot)
       uploading = false
       const newest = latest === null || deps.version(latest) === version
       // Without an edit since, what was written here meanwhile is the same work.
       if (!discarded) {
         // Nothing newer fitted here, so what is left is older than the server's.
         if (kept === null) deps.mirror.clear()
-        else deps.mirror.confirm(newest ? kept : json, sceneHash)
+        else deps.mirror.confirm(newest ? kept : json, savedAs)
       }
       if (newest) {
         stopTimers()
