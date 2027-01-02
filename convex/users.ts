@@ -67,8 +67,8 @@ export const purge = internalMutation({
       .query("interviews")
       .withIndex("by_ownerId", (q) => q.eq("ownerId", userId))
       .collect()) {
-      if (i.pngFileId) await deleteFile(ctx, i.pngFileId)
       await ctx.db.delete(i._id)
+      if (i.pngFileId) await deleteFile(ctx, i.pngFileId)
     }
     for (const b of await ctx.db
       .query("briefs")

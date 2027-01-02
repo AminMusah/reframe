@@ -1,4 +1,4 @@
-import { clearAllMirrors, clearMirror } from "./scene-store"
+import { forgetAllDrawings, forgetDrawing } from "./scene-store"
 
 /**
  * One owner of unsaved work per drawing, also while a drawing that was just
@@ -6,6 +6,12 @@ import { clearAllMirrors, clearMirror } from "./scene-store"
  * one drawing never overtake each other.
  */
 const owners = new Map<string, { discard: () => void }>()
+
+/** Where the work went that was done in a drawing changed elsewhere meanwhile. */
+export type Rescued = { id: string; name: string }
+const rescues = new Map<string, Rescued>()
+const listeners = new Set<() => void>()
+const tell = () => listeners.forEach((listener) => listener())
 
 export const openDrawings = {
   get<Owner extends { discard: () => void }>(
@@ -21,18 +27,32 @@ export const openDrawings = {
   release(id: string) {
     owners.delete(id)
   },
+  /** That work has a drawing of its own now. */
+  rescued(from: string, to: Rescued) {
+    rescues.set(from, to)
+    tell()
+  },
+  rescuedFrom: (id: string) => rescues.get(id) ?? null,
+  forgetRescued(id: string) {
+    rescues.delete(id)
+    tell()
+  },
+  subscribe(listener: () => void) {
+    listeners.add(listener)
+    return () => void listeners.delete(listener)
+  },
 }
 
 /** After a drawing is deleted on the server: forget its unsaved work everywhere. */
 export function discardDrawing(id: string) {
   owners.get(id)?.discard()
   owners.delete(id)
-  clearMirror(id)
+  forgetDrawing(id)
 }
 
 /** After the account is deleted: the same for every drawing. */
 export function discardAllDrawings() {
   owners.forEach((owner) => owner.discard())
   owners.clear()
-  clearAllMirrors()
+  forgetAllDrawings()
 }

@@ -10,7 +10,7 @@ import { graphIds, loadPng, toHistory } from "./helpers"
 
 /**
  * Run one interview turn. With `answer`, records it first (phase 1); without,
- * runs the model for a fresh or errored interview. The key is used for this
+ * runs the model for a fresh interview or again. The key is used for this
  * call only and never written anywhere.
  */
 export const step = action({
@@ -18,21 +18,23 @@ export const step = action({
     interviewId: v.id("interviews"),
     apiKey: v.string(),
     answer: v.optional(v.string()),
+    /** The turn that is answered, and which request this is. */
+    to: v.optional(v.string()),
+    askedBy: v.optional(v.string()),
   },
-  handler: async (ctx, { interviewId, apiKey, answer }) => {
-    if (answer !== undefined) {
-      await ctx.runMutation(api.interviews.submitAnswer, {
-        id: interviewId,
-        answer,
-      })
+  handler: async (ctx, { interviewId, apiKey, answer, to, askedBy }) => {
+    const id = interviewId
+    if (answer === undefined)
+      await ctx.runMutation(api.interviews.retry, { id, askedBy })
+    else {
+      const args = { id, answer, to, askedBy }
+      await ctx.runMutation(api.interviews.submitAnswer, args)
     }
     // Ownership is enforced by the query; the action never touches the DB directly.
     const interview = await ctx.runQuery(api.interviews.get, {
       id: interviewId,
     })
-    if (interview.status === "error") {
-      await ctx.runMutation(api.interviews.retry, { id: interviewId })
-    } else if (interview.status !== "thinking") {
+    if (interview.status !== "thinking") {
       throw new ConvexError({
         code: "not_thinking",
         message: "Interview is not waiting on the model",
@@ -78,6 +80,7 @@ export const step = action({
       await ctx.runMutation(internal.interviews.appendAssistantTurn, {
         id: interviewId,
         turn: stored,
+        askedBy,
       })
       return turn
     } catch (err) {
@@ -85,6 +88,7 @@ export const step = action({
       await ctx.runMutation(internal.interviews.setError, {
         id: interviewId,
         code,
+        askedBy,
       })
       return { kind: "error" as const, code }
     }

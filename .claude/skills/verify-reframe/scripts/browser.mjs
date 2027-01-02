@@ -20,6 +20,12 @@ export async function canvasReady(page) {
   await page
     .getByText("Loading scene")
     .waitFor({ state: "hidden", timeout: 30_000 })
+  // The text may not be there yet either.
+  await page.waitForFunction(
+    () => window.__reframe?.api.getAppState().isLoading === false,
+    undefined,
+    { timeout: 30_000 }
+  )
 }
 
 export async function visit(url) {
@@ -59,7 +65,7 @@ export class Device {
     const storageState = await this.context.storageState()
     for (const o of storageState.origins)
       o.localStorage = o.localStorage.filter(
-        (x) => !x.name.startsWith("reframe:scene:")
+        (x) => !/^reframe:(scene|asked):/.test(x.name)
       )
     const d = await Device.open(this.browser, this.url, {
       storageState,
@@ -70,9 +76,11 @@ export class Device {
   }
 
   /** Reading only. Nothing is ever put on the canvas this way. */
-  shapes = () =>
-    this.page.evaluate(() =>
+  shapes = () => this.shapesOn(this.page)
+  shapesOn = (page) =>
+    page.evaluate(() =>
       (window.__reframe?.api.getSceneElements() ?? []).map((e) => ({
+        id: e.id,
         type: e.type,
         stroke: e.strokeColor,
       }))

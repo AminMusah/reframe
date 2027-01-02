@@ -33,8 +33,13 @@ Each rule here has something that fails when it is broken. Add a rule only toget
 | Rule | Enforced by |
 | --- | --- |
 | What the interviewer can say, drawing edits included, is defined in `lib/llm/turn.ts` and derived everywhere else | ESLint in `convex/`; types |
+| A save never replaces a version it was not made from. The server decides (`saveScene`), and keeps both | `convex/projects.test.ts`; `lib/saving.random.test.ts` plays random edits, failures, reloads and second devices |
+| A stored file that any drawing or interview uses is never deleted, and never handed to another one. `deleteFile` and `requireFree` in `convex/helpers.ts` decide | ESLint, `storage.delete` in `convex/`; `convex/files.test.ts`, which also fails for a new field that keeps a file and is not looked at |
+| Unsaved work has one owner, `lib/autosave.ts`; React only subscribes. Its copy in the browser belongs to one page (`lib/page.ts`), and another page takes it only once that one is gone | `lib/autosave.test.ts`; `lib/two-owners.test.ts`; `lib/scene-store.test.ts` |
 | What a model answers in is made with `answerAs()` and has nothing a provider refused before: one object at the top, no `oneOf`, no key that may be left out | `lib/llm/portable.test.ts`; ESLint, `Output` import in `lib/` and `convex/` |
-| Unsaved work has one owner, `lib/autosave.ts`; React only subscribes | `lib/autosave.test.ts` |
+| The interviewer's change is made by the page that was answered on, at once, as an edit (`change` in `lib/autosave.ts`). Whether it was made or undone is saved with the drawing, never on its own (`decided` in `saveScene`) | `convex/interviews.test.ts`, `lib/interviewer-change.test.ts`, `lib/saving.random.test.ts` |
+| A turn of the interviewer goes by the id that the server gives it (`turnId` in `lib/interviewer-change.ts`), and a request for one by its name (`askedBy`). Never by place, number or words: after going back to an earlier question another turn has the same | `convex/interviews.test.ts`, `lib/interviewer-change.test.ts`, `lib/scene-store.test.ts`; `lib/saving.random.test.ts` goes back at random, and every turn there says the same words |
+| A change that the interview went on from is never dropped: it is saved, or kept as a drawing of its own (`wentOn`, `canMakeAgain`) | `lib/interviewer-change.test.ts`, `lib/saving.random.test.ts` |
 | Pages change through `useNavigation()` or `leaveTo()` only | ESLint, `next/navigation` and `location`; `lib/navigation.test.ts` |
 | A file that nothing uses is deleted, not kept for later | `scripts/unused.test.ts` |
 | The app reads the scanner's `view`, `protocol` and `types` only, and those use nothing else; the rest can bring the TypeScript compiler into the browser | ESLint, `packages/codemap` import |

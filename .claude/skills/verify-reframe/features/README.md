@@ -24,9 +24,10 @@ What a person can do in Reframe, and how to prove that it works. Read this first
 ## Features
 
 - [Draw and save](./save-drawing.md): drawing, saving by itself, reload, another device.
+- [Two devices](./two-devices.md): one drawing open in two places or tabs: the other one follows, two versions are both kept, also during an interview.
 - [Drawings](./drawings.md): rename, new, switch, delete.
 - [Keep work safe](./keep-work-safe.md): failed saves, drawings that do not load, changes from another device.
-- [Interview](./interview.md): the example, the key, starting. Answers need a paid key.
+- [Interview](./interview.md): the example, the key, answering, changes to the drawing, Undo, sketches. What a real model says needs a paid key.
 - [Live map](./live-map.md): a project as a diagram that follows its code.
 
 Not mapped yet: signing in and deleting the account (avatar, bottom left), ☰ for export, tidy up and Mermaid, and the phone layout.

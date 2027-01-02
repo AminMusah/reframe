@@ -6,10 +6,15 @@ import { useSearchParams } from "next/navigation"
 import * as React from "react"
 
 import { Canvas } from "@/components/canvas"
-import { InterviewPanel } from "@/components/interview-panel"
+import {
+  InterviewPanel,
+  type Drawing,
+  type MadeChange,
+} from "@/components/interview-panel"
 import { Button } from "@/components/ui/button"
 import { api } from "@/convex/_generated/api"
 import type { Id } from "@/convex/_generated/dataModel"
+import type { DrawingOwner } from "@/hooks/use-autosave"
 import { useNavigation } from "@/hooks/use-navigation"
 import type { SaveStatus } from "@/lib/autosave"
 import type { SerializedScene } from "@/lib/serializer"
@@ -56,10 +61,27 @@ function Project({ projectId }: { projectId: Id<"projects"> }) {
     },
     []
   )
-  const apiRef = React.useRef<ExcalidrawImperativeAPI | null>(null)
-  const onApi = React.useCallback((api: ExcalidrawImperativeAPI | null) => {
-    apiRef.current = api
-  }, [])
+  // Here and not in the panel, which is there only while it is open. Once
+  // another version is on the canvas, what was done here is not in that one.
+  const [change, setChange] = React.useState<MadeChange | null>(null)
+  const onReplaced = React.useCallback(
+    () =>
+      // One that is still being drawn, or could not be, is not in any version.
+      setChange((now) =>
+        now?.status === "working" || now?.status === "failed" ? now : null
+      ),
+    []
+  )
+  const [drawing, setDrawing] = React.useState<Drawing | null>(null)
+  const onApi = React.useCallback(
+    (api: ExcalidrawImperativeAPI, owner: DrawingOwner) =>
+      setDrawing({ api, owner }),
+    []
+  )
+  const latestInterview = React.useRef(interview)
+  React.useEffect(() => {
+    latestInterview.current = interview
+  }, [interview])
 
   if (!project) return null
 
@@ -82,12 +104,17 @@ function Project({ projectId }: { projectId: Id<"projects"> }) {
             projectName={project.name}
             scene={scene}
             sceneHash={sceneHash}
-            excalidrawApi={apiRef}
+            savedHash={project.sceneHash ?? null}
+            drawing={drawing}
+            change={change}
+            setChange={setChange}
+            latestInterview={latestInterview}
           />
         }
         onStatus={setStatus}
         onScene={onScene}
         onApi={onApi}
+        onReplaced={onReplaced}
       />
       <SaveStatusLabel status={status} />
     </div>
@@ -100,6 +127,7 @@ const STATUS_LABEL: Record<SaveStatus, string> = {
   saving: "Saving…",
   saved: "Saved",
   error: "Save failed — retrying",
+  "no-room": "No room to save this. Delete a drawing first.",
 }
 
 /** Bottom-centre, only while there is something to say. */
@@ -107,7 +135,13 @@ function SaveStatusLabel({ status }: { status: SaveStatus }) {
   const quiet = status === "idle" || status === "saved"
   return (
     <span
-      className="pointer-events-none absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-background/80 px-2.5 py-1 text-xs text-muted-foreground shadow-xs backdrop-blur transition-opacity duration-200"
+      className={cn(
+        "pointer-events-none absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full bg-background/80 px-2.5 py-1 text-xs text-muted-foreground shadow-xs backdrop-blur transition-opacity duration-200",
+        // The canvas lies over this label. What a person has to act on goes above
+        // it, and on a phone clear of the tools and the line about another version.
+        status === "no-room" &&
+          "bottom-56 z-121 w-max bg-background text-foreground sm:bottom-3"
+      )}
       style={{ opacity: quiet ? 0 : 1 }}
       aria-live="polite"
     >
@@ -117,7 +151,7 @@ function SaveStatusLabel({ status }: { status: SaveStatus }) {
           "size-1.5 rounded-full",
           status === "saving" && "animate-pulse bg-amber-500",
           status === "dirty" && "bg-amber-500",
-          status === "error" && "bg-destructive"
+          (status === "error" || status === "no-room") && "bg-destructive"
         )}
       />
       {STATUS_LABEL[status]}

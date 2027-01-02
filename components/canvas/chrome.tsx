@@ -42,7 +42,7 @@ import { NEW_ARROWS } from "@/lib/edits/route"
 import { useNavigation } from "@/hooks/use-navigation"
 import { PANEL, requestGenerate } from "@/lib/panel"
 import { discardDrawing } from "@/lib/open-drawings"
-import { writeMirror } from "@/lib/scene-store"
+import { sceneStore } from "@/lib/scene-store"
 
 const icon = (i: typeof Copy02Icon) => (
   <HugeiconsIcon icon={i} strokeWidth={2} size={16} />
@@ -122,7 +122,7 @@ export function Chrome({
       "local"
     )
     const id = await create({ name: `${projectName} copy` })
-    writeMirror(id, { json, dirty: true, savedAt: Date.now() })
+    sceneStore().keep(id, json, [null], { drawn: true, decided: [] })
     openDrawing(id)
   }
 

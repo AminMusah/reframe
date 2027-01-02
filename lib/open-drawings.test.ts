@@ -3,27 +3,21 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest"
 import { keepLoading, loadScene } from "@/components/canvas/load-scene"
 
 import { createAutosave, IDLE_MS, MAX_WAIT_MS } from "./autosave"
+import { fakeBrowser } from "./browser.fake"
 import { discardDrawing, openDrawings } from "./open-drawings"
-import {
-  clearMirror,
-  confirmMirror,
-  readMirror,
-  writeMirror,
-} from "./scene-store"
+import type { BasedOn, SceneStore } from "./scene-store"
 
 /** The owner of unsaved work together with the real copy in the browser. */
 
 type Drawing = { version: number; grid?: boolean }
 
-const store = new Map<string, string>()
+let browser: ReturnType<typeof fakeBrowser>
+let store: SceneStore
 beforeEach(() => {
   vi.useFakeTimers()
-  store.clear()
-  vi.stubGlobal("localStorage", {
-    getItem: (k: string) => store.get(k) ?? null,
-    setItem: (k: string, v: string) => void store.set(k, v),
-    removeItem: (k: string) => void store.delete(k),
-  })
+  browser = fakeBrowser()
+  store = browser.open().store
+  vi.stubGlobal("localStorage", browser.storage)
 })
 afterEach(() => {
   vi.useRealTimers()
@@ -32,14 +26,21 @@ afterEach(() => {
   openDrawings.release("a")
 })
 
-const dirty = (json: string) => ({
-  json,
-  dirty: true,
-  savedAt: 0,
-})
+const DRAWN = { drawn: true, decided: [] }
+const keep = (json: string, basedOn: BasedOn = [null]) =>
+  store.keep("a", json, basedOn, DRAWN)
+/** What is unsaved here. */
+const copy = () =>
+  JSON.parse(browser.storage.getItem(`reframe:scene:a:${pageId()}`) ?? "null")
+const pageId = () =>
+  Object.keys(browser.storage)
+    .find((k) => k.startsWith("reframe:scene:a:"))
+    ?.split(":")
+    .at(-1)
 
 function open(upload: () => Promise<void>, isGone?: (err: unknown) => boolean) {
   const owner = createAutosave<Drawing, Drawing>({
+    id: "a",
     version: (d) => d.version,
     toJson: (d) => JSON.stringify({ elements: [d] }),
     toScene: (d) => d,
@@ -48,25 +49,25 @@ function open(upload: () => Promise<void>, isGone?: (err: unknown) => boolean) {
       await upload()
       return "file"
     },
+    commit: async () => ({ id: "a", name: "Mine" }),
     isGone,
-    mirror: {
-      keep: (json) => writeMirror("a", dirty(json)),
-      confirm: (json, savedAs) => confirmMirror("a", json, savedAs),
-      clear: () => clearMirror("a"),
-    },
+    mirror: store,
   })
   openDrawings.keep("a", owner)
   owner.resume()
-  owner.prime({ version: 1 }, false)
+  owner.prime({ version: 1 }, false, [null])
+  owner.edited({ version: 1 }) // the canvas has it
   return owner
 }
 
 test("only the copy that the server has is called saved", () => {
-  writeMirror("a", dirty("new"))
-  confirmMirror("a", "old", "file")
-  expect(readMirror("a")).toMatchObject({ json: "new", dirty: true })
-  confirmMirror("a", "new", "file")
-  expect(readMirror("a")).toMatchObject({ dirty: false, savedAs: "file" })
+  keep("new")
+  store.confirm("a", "old", "file")
+  expect(copy()).toMatchObject({ json: "new", dirty: true })
+  expect(store.saved("a")).toBeNull()
+  store.confirm("a", "new", "file")
+  expect(copy()).toBeNull()
+  expect(store.saved("a")).toMatchObject({ json: "new", basedOn: ["file"] })
 })
 
 test("a drawing that is opened again has the same owner until it is let go of", () => {
@@ -87,34 +88,44 @@ test("what is written here during an upload, without an edit, is saved too", asy
   owner.persist()
   done()
   await vi.advanceTimersByTimeAsync(0)
-  expect(readMirror("a")).toMatchObject({ dirty: false, savedAs: "file" })
+  expect(copy()).toBeNull()
+  expect(store.saved("a")).toMatchObject({ basedOn: ["file"] })
 })
 
 test("what the owner holds is loaded before any other copy", async () => {
-  writeMirror("a", dirty(JSON.stringify({ elements: ["old"] })))
+  keep(JSON.stringify({ elements: ["old"] }))
   const held = { json: JSON.stringify({ elements: ["held"] }), dirty: true }
   const project = { sceneUrl: null }
   const loaded = async (h: typeof held | null) =>
-    (await loadScene("a", project, h))?.data?.elements
+    (await loadScene("a", project, h, store))?.data?.elements
   expect(await loaded(held)).toEqual(["held"])
   expect(await loaded(null)).toEqual(["old"])
 })
 
 test("a deleted drawing leaves nothing here", () => {
   open(async () => {})
-  writeMirror("a", dirty("x"))
+  keep("x")
+  browser.open().store.keep("a", "another tab's", [null], DRAWN)
+  store.asking("a")
   discardDrawing("a")
-  expect(readMirror("a")).toBeNull()
+  expect(Object.keys(browser.storage)).toEqual([])
+})
+
+test("an edit that was not saved yet does not bring a deleted drawing back", async () => {
+  const upload = vi.fn(async () => {})
+  const owner = open(upload)
+  owner.edited({ version: 2 })
+  owner.persist()
+  discardDrawing("a")
+  owner.persist()
+  owner.close()
+  await vi.advanceTimersByTimeAsync(MAX_WAIT_MS * 2)
+  expect(upload).not.toHaveBeenCalled()
+  expect(Object.keys(browser.storage)).toEqual([])
 })
 
 /** From now on nothing larger than what is here already fits. */
-const full = () =>
-  vi.stubGlobal("localStorage", {
-    ...localStorage,
-    setItem: () => {
-      throw new Error("quota")
-    },
-  })
+const full = () => void (browser.state.full = true)
 
 test("an older copy does not outlive a save that did not fit here", async () => {
   let online = false
@@ -124,20 +135,21 @@ test("an older copy does not outlive a save that did not fit here", async () => 
   vi.spyOn(console, "warn").mockImplementation(() => {})
   owner.edited({ version: 2 })
   await vi.advanceTimersByTimeAsync(IDLE_MS)
-  expect(readMirror("a")).toMatchObject({ dirty: true })
+  expect(copy()).toMatchObject({ dirty: true })
   full()
   online = true
   owner.edited({ version: 3 })
   await vi.advanceTimersByTimeAsync(IDLE_MS)
   expect(owner.getState().status).toBe("saved")
-  expect(readMirror("a")).toBeNull()
+  expect(copy()).toBeNull()
+  expect(store.saved("a")).toBeNull()
 })
 
 test("a copy that cannot be marked as saved is removed", () => {
-  writeMirror("a", dirty("x"))
+  keep("x")
   full()
-  confirmMirror("a", "x", "file")
-  expect(readMirror("a")).toBeNull()
+  store.confirm("a", "x", "file")
+  expect(Object.keys(browser.storage)).toEqual([])
 })
 
 test("work that is only in memory is tried again after leaving", async () => {
@@ -160,7 +172,8 @@ test("work that is only in memory is tried again after leaving", async () => {
 
 const server = (answer: () => Promise<unknown>) => {
   vi.stubGlobal("fetch", vi.fn(answer))
-  return loadScene("a", { sceneFileId: "new", sceneUrl: "https://x" }, null)
+  const project = { sceneFileId: "new", sceneUrl: "https://x" }
+  return loadScene("a", project, null, store)
 }
 
 test.each<[string, () => Promise<unknown>]>([
@@ -171,12 +184,14 @@ test.each<[string, () => Promise<unknown>]>([
 ])("a drawing that answers with %s is not an empty one", async (_, answer) => {
   expect(await server(answer)).toBeNull()
   // Nor is it the older one that this browser has.
-  writeMirror("a", { ...dirty('{"elements":["old"]}'), dirty: false })
+  const old = '{"elements":["old"]}'
+  keep(old)
+  store.confirm("a", old, "before")
   expect(await server(answer)).toBeNull()
 })
 
 test("a copy here that is broken does not hide the server's", async () => {
-  writeMirror("a", dirty("{"))
+  keep("{")
   const text = async () => '{"elements":["server"]}'
   const loaded = await server(async () => ({ ok: true, text }))
   expect(loaded?.data?.elements).toEqual(["server"])
@@ -198,7 +213,7 @@ test("edits during an upload that hangs are kept here", async () => {
   await vi.advanceTimersByTimeAsync(IDLE_MS)
   owner.edited({ version: 3 })
   await vi.advanceTimersByTimeAsync(IDLE_MS)
-  expect(readMirror("a")?.json).toContain('"version":3')
+  expect(copy()?.json).toContain('"version":3')
 })
 
 test("loading goes on until it works, and stops when the drawing is left", async () => {
@@ -231,12 +246,19 @@ test("loading goes on until it works, and stops when the drawing is left", async
 test("nothing is saved for a drawing that has not loaded", async () => {
   const upload = vi.fn(async () => "file")
   const owner = createAutosave<Drawing, Drawing>({
+    id: "a",
     version: (d) => d.version,
     toJson: (d) => JSON.stringify({ elements: [d] }),
     toScene: (d) => d,
     hash: async () => "hash",
     upload,
-    mirror: { keep: () => true, confirm: () => {}, clear: () => {} },
+    commit: async () => ({ id: "a", name: "Mine" }),
+    mirror: {
+      keep: () => true,
+      note: () => {},
+      confirm: () => {},
+      clear: () => {},
+    },
   })
   owner.resume()
   owner.edited({ version: 5 })
@@ -249,21 +271,36 @@ test("nothing is saved for a drawing that has not loaded", async () => {
 })
 
 test("a copy here is used only for the very file the server has", async () => {
-  const copy = (color: string) => JSON.stringify({ elements: [{ color }] })
-  writeMirror("a", { ...dirty(copy("black")), dirty: false, savedAs: "first" })
+  const drawing = (color: string) => JSON.stringify({ elements: [{ color }] })
+  keep(drawing("black"))
+  store.confirm("a", drawing("black"), "first")
   const answer = vi.fn(async () => ({
     ok: true,
-    text: async () => copy("red"),
+    text: async () => drawing("red"),
   }))
   vi.stubGlobal("fetch", answer)
   const load = async (sceneFileId?: string) =>
-    (await loadScene("a", { sceneFileId, sceneUrl: "https://x" }, null))?.data
-      ?.elements
+    (await loadScene("a", { sceneFileId, sceneUrl: "https://x" }, null, store))
+      ?.data?.elements
   expect(await load("first")).toEqual([{ color: "black" }])
   expect(answer).not.toHaveBeenCalled()
   // Recoloured on another device: the same shapes, another file.
   expect(await load("second")).toEqual([{ color: "red" }])
   // A copy from before files were compared says nothing about which it is.
-  writeMirror("a", { ...dirty(copy("black")), dirty: false })
+  const old = { json: drawing("black"), dirty: false, savedAt: 0 }
+  localStorage.setItem("reframe:scene:a", JSON.stringify(old))
   expect(await load(undefined)).toEqual([{ color: "red" }])
+})
+
+test("a drawing comes with the files that it is based on", async () => {
+  const answer = async () => ({ ok: true, text: async () => '{"elements":[]}' })
+  expect((await server(answer))?.basedOn).toEqual(["new"])
+  const json = '{"elements":["mine"]}'
+  keep(json, ["old", "sent"])
+  expect((await server(answer))?.basedOn).toEqual(["old", "sent"])
+  // Written by a version of the app that did not note it: saved as it was then.
+  store.clear("a")
+  const unsaved = { json, dirty: true, savedAt: 0 }
+  localStorage.setItem("reframe:scene:a", JSON.stringify(unsaved))
+  expect((await server(answer))?.basedOn).toEqual(["new"])
 })

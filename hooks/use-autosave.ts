@@ -9,77 +9,100 @@ import * as React from "react"
 
 import { api } from "@/convex/_generated/api"
 import type { Id } from "@/convex/_generated/dataModel"
-import { createAutosave, type Autosave } from "@/lib/autosave"
+import {
+  createAutosave,
+  saveLeftWork,
+  type Autosave,
+  type Canvas,
+} from "@/lib/autosave"
 import { openDrawings } from "@/lib/open-drawings"
 import { sceneTitle } from "@/lib/scene-title"
-import { clearMirror, confirmMirror, writeMirror } from "@/lib/scene-store"
+import { sceneStore, type SceneCopy } from "@/lib/scene-store"
 import {
   hashScene,
   serializeScene,
   type SerializedScene,
 } from "@/lib/serializer"
 
-type Snapshot = {
+export type Snapshot = {
   elements: readonly ExcalidrawElement[]
   appState: Partial<AppState>
   files: BinaryFiles
 }
 
-/** Connects the canvas to the owner of its unsaved work (lib/autosave.ts). */
-export function useAutosave(projectId: Id<"projects">) {
+export type DrawingOwner = Autosave<Snapshot, SerializedScene>
+
+/**
+ * Connects the canvas to the owner of its unsaved work (lib/autosave.ts).
+ * `sceneFileId` is the version the server has.
+ */
+export function useAutosave(
+  projectId: Id<"projects">,
+  sceneFileId: string | undefined,
+  canvas: Canvas<Snapshot>
+) {
   const generateUploadUrl = useMutation(api.projects.generateUploadUrl)
   const saveScene = useMutation(api.projects.saveScene)
 
-  const [autosave] = React.useState(() =>
-    openDrawings.get<Autosave<Snapshot, SerializedScene>>(projectId, () =>
-      createAutosave<Snapshot, SerializedScene>({
-        version: (s) => getSceneVersion(s.elements),
-        toJson: (s) =>
-          serializeAsJSON(s.elements, s.appState, s.files, "local"),
-        toScene: (s) => serializeScene(s.elements),
-        hash: (scene) => hashScene(scene.text),
-        upload: async ({ json, sceneHash }, { elements }) => {
-          const res = await fetch(await generateUploadUrl(), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: json,
-          })
-          if (!res.ok) throw new Error(`upload failed: ${res.status}`)
-          const { storageId } = (await res.json()) as {
-            storageId: Id<"_storage">
-          }
-          await saveScene({
-            id: projectId,
-            storageId,
-            sceneHash,
-            suggestedName: sceneTitle(elements) ?? undefined,
-          })
-          return storageId
-        },
-        mirror: {
-          keep: (json) =>
-            writeMirror(projectId, {
-              json,
-              dirty: true,
-              savedAt: Date.now(),
+  const [create] = React.useState(
+    () =>
+      (
+        mirror: ReturnType<ReturnType<typeof sceneStore>["copiesOf"]>,
+        onSettled: (id: string) => void
+      ) =>
+        createAutosave<Snapshot, SerializedScene>({
+          id: projectId,
+          version: (s) => getSceneVersion(s.elements),
+          toJson: (s) =>
+            serializeAsJSON(s.elements, s.appState, s.files, "local"),
+          toScene: (s) => serializeScene(s.elements),
+          hash: (scene) => hashScene(scene.text),
+          upload: async (json) => {
+            const res = await fetch(await generateUploadUrl(), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: json,
+            })
+            if (!res.ok) throw new Error(`upload failed: ${res.status}`)
+            const { storageId } = (await res.json()) as { storageId: string }
+            return storageId
+          },
+          commit: (
+            { file, basedOn, sceneHash, drawn, decided },
+            { elements }
+          ) =>
+            saveScene({
+              id: projectId,
+              storageId: file as Id<"_storage">,
+              basedOn: basedOn as (Id<"_storage"> | null)[],
+              sceneHash,
+              drawn,
+              decided: decided.map(({ interview, ...change }) => ({
+                interview: interview as Id<"interviews">,
+                ...change,
+              })),
+              suggestedName: sceneTitle(elements) ?? undefined,
             }),
-          confirm: (json, savedAs) => confirmMirror(projectId, json, savedAs),
-          clear: () => clearMirror(projectId),
-        },
-        isGone: (err) =>
-          err instanceof ConvexError && err.data?.code === "not_found",
-        onSettled: () => openDrawings.release(projectId),
-      })
+          mirror,
+          isGone: (err) =>
+            err instanceof ConvexError && err.data?.code === "not_found",
+          onRescued: openDrawings.rescued,
+          onSettled,
+        })
+  )
+  const [autosave] = React.useState(() =>
+    openDrawings.get<DrawingOwner>(projectId, () =>
+      create(sceneStore(), openDrawings.release)
     )
   )
-  const { status, scene, sceneHash } = React.useSyncExternalStore(
-    autosave.subscribe,
-    autosave.getState
-  )
+  const { status, scene, sceneHash, savedIn, outdated } =
+    React.useSyncExternalStore(autosave.subscribe, autosave.getState)
 
   React.useEffect(() => {
     openDrawings.keep(projectId, autosave)
-    autosave.resume()
+    autosave.resume(canvas)
+    // Until the canvas says that it has loaded.
+    autosave.setBusy(true)
     // The page going away leaves no time to upload, but this browser can keep it.
     const onVisibility = () =>
       document.visibilityState === "hidden" && autosave.persist()
@@ -90,26 +113,29 @@ export function useAutosave(projectId: Id<"projects">) {
       document.removeEventListener("visibilitychange", onVisibility)
       autosave.close()
     }
-  }, [autosave, projectId])
+  }, [autosave, canvas, projectId])
 
-  const prime = React.useCallback(
-    (
-      data: {
-        elements?: readonly ExcalidrawElement[] | null
-        appState?: Partial<AppState> | null
-        files?: BinaryFiles | null
-      } | null,
-      dirty: boolean
-    ) =>
-      autosave.prime(
-        {
-          elements: data?.elements ?? [],
-          appState: data?.appState ?? {},
-          files: data?.files ?? {},
-        },
-        dirty
-      ),
-    [autosave]
+  // A tab that was closed right after an edit: this one saves that, and then
+  // shows it as any other newer version.
+  React.useEffect(() => {
+    const left = new AbortController()
+    const { signal } = left
+    const save = (copy: SceneCopy, of: string) => {
+      const { elements, appState, files } = JSON.parse(copy.json) as Snapshot
+      const { basedOn, drawn = true, decided = [] } = copy
+      return saveLeftWork(
+        (onSettled) => create(sceneStore().copiesOf(of), onSettled),
+        [{ elements, appState, files }, true, basedOn, { drawn, decided }],
+        signal
+      )
+    }
+    sceneStore().watchOthers(projectId, save, signal)
+    return () => left.abort()
+  }, [create, projectId])
+
+  React.useEffect(
+    () => autosave.serverHas(sceneFileId ?? null),
+    [autosave, sceneFileId]
   )
 
   /** Excalidraw's onChange: fires on every pointer move. */
@@ -122,5 +148,13 @@ export function useAutosave(projectId: Id<"projects">) {
     [autosave]
   )
 
-  return { onChange, status, scene, sceneHash, prime, held: autosave.held }
+  return {
+    onChange,
+    status,
+    scene,
+    sceneHash,
+    savedIn,
+    outdated,
+    owner: autosave,
+  }
 }

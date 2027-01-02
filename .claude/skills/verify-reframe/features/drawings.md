@@ -8,8 +8,9 @@ A person keeps several drawings, moves between them and removes the ones they no
 - `drawings-new` opens an empty one.
 - `drawings-switch` saves the one that is left, at once.
 - `drawings-delete` asks first, then opens the latest one that is left.
+- `drawings-rescued` lists work that got its own drawing, just below the one it came from. See [Two devices](./two-devices.md).
 - `drawings-duplicate` copies the open one (☰). *Not driven.*
-- `drawings-limit` stops at 10 per person. *Not driven.*
+- `drawings-limit` stops at 10 per person. Rescued work may go past that, up to 20. Driven by `two-devices`.
 
 ## How to get to it (user POV)
 

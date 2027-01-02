@@ -9,6 +9,7 @@ import {
   sketchFromReference,
   type Sketch,
 } from "../lib/llm/sketch"
+import { internal } from "./_generated/api"
 import { action } from "./_generated/server"
 import { loadPng } from "./helpers"
 
@@ -53,8 +54,11 @@ export const fromReference = action({
         return { sketch }
       }
       const png = await loadPng(ctx, pngFileId)
-      await ctx.storage.delete(pngFileId).catch(() => {})
-      if (!png) {
+      const discarded = await ctx.runMutation(internal.interviews.discardPng, {
+        id: pngFileId,
+      })
+      // One that is in use was not uploaded for this, and may be another's.
+      if (!png || !discarded) {
         throw new ConvexError({ code: "not_found", message: "PNG not found" })
       }
       const sketch = await sketchFromReference({

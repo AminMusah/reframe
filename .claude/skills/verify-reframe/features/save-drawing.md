@@ -8,6 +8,7 @@ A visitor draws right away, without an account. The drawing saves itself and is 
 - `save-auto` saves about 1.5 s after the last change, and says so while it has not.
 - `save-reload` keeps what was drawn, also right before the reload.
 - `save-elsewhere` shows the drawing on another device of the same person.
+- `save-slow` survives reloads at any moment of a slow save, and never makes a second drawing.
 - `save-other-tools` covers text, arrows, images and paste. *Not driven.*
 
 ## How to get to it (user POV)
@@ -27,6 +28,7 @@ Run `node .claude/skills/verify-reframe/scripts/drive.mjs save-drawing`.
 - **Reload.** The shape is there.
 - **Draw and reload at once.** Both shapes are there.
 - **Another device.** The same person without a copy in the browser sees both.
+- **Slow save.** Uploads take 0.7 s longer. Five times: draw, reload at another moment. Every shape is there, and the person still has one row in `projects`.
 
 ## Gotchas
 
