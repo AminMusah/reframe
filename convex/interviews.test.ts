@@ -4,11 +4,15 @@ vi.mock("./auth", () => ({
   authComponent: { getAuthUser: async () => ({ _id: "me" }) },
 }))
 
+import { toHistory } from "./helpers"
 import {
+  appendAssistantTurn,
   finish,
   rebase,
   rejectEdit,
+  retry,
   rewind,
+  setError,
   setPicture,
   submitAnswer,
 } from "./interviews"
@@ -21,7 +25,8 @@ let first: string
 const put = (table: string, _id: string, row: object) =>
   convex.table(table).set(_id, { ...row, ...({ _id } as object) })
 const question = { role: "assistant", kind: "question", text: "Done?" }
-const withShop = { ...question, ops: [{}], change: "Added a shop" }
+const wantsShop = { ...question, ops: [{}], change: "Added a shop" }
+const withShop = { ...wantsShop, id: "shop" }
 beforeEach(() => {
   convex = memoryConvex()
   first = convex.store("first")
@@ -39,13 +44,14 @@ const current = () => convex.projects.get("d")!.sceneFileId as string
 const drawing = () => convex.files.get(current())
 const asked = () =>
   convex.interviews.get("i") as unknown as {
-    turns: { applied?: boolean }[]
+    turns: { applied?: boolean; id?: string; answer?: string }[]
+    status: string
     sceneHash: string
     pngFileId?: string
   }
 const applied = () => asked().turns[2]?.applied
-const SHOP = { interview: "i", turn: 2, text: "Done?", made: true }
-type Saved = { id: string; name: string }
+const SHOP = { interview: "i", turn: "shop", made: true }
+type Saved = { id: string; name: string; dropped?: true }
 const save = (content: string, more: object = {}) =>
   convex.run<Saved>(saveScene, {
     id: "d",
@@ -71,7 +77,7 @@ test("a version says what was decided in it, and the last word counts", async ()
 test("a change alone that comes too late is dropped, and nothing says it is there", async () => {
   await save("newer", { decided: [] })
   const late = await save("shop", { basedOn: [first] })
-  expect(late).toEqual({ id: "d", name: "Shop" })
+  expect(late).toEqual({ id: "d", name: "Shop", dropped: true })
   expect([drawing(), applied()]).toEqual(["newer", undefined])
   expect([...convex.files.values()]).toEqual(["newer"])
   expect(convex.projects.size).toBe(1)
@@ -90,6 +96,15 @@ test.each([
   const again = { basedOn: [convex.projects.get(late.id)!.sceneFileId] }
   expect((await save("drawn more", { ...again, drawn: true })).id).toBe(late.id)
   expect(applied()).toBeUndefined()
+})
+
+test("a change alone goes where the work it was made in went", async () => {
+  await save("newer", { decided: [] })
+  const mine = await save("drawn", { basedOn: [first], drawn: true })
+  const file = convex.projects.get(mine.id)!.sceneFileId
+  const after = await save("drawn, shop", { basedOn: [file] })
+  expect(after.id).toBe(mine.id)
+  expect([...convex.files.values()].sort()).toEqual(["drawn, shop", "newer"])
 })
 
 describe("a change that is not in the drawing when the interview goes on", () => {
@@ -120,12 +135,92 @@ describe("a change that is not in the drawing when the interview goes on", () =>
 })
 
 test("a decision is only for the turn it was about", async () => {
-  await save("one", { decided: [{ ...SHOP, text: "Something else" }] })
-  await save("two", { decided: [{ ...SHOP, turn: 0 }] })
-  await save("three", { decided: [{ ...SHOP, turn: 9 }] })
+  await save("one", { decided: [{ ...SHOP, turn: "another" }] })
+  await save("two", { decided: [{ ...SHOP, turn: "0:Done?" }] })
+  await save("three", { decided: [{ ...SHOP, turn: "2:Done?" }] })
   await save("four", { decided: [{ ...SHOP, interview: "gone" }] })
   expect(asked().turns.map((t) => t.applied)).toEqual(Array(3).fill(undefined))
   expect(drawing()).toBe("four")
+})
+
+const goBackAndHear = async (turn: object) => {
+  await convex.run(rewind, { id: "i", turnIndex: 1 })
+  await convex.run(submitAnswer, { id: "i", answer: "a shop", askedBy: "r" })
+  const reply = { id: "i", turn, askedBy: "r" }
+  await convex.run(appendAssistantTurn, reply)
+}
+
+// 1295f91: a decision went by the place and the words of its turn. After going
+// back, a turn with both was taken for decided, and its change was never made.
+test("nor for one that has its place and its words after going back", async () => {
+  await save("without", { decided: [{ ...SHOP, made: false }] })
+  await goBackAndHear(wantsShop)
+  const { id } = asked().turns[2]
+  expect([applied(), typeof id]).toEqual([undefined, "string"])
+  expect(id).not.toBe("shop")
+  await save("late", { decided: [{ ...SHOP, made: false }] })
+  expect(applied()).toBeUndefined()
+  await save("shop", { decided: [{ ...SHOP, turn: id }] })
+  expect(applied()).toBe(true)
+  await goBackAndHear(wantsShop)
+  expect(asked().turns[2].id).not.toBe(id)
+})
+
+test("a turn from before turns had ids goes by its place and words, and no newer one does", async () => {
+  const old = { ...SHOP, turn: "2:Done?" }
+  delete asked().turns[2].id
+  await save("shop", { decided: [old] })
+  expect(applied()).toBe(true)
+  await goBackAndHear(wantsShop)
+  await save("late", { decided: [old] })
+  expect(applied()).toBeUndefined()
+})
+
+test("which turn it is stays with us: the model is told what it said, and no more", () => {
+  const [, , said] = toHistory(asked().turns as never)
+  expect(said).toEqual({
+    role: "assistant",
+    turn: {
+      kind: "question",
+      text: "Done?",
+      ops: [{}],
+      change: "Added a shop",
+    },
+  })
+})
+
+// 1295f91: the note after a change became the answer to the question that the
+// person had gone back to.
+test("an answer is only for the turn it was given to", async () => {
+  const say = (to?: string) =>
+    convex.run(submitAnswer, { id: "i", answer: "(applied)", to })
+  await convex.run(rewind, { id: "i", turnIndex: 1 })
+  await expect(say("shop")).rejects.toMatchObject({
+    data: { code: "not_awaiting" },
+  })
+  expect(asked().turns).toHaveLength(1)
+  await say("0:Done?")
+  expect(asked().turns).toHaveLength(2)
+})
+
+test("when the model is asked again, only what the last request brings counts", async () => {
+  const hear = (askedBy?: string) =>
+    convex.run(appendAssistantTurn, { id: "i", turn: wantsShop, askedBy })
+  await convex.run(submitAnswer, { id: "i", answer: "next", askedBy: "one" })
+  await convex.run(retry, { id: "i", askedBy: "two" })
+  await hear("one")
+  await convex.run(setError, { id: "i", code: "network", askedBy: "one" })
+  expect([asked().turns.length, asked().status]).toEqual([4, "thinking"])
+  await hear("two")
+  await hear("two")
+  expect([asked().turns.length, asked().status]).toEqual([5, "awaiting_answer"])
+  await expect(convex.run(retry, { id: "i" })).rejects.toThrow()
+  // A tab from before requests had names.
+  await convex.run(submitAnswer, { id: "i", answer: "next" })
+  await hear("two")
+  expect(asked().turns).toHaveLength(6)
+  await hear()
+  expect(asked().turns).toHaveLength(7)
 })
 
 test("nor is one taken for an interview about another drawing", async () => {

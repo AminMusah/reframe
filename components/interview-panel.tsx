@@ -30,12 +30,18 @@ import { applyEdit } from "@/lib/edits/apply"
 import { describeProblems } from "@/lib/edits/layout"
 import { applySketch, placeSketch } from "@/lib/edits/sketch-apply"
 import {
+  answerTo,
   canMake,
   changeAsked,
   changeOf,
+  drawnOnce,
   isCurrent,
-  isUndecided,
+  isMade,
+  isSame,
   OFFER_MS,
+  turnId,
+  type Asked,
+  type ChangeId,
 } from "@/lib/interviewer-change"
 import { useApiKey, useModel } from "@/lib/llm-settings"
 import { pointAt, type Canvas as HighlightCanvas } from "@/lib/highlight"
@@ -62,14 +68,12 @@ type Turn = Interview["turns"][number]
 /** What is on the canvas, and who saves it. */
 export type Drawing = { api: ExcalidrawImperativeAPI; owner: DrawingOwner }
 
-type Asked = NonNullable<ReturnType<typeof changeAsked>>
-
 /**
  * A change that this page makes or made. Whether it is in the drawing the
  * interview says (`applied`), on every page the same, once that is saved.
  */
 export type MadeChange = {
-  of: ReturnType<typeof changeOf>
+  of: ChangeId
   kind: Turn extends infer T ? (T extends { kind: infer K } ? K : never) : never
   text: string
   status: "working" | "failed" | "made" | "undone"
@@ -102,7 +106,7 @@ export function InterviewPanel({
   drawing: Drawing | null
   /** These three live as long as the drawing is open, also without the panel. */
   change: MadeChange | null
-  setChange: (change: MadeChange | null) => void
+  setChange: React.Dispatch<React.SetStateAction<MadeChange | null>>
   latestInterview: React.RefObject<Interview | null | undefined>
 }) {
   const interview = useQuery(api.interviews.latestForProject, { projectId })
@@ -120,15 +124,18 @@ export function InterviewPanel({
   const [startError, setStartError] = React.useState<string | null>(null)
   // "Keep going" silences the banner for one particular drawing state.
   const [ignoredHash, setIgnoredHash] = React.useState<string | null>(null)
-  // Index of a user turn being re-answered; the interview rewinds when sent.
-  const [editing, setEditing] = React.useState<number | null>(null)
+  // The question being re-answered; the interview rewinds when that is sent.
+  const [changing, setChanging] = React.useState<string | null>(null)
+  // Its answer. There is none once the interview was rewound, here or elsewhere.
+  const editing = interview ? answerTo(interview.turns, changing) : null
 
   const currentQuestion = interview ? lastQuestion(interview.turns) : null
-  const turnCount = interview?.turns.length ?? 0
+  const openTurn = interview
+    ? turnId(interview.turns, interview.turns.length - 1)
+    : undefined
   // The change that came with the latest turn. An edit is made on arrival (Undo
   // stays available); a sketch replaces things, so it waits for Keep it.
   const asked = changeAsked(interview)
-  const changeKey = asked?.key ?? null
   const pendingChange = asked?.turn ?? null
   const sketchPending = pendingChange?.kind === "sketch" ? pendingChange : null
   const nodeCount = scene?.graph.nodes.length ?? 0
@@ -148,14 +155,18 @@ export function InterviewPanel({
     interview.sceneHash !== sceneHash &&
     interview.sceneHash !== savedHash
 
-  /** Goes on with the interview. This page makes the change that comes back. */
-  const ask = async (id: Id<"interviews">, turns: number, text?: string) => {
-    const next = turns + (text === undefined ? 1 : 2)
-    sceneStore().asking(projectId, id, next)
+  /**
+   * Goes on with the interview. This page makes the change that comes back.
+   * `to` is the turn that is answered.
+   */
+  const ask = async (id: Id<"interviews">, answer?: string, to?: string) => {
+    drawing?.owner.wentOn()
+    const askedBy = sceneStore().asking(projectId)
     try {
-      await step({ interviewId: id, apiKey: apiKey!, answer: text })
+      const request = { interviewId: id, apiKey: apiKey!, askedBy }
+      await step({ ...request, answer, to })
     } catch (err) {
-      // The answer already landed (a repeat submit); the doc tells the truth.
+      // That turn was answered already, or is gone; the doc tells the truth.
       if (!isConvexCode(err, "not_awaiting")) throw err
     }
   }
@@ -183,8 +194,16 @@ export function InterviewPanel({
     return { graph: text, picture }
   }
 
-  const canMakeNow = ({ owner }: Drawing, of: Interview, { key }: Asked) =>
-    canMake(owner, latestInterview.current, of._id, key)
+  const canMakeNow = ({ owner }: Drawing, of: Interview, asked: Asked) =>
+    canMake(owner, latestInterview.current, changeOf(of._id, asked))
+  /**
+   * As it is now, and not when this was rendered: a newer version may have come
+   * without the change, and then it is made again.
+   */
+  const isMadeNow = ({ owner }: Drawing, of: Interview, asked: Asked) => {
+    const now = changeAsked(latestInterview.current)
+    return isMade(owner, of._id, now?.id === asked.id ? now : asked)
+  }
 
   /** Puts it on the canvas, as an edit of this page. */
   const put = (
@@ -218,7 +237,7 @@ export function InterviewPanel({
   }
 
   const makeEdit = async (drawing: Drawing, of: Interview, asked: Asked) => {
-    const { turn, key } = asked
+    const { turn } = asked
     if (turn.kind !== "edit" && turn.kind !== "question") return
     const { convertToExcalidrawElements } =
       await import("@excalidraw/excalidraw")
@@ -261,7 +280,9 @@ export function InterviewPanel({
     // A standalone edit has no question to answer; hand the model the new
     // graph so it continues. The Undo link stays until the next answer.
     await picture
-    if (apiKey) await ask(of._id, key, note)
+    const isIn = isMadeNow(drawing, of, asked)
+    if (!apiKey || isIn === undefined) return
+    await ask(of._id, isIn ? note : NOT_MADE, asked.id)
   }
 
   const makeSketch = async (
@@ -271,13 +292,17 @@ export function InterviewPanel({
   ) => {
     const { turn } = asked
     const { api } = drawing
+    const change = changeOf(of._id, asked)
     const base = {
-      of: changeOf(of._id, asked),
+      of: change,
       kind: turn.kind,
       text: turn.text,
       before: [],
       skipped: [],
     }
+    // By the time this ends, there may be another one to talk about.
+    const tell = (next: MadeChange | null) =>
+      setChangeState((now) => (now && isSame(now.of, change) ? next : now))
     setChangeState({ ...base, status: "working" })
     try {
       const { convertToExcalidrawElements } =
@@ -289,28 +314,31 @@ export function InterviewPanel({
       const hasPicture = api
         .getSceneElements()
         .some((el) => el.type === "image")
-      const result = await sketchFromReference({
-        pngFileId: hasPicture
-          ? await exportPng(api, generateUploadUrl)
-          : undefined,
-        apiKey: apiKey!,
-        model: of.model,
-        instruction: turn.instruction || undefined,
+      const sketch = await drawnOnce(change, async () => {
+        const result = await sketchFromReference({
+          pngFileId: hasPicture
+            ? await exportPng(api, generateUploadUrl)
+            : undefined,
+          apiKey: apiKey!,
+          model: of.model,
+          instruction: turn.instruction || undefined,
+        })
+        if ("error" in result) throw new Error(result.message)
+        if (result.sketch.nodes.length === 0)
+          throw new Error("No diagram was found in the picture")
+        return result.sketch
       })
-      if ("error" in result) throw new Error(result.message)
-      if (result.sketch.nodes.length === 0)
-        throw new Error("No diagram was found in the picture")
-      // Something is being drawn: after that.
+      // Something is being drawn, or a newer version arrives: after that.
       while (
-        latestInterview.current?.turns.length === asked.key &&
+        changeAsked(latestInterview.current)?.id === asked.id &&
         !drawing.owner.getState().ready
       )
         await new Promise((r) => setTimeout(r, 200))
-      if (!canMakeNow(drawing, of, asked)) return setChangeState(null)
+      if (!canMakeNow(drawing, of, asked)) return tell(null)
       // As it is now, with what was drawn since.
       const before = api.getSceneElements()
       const built = applySketch(
-        result.sketch,
+        sketch,
         placeSketch(before, turn.mode),
         convertToExcalidrawElements
       )
@@ -323,11 +351,11 @@ export function InterviewPanel({
         ),
         ...built.elements,
       ]
-      if (!put(drawing, of, asked, elements, built.ids)) return
+      if (!put(drawing, of, asked, elements, built.ids)) return tell(null)
       // Big and destructive: the author confirms before the interview moves on.
-      setChangeState({ ...base, before, status: "made" })
+      tell({ ...base, before, status: "made" })
     } catch (err) {
-      setChangeState({
+      tell({
         ...base,
         status: "failed",
         failed: err instanceof Error ? err.message : String(err),
@@ -339,65 +367,68 @@ export function InterviewPanel({
     drawing?.owner.subscribe ?? neverChanges,
     () => drawing?.owner.getState().ready ?? false
   )
-  const undecided =
-    !!asked &&
-    !!drawing &&
-    !!interviewId &&
-    isUndecided(drawing.owner, interviewId, asked)
+  const isIn =
+    asked && interviewId
+      ? isMade(drawing?.owner, interviewId, asked)
+      : undefined
+  const undecided = !!asked && !!drawing && isIn === undefined
 
-  const thisChange = `${interviewId} ${changeKey}`
-  const goneOn = React.useRef("")
+  const changeId = asked?.id ?? null
+  // A tab from before requests had names leaves none.
+  const request = interview?.askedBy ?? changeId
+  const goneOn = React.useRef<string | null>(null)
   /** What this page owes the interview, since the answer was given here. */
   const takeUp = async () => {
     if (!drawing || !interview || !asked) return
-    const { turn, key } = asked
+    const { turn } = asked
     if (undecided)
       return turn.kind === "sketch"
         ? makeSketch(drawing, interview, { ...asked, turn })
         : makeEdit(drawing, interview, asked)
-    if (turn.kind === "sketch" || goneOn.current === thisChange) return
-    goneOn.current = thisChange
+    if (turn.kind === "sketch" || goneOn.current === asked.id) return
+    goneOn.current = asked.id
     // It was decided before this page was reloaded; what comes after that may
     // not have been done.
     const { graph, picture } = await pin(drawing, interview._id)
     if (turn.kind !== "edit" || !apiKey) return
     await picture
-    const made =
-      turn.applied ?? drawing.owner.decided(changeOf(interview._id, asked))
+    const made = isMadeNow(drawing, interview, asked)
+    if (made === undefined) return
     const note = made ? `${MADE} The drawing is now:\n\n${graph})` : NOT_MADE
-    await ask(interview._id, key, note)
+    await ask(interview._id, note, asked.id)
   }
   const takeUpRef = React.useRef(takeUp)
   React.useEffect(() => {
     takeUpRef.current = takeUp
   })
-  const open = interviewId && changeKey !== null && !change
+  const open = changeId !== null && !change
   React.useEffect(() => {
-    if (!open || !ready) return
+    if (!open || !ready || request === null) return
     const over = new AbortController()
     void sceneStore()
-      .askedHere(projectId, interviewId, changeKey, over.signal)
+      .askedHere(projectId, request, over.signal)
       .then((mine) =>
         mine && !over.signal.aborted ? takeUpRef.current() : undefined
       )
     return () => over.abort()
-  }, [open, ready, projectId, interviewId, changeKey])
+  }, [open, ready, projectId, request, changeId])
 
   // Any other page follows the drawing. Should the one that was asked be gone,
-  // the person can have it done here.
+  // or not get to go on after it, the person can have it done here.
   const [offeredFor, setOfferedFor] = React.useState<string | null>(null)
   const offered =
-    open &&
-    offeredFor === thisChange &&
+    changeId !== null &&
+    offeredFor === changeId &&
     (undecided || pendingChange?.kind === "edit")
   React.useEffect(() => {
-    if (!open) return
-    const t = setTimeout(() => setOfferedFor(thisChange), OFFER_MS)
+    if (changeId === null) return
+    const t = setTimeout(() => setOfferedFor(changeId), OFFER_MS)
     return () => clearTimeout(t)
-  }, [open, thisChange])
+  }, [changeId])
   const takeOver = () => {
-    if (!interviewId || changeKey === null) return
-    sceneStore().asking(projectId, interviewId, changeKey)
+    if (request === null) return
+    sceneStore().asking(projectId, request)
+    goneOn.current = null
     void takeUp()
   }
 
@@ -422,25 +453,27 @@ export function InterviewPanel({
   }
 
   const keepSketch = async () => {
-    if (!interview || !apiKey || !drawing || changeKey === null) return
+    if (!interview || !apiKey || !drawing || !asked) return
     setBusy(true)
     try {
       const { graph, picture } = await pin(drawing, interview._id)
       await picture
+      if (!isMadeNow(drawing, interview, asked)) return
       const text = `Applied. The drawing is now:\n\n${graph}`
-      await ask(interview._id, changeKey, text)
+      await ask(interview._id, text, asked.id)
     } finally {
       setBusy(false)
     }
   }
 
+  /** Undo it, or go on without it. */
   const undoSketch = async () => {
-    if (!interview || !apiKey || changeKey === null) return
+    if (!interview || !apiKey || !asked) return
     setBusy(true)
     try {
       if (change?.status === "made" && !undo(change)) return
       const text = "Undone — keep the drawing as it was."
-      await ask(interview._id, changeKey, text)
+      await ask(interview._id, text, asked.id)
     } finally {
       setBusy(false)
     }
@@ -475,7 +508,7 @@ export function InterviewPanel({
         language: navigator.language,
         priorInterviewId: priorId,
       })
-      await ask(interviewId, 0)
+      await ask(interviewId)
     } catch (err) {
       console.error(err)
       setStartError(err instanceof Error ? err.message : String(err))
@@ -499,26 +532,23 @@ export function InterviewPanel({
         // now, then answer the question again.
         await rewind({ id: interview._id, turnIndex: editing })
         if (drawing) await (await pin(drawing, interview._id)).picture
-        setEditing(null)
+        setChanging(null)
         setChangeState(null)
-        await ask(interview._id, editing, text)
+        await ask(interview._id, text, changing!)
         return
       }
       // Whether the change was made travels with the answer, so the model's ids
       // match.
       await pinned.current
-      const applied = pendingChange && "applied" in pendingChange
+      const isHere = change && drawing?.owner.decided(change.of) !== undefined
+      const made = asked && drawing && isMadeNow(drawing, interview, asked)
       const note =
-        change?.note ??
-        (applied && pendingChange.applied !== undefined
-          ? pendingChange.applied
-            ? MADE + ")"
-            : NOT_MADE
-          : null)
+        (isHere ? change.note : undefined) ??
+        (typeof made === "boolean" ? (made ? MADE + ")" : NOT_MADE) : null)
       await ask(
         interview._id,
-        turnCount,
-        note ? `${note}\n\nAnswer: ${text}` : text
+        note ? `${note}\n\nAnswer: ${text}` : text,
+        openTurn
       )
     } finally {
       inFlight.current = false
@@ -530,8 +560,10 @@ export function InterviewPanel({
     if (!interview || !apiKey) return
     setBusy(true)
     try {
-      await ask(interview._id, turnCount)
+      await ask(interview._id)
     } finally {
+      // The answer before this may never have come back.
+      inFlight.current = false
       setBusy(false)
     }
   }
@@ -564,7 +596,6 @@ export function InterviewPanel({
 
   if (interview === undefined) return null
 
-  const idle = isIdle(interview)
   const fresh = startsFresh(interview, nodeCount)
   const needsKey = !apiKey || interview?.lastError === "bad_key"
   const editingQuestion =
@@ -616,7 +647,7 @@ export function InterviewPanel({
             onEdit={
               interview.status === "thinking" || busy
                 ? undefined
-                : (i) => setEditing(i)
+                : (i) => setChanging(turnId(interview.turns, i - 1) ?? null)
             }
           />
         )}
@@ -636,12 +667,14 @@ export function InterviewPanel({
                 interview!.turns
                   .slice(editing!)
                   .filter((t) => t.role === "user").length - 1,
-              onCancel: () => setEditing(null),
+              onCancel: () => setChanging(null),
             }}
           />
         )}
 
-        {interview?.status === "thinking" && <Thinking />}
+        {interview?.status === "thinking" && (
+          <Thinking key={interview.askedBy} onAskAgain={retry} />
+        )}
 
         {sketchPending && (
           <Card className="enter space-y-3">
@@ -651,7 +684,9 @@ export function InterviewPanel({
                 ? "Redrawing the picture as editable shapes and clearing the earlier attempt."
                 : "Redrawing the picture as editable shapes below the drawing."}
             </p>
-            {(change ? change.status === "working" : undecided && !offered) && (
+            {(change
+              ? change.status === "working"
+              : isIn === undefined && !offered) && (
               <p className="flex items-center gap-2 text-xs text-muted-foreground">
                 <Spinner /> Reading the picture…
               </p>
@@ -660,7 +695,7 @@ export function InterviewPanel({
               <p className="text-xs text-destructive">{change.failed}</p>
             )}
             <div className="flex gap-2">
-              {change?.status === "made" || sketchPending.applied ? (
+              {change?.status === "made" || isIn ? (
                 <>
                   <Button
                     size="sm"
@@ -680,23 +715,24 @@ export function InterviewPanel({
                     </Button>
                   )}
                 </>
-              ) : change?.status === "working" ||
-                !(change || offered) ? null : (
+              ) : (
                 <>
-                  <Button
-                    size="sm"
-                    onClick={takeOver}
-                    disabled={busy || !ready}
-                  >
-                    {change?.failed ? "Try again" : "Redraw now"}
-                  </Button>
+                  {(change ? change.failed : offered) && (
+                    <Button
+                      size="sm"
+                      onClick={takeOver}
+                      disabled={busy || !ready}
+                    >
+                      {change?.failed ? "Try again" : "Redraw now"}
+                    </Button>
+                  )}
                   <Button
                     size="sm"
                     variant="outline"
                     onClick={undoSketch}
                     disabled={busy}
                   >
-                    Skip
+                    {isIn === false ? "Go on without it" : "Skip"}
                   </Button>
                 </>
               )}
@@ -708,7 +744,7 @@ export function InterviewPanel({
           !sketchPending &&
           editing === null && (
             <QuestionCard
-              key={interview.turns.length}
+              key={openTurn}
               number={countQuestions(interview.turns)}
               question={currentQuestion}
               change={
@@ -723,9 +759,9 @@ export function InterviewPanel({
                       status:
                         change?.status === "undone"
                           ? "undone"
-                          : change?.status === "made" || pendingChange?.applied
+                          : change?.status === "made" || isIn
                             ? "made"
-                            : pendingChange?.applied === false
+                            : isIn === false
                               ? "left-out"
                               : "working",
                       skipped: change?.skipped ?? [],
@@ -799,7 +835,7 @@ export function InterviewPanel({
         )}
       </div>
 
-      {idle && needsKey && (
+      {needsKey && (
         <div className="enter px-5 py-4">
           <KeyForm
             rejected={interview?.lastError === "bad_key"}
@@ -1034,7 +1070,15 @@ function EmptyState({ nodeCount }: { nodeCount: number }) {
   )
 }
 
-function Thinking() {
+/** The model takes seconds. After this long its answer may never come. */
+const TOO_LONG_MS = 60_000
+
+function Thinking({ onAskAgain }: { onAskAgain: () => void }) {
+  const [tooLong, setTooLong] = React.useState(false)
+  React.useEffect(() => {
+    const t = setTimeout(() => setTooLong(true), TOO_LONG_MS)
+    return () => clearTimeout(t)
+  }, [])
   return (
     <div className="enter space-y-2.5 rounded-xl border p-4" aria-live="polite">
       <p className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -1044,6 +1088,14 @@ function Thinking() {
         <div className="h-2.5 w-4/5 animate-pulse rounded bg-muted" />
         <div className="h-2.5 w-3/5 animate-pulse rounded bg-muted" />
       </div>
+      {tooLong && (
+        <div className="flex items-center justify-between gap-2 text-sm">
+          <span>This takes longer than usual.</span>
+          <Button size="sm" variant="outline" onClick={onAskAgain}>
+            Ask again
+          </Button>
+        </div>
+      )}
     </div>
   )
 }
@@ -1108,7 +1160,7 @@ function Transcript({
               {t.role === "user" ? (
                 <p className="group flex items-start justify-between gap-2 text-foreground">
                   <span>{stripNote(t.answer)}</span>
-                  {onEdit && editing === null && (
+                  {onEdit && editing === null && isQuestion(settled[i - 1]) && (
                     <button
                       type="button"
                       onClick={() => onEdit(i)}
@@ -1142,6 +1194,10 @@ function Transcript({
   )
 }
 
+/** What follows a change without a question was not said by the author. */
+const isQuestion = (turn: Turn | undefined) =>
+  turn?.role === "assistant" && turn.kind === "question"
+
 const neverChanges = () => () => {}
 
 /** What the model is told of a change that it asked for. */
@@ -1158,6 +1214,88 @@ function stripNote(answer: string) {
   return answer
 }
 
+type ShownChange = {
+  text: string
+  status: "working" | "made" | "undone" | "left-out"
+  skipped: string[]
+  failed?: string
+  /** Only on the page that made it, which has what was there before. */
+  onUndo?: () => void
+  /** The page that was to make it, or to go on after it, may be gone. */
+  onTakeOver?: () => void
+}
+
+function ChangeLine({
+  change,
+  disabled,
+}: {
+  change: ShownChange
+  disabled: boolean
+}) {
+  return (
+    <div className="rounded-xl bg-lavender px-3 py-2.5 text-xs text-foreground">
+      <div className="flex items-center gap-2.5">
+        <HugeiconsIcon
+          icon={PencilEdit02Icon}
+          strokeWidth={2}
+          className="size-4 shrink-0"
+        />
+        <div className="min-w-0 flex-1">
+          <p className="font-medium">
+            {change.status === "left-out"
+              ? "Not in the drawing"
+              : change.status === "working"
+                ? change.onTakeOver
+                  ? "Not in the drawing yet"
+                  : "Updating the drawing…"
+                : "Drawing updated"}
+          </p>
+          <p className="opacity-80">{change.text}</p>
+        </div>
+        {change.status === "working" && !change.onTakeOver && (
+          <Spinner className="size-3.5" />
+        )}
+        {change.onTakeOver && (
+          <button
+            type="button"
+            onClick={change.onTakeOver}
+            disabled={disabled}
+            className="pressable shrink-0 rounded-full bg-card px-3 py-1.5 font-medium shadow-xs"
+          >
+            {change.status === "working" ? "Do it here" : "Go on"}
+          </button>
+        )}
+        {change.onUndo && (
+          <button
+            type="button"
+            onClick={change.onUndo}
+            disabled={disabled}
+            className="pressable inline-flex shrink-0 items-center gap-1 rounded-full bg-card px-3 py-1.5 font-medium shadow-xs"
+          >
+            <HugeiconsIcon
+              icon={ArrowTurnBackwardIcon}
+              strokeWidth={2}
+              className="size-3"
+            />
+            Undo
+          </button>
+        )}
+        {change.status === "undone" && (
+          <span className="shrink-0 opacity-70">Undone</span>
+        )}
+      </div>
+      {change.failed && (
+        <p className="mt-1.5 text-destructive">{change.failed}</p>
+      )}
+      {change.skipped.length > 0 && (
+        <p className="mt-1.5 text-destructive">
+          Skipped: {change.skipped.join("; ")}
+        </p>
+      )}
+    </div>
+  )
+}
+
 function QuestionCard({
   number,
   question,
@@ -1170,23 +1308,14 @@ function QuestionCard({
   number: number
   question: Extract<Turn, { kind: "question" }> | null
   /** A drawing change that came with this question. */
-  change: {
-    text: string
-    status: "working" | "made" | "undone" | "left-out"
-    skipped: string[]
-    failed?: string
-    /** Only on the page that made it, which has what was there before. */
-    onUndo?: () => void
-    /** The page that was to make it, or to go on after it, may be gone. */
-    onTakeOver?: () => void
-  } | null
+  change: ShownChange | null
   disabled: boolean
   onAnswer: (text: string) => void
   onEnough: () => void
   /** Re-answering an earlier question: the old answer, how many later ones go. */
   editing?: { previous: string; later: number; onCancel: () => void }
 }) {
-  // Keyed on the turn count by the parent, so a new question starts blank.
+  // Keyed on the turn by the parent, so a new question starts blank.
   const [other, setOther] = React.useState(editing?.previous ?? "")
   const [writing, setWriting] = React.useState(false)
   const textareaRef = React.useRef<HTMLTextAreaElement>(null)
@@ -1212,71 +1341,12 @@ function QuestionCard({
     if (writing) textareaRef.current?.focus()
   }, [writing])
 
-  if (!question) return null
+  // The interviewer may change the drawing before it asks anything.
+  if (!question)
+    return change && <ChangeLine change={change} disabled={disabled} />
   return (
     <div className="enter space-y-4">
-      {change && (
-        <div className="rounded-xl bg-lavender px-3 py-2.5 text-xs text-foreground">
-          <div className="flex items-center gap-2.5">
-            <HugeiconsIcon
-              icon={PencilEdit02Icon}
-              strokeWidth={2}
-              className="size-4 shrink-0"
-            />
-            <div className="min-w-0 flex-1">
-              <p className="font-medium">
-                {change.status === "left-out"
-                  ? "Not in the drawing"
-                  : change.status === "working"
-                    ? change.onTakeOver
-                      ? "Not in the drawing yet"
-                      : "Updating the drawing…"
-                    : "Drawing updated"}
-              </p>
-              <p className="opacity-80">{change.text}</p>
-            </div>
-            {change.status === "working" && !change.onTakeOver && (
-              <Spinner className="size-3.5" />
-            )}
-            {change.onTakeOver && (
-              <button
-                type="button"
-                onClick={change.onTakeOver}
-                disabled={disabled}
-                className="pressable shrink-0 rounded-full bg-card px-3 py-1.5 font-medium shadow-xs"
-              >
-                {change.status === "working" ? "Do it here" : "Go on"}
-              </button>
-            )}
-            {change.onUndo && (
-              <button
-                type="button"
-                onClick={change.onUndo}
-                disabled={disabled}
-                className="pressable inline-flex shrink-0 items-center gap-1 rounded-full bg-card px-3 py-1.5 font-medium shadow-xs"
-              >
-                <HugeiconsIcon
-                  icon={ArrowTurnBackwardIcon}
-                  strokeWidth={2}
-                  className="size-3"
-                />
-                Undo
-              </button>
-            )}
-            {change.status === "undone" && (
-              <span className="shrink-0 opacity-70">Undone</span>
-            )}
-          </div>
-          {change.failed && (
-            <p className="mt-1.5 text-destructive">{change.failed}</p>
-          )}
-          {change.skipped.length > 0 && (
-            <p className="mt-1.5 text-destructive">
-              Skipped: {change.skipped.join("; ")}
-            </p>
-          )}
-        </div>
-      )}
+      {change && <ChangeLine change={change} disabled={disabled} />}
 
       {editing && (
         <div className="flex items-center justify-between gap-2 rounded-xl bg-peach/30 px-3 py-2.5 text-xs">

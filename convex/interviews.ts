@@ -1,6 +1,8 @@
 import { deleteFile, requireFree } from "./helpers"
 import { ConvexError, v, type Infer } from "convex/values"
 
+import { turnId } from "../lib/interviewer-change"
+
 import { authComponent } from "./auth"
 import type { Doc, Id } from "./_generated/dataModel"
 import {
@@ -116,32 +118,45 @@ export const start = mutation({
 
 /** Phase 1 of a turn: record the answer and lock the interview while the model runs. */
 export const submitAnswer = mutation({
-  args: { id: v.id("interviews"), answer: v.string() },
-  handler: async (ctx, { id, answer }) => {
+  args: {
+    id: v.id("interviews"),
+    answer: v.string(),
+    /** The turn that it answers. Another one may be open by now. */
+    to: v.optional(v.string()),
+    askedBy: v.optional(v.string()),
+  },
+  handler: async (ctx, { id, answer, to, askedBy }) => {
     const interview = await ownedInterview(ctx, id)
-    if (interview.status !== "awaiting_answer") {
+    const { turns } = interview
+    const isOpen = to === undefined || to === turnId(turns, turns.length - 1)
+    if (interview.status !== "awaiting_answer" || !isOpen) {
       throw new ConvexError({
         code: "not_awaiting",
         message: "No question is waiting for an answer",
       })
     }
     await ctx.db.patch(id, {
-      turns: [...leaveOut(interview.turns), { role: "user", answer }],
+      turns: [...leaveOut(turns), { role: "user", answer }],
       status: "thinking",
+      askedBy,
       lastError: undefined,
     })
   },
 })
 
-/** Re-run the model after an error without resending the answer. */
+/**
+ * Phase 1 without an answer: the first turn, or again after an error, or after
+ * the model was asked and nothing ever came back.
+ */
 export const retry = mutation({
-  args: { id: v.id("interviews") },
-  handler: async (ctx, { id }) => {
-    const interview = await ownedInterview(ctx, id)
-    if (interview.status !== "error") {
+  args: { id: v.id("interviews"), askedBy: v.optional(v.string()) },
+  handler: async (ctx, { id, askedBy }) => {
+    const { status } = await ownedInterview(ctx, id)
+    if (status !== "error" && status !== "thinking") {
       throw new ConvexError({ code: "not_error", message: "Nothing to retry" })
     }
-    await ctx.db.patch(id, { status: "thinking", lastError: undefined })
+    const change = { status: "thinking", lastError: undefined } as const
+    await ctx.db.patch(id, { ...change, askedBy })
   },
 })
 
@@ -208,14 +223,27 @@ export const finish = mutation({
   },
 })
 
+/** Does the interview still wait for what this request brought? */
+const waitsFor = (
+  interview: Doc<"interviews"> | null,
+  askedBy: string | undefined
+): interview is Doc<"interviews"> =>
+  interview?.status === "thinking" && interview.askedBy === askedBy
+
 /** Phase 3 of a turn, called by the action once the model has answered. */
 export const appendAssistantTurn = internalMutation({
-  args: { id: v.id("interviews"), turn: assistantTurn },
-  handler: async (ctx, { id, turn }) => {
+  args: {
+    id: v.id("interviews"),
+    turn: assistantTurn,
+    askedBy: v.optional(v.string()),
+  },
+  handler: async (ctx, { id, turn, askedBy }) => {
     const interview = await ctx.db.get(id)
-    if (!interview) return
+    if (!waitsFor(interview, askedBy)) return
+    const added =
+      turn.kind === "done" ? turn : { ...turn, id: crypto.randomUUID() }
     await ctx.db.patch(id, {
-      turns: [...interview.turns, turn],
+      turns: [...interview.turns, added],
       status: turn.kind === "done" ? "done" : "awaiting_answer",
       lastError: undefined,
     })
@@ -309,18 +337,39 @@ const leaveOut = (turns: Turns) => {
     : turns
 }
 
+const placeOf = (interview: Doc<"interviews">, turn: string) =>
+  interview.turns.findIndex((_, i) => turnId(interview.turns, i) === turn)
+
+/**
+ * Can the page make these changes again, in a version without them? Not once
+ * the interview went on from one, unless the drawing got that one before.
+ */
+export async function canMakeAgain(
+  ctx: MutationCtx,
+  decided: Infer<typeof decision>[]
+): Promise<boolean> {
+  for (const { interview: id, turn, wentOn } of decided) {
+    if (!wentOn) continue
+    const interview = await ctx.db.get(id)
+    const said = interview?.turns[placeOf(interview, turn)]
+    if (!hasChange(said) || !said.applied) return false
+  }
+  return true
+}
+
 /** A version of this drawing was taken: what is in it, its interviews say. */
 export async function recordDecisions(
   ctx: MutationCtx,
   projectId: Id<"projects">,
   decided: Infer<typeof decision>[]
 ) {
-  for (const { interview: id, turn, text, made } of decided) {
+  for (const { interview: id, turn, made } of decided) {
     const interview = await ctx.db.get(id)
-    const said = interview?.turns[turn]
     if (interview?.projectId !== projectId) continue
-    if (hasChange(said) && said.text === text)
-      await ctx.db.patch(id, { turns: markChange(interview.turns, made, turn) })
+    const at = placeOf(interview, turn)
+    // Gone when the person went back to a question before it.
+    if (at < 0) continue
+    await ctx.db.patch(id, { turns: markChange(interview.turns, made, at) })
   }
 }
 
@@ -331,8 +380,13 @@ export const discardPng = internalMutation({
 })
 
 export const setError = internalMutation({
-  args: { id: v.id("interviews"), code: errorCode },
-  handler: async (ctx, { id, code }) => {
+  args: {
+    id: v.id("interviews"),
+    code: errorCode,
+    askedBy: v.optional(v.string()),
+  },
+  handler: async (ctx, { id, code, askedBy }) => {
+    if (!waitsFor(await ctx.db.get(id), askedBy)) return
     await ctx.db.patch(id, { status: "error", lastError: code })
   },
 })

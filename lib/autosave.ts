@@ -70,11 +70,12 @@ export type AutosaveDeps<Snapshot, Scene> = {
    * Asks the server to make that file the drawing's current one. Gives the
    * drawing that has it now, or null when there is no room for another one.
    * What was decided about the interviewer's changes goes in the same step.
+   * `dropped` when that is all there was, and another version came first.
    */
   commit: (
     save: { file: string; basedOn: BasedOn; sceneHash: string } & Work,
     snapshot: Snapshot
-  ) => Promise<{ id: string; name: string } | null>
+  ) => Promise<{ id: string; name: string; dropped?: true } | null>
   mirror: {
     /**
      * Keep a copy in this browser that the server does not have yet. False
@@ -159,6 +160,8 @@ export function createAutosave<Snapshot, Scene>(
   /** What `latest` has that the server does not, and what is on its way there. */
   let work = NO_WORK
   let sending = NO_WORK
+  /** What the server did not take, while that is still on the canvas. */
+  let dropped: Work | null = null
   const allWork = (): Work => ({
     drawn: sending.drawn || work.drawn,
     decided: [...sending.decided, ...work.decided],
@@ -233,8 +236,9 @@ export function createAutosave<Snapshot, Scene>(
       const before = basedOn
       hasWorkOf([...before, savedAs])
       if (kept !== null) deps.mirror.note(deps.id, kept, basedOn)
+      const sent = sending
       const saved = await deps.commit(
-        { file: savedAs, basedOn: before, sceneHash, ...sending },
+        { file: savedAs, basedOn: before, sceneHash, ...sent },
         snapshot
       )
       if (!saved) {
@@ -242,8 +246,12 @@ export function createAutosave<Snapshot, Scene>(
         throw new NoRoom("no room for another drawing")
       }
       hasWorkOf([savedAs])
+      if (saved.dropped) dropped = sending
+      const isNeeded = sending !== sent
       uploading = false
       sending = NO_WORK
+      // The interview went on from it while the server was asked.
+      if (isNeeded) keepDropped()
       const newest = edits === upTo
       set({ savedIn: saved.id })
       if (saved.id !== deps.id && !discarded) deps.onRescued?.(deps.id, saved)
@@ -259,6 +267,7 @@ export function createAutosave<Snapshot, Scene>(
       } else {
         // Edits that arrived meanwhile get a save of their own.
         set({ status: "dirty" })
+        persist()
         if (open) saveIn(IDLE_MS)
         else return void save()
       }
@@ -280,11 +289,20 @@ export function createAutosave<Snapshot, Scene>(
     if (!open && (!unsaved() || kept !== null)) deps.onSettled?.(deps.id)
   }
 
+  /** It is unsaved again: the server now keeps it apart. */
+  const keepDropped = () => {
+    if (!dropped) return
+    work = { ...work, decided: [...dropped.decided, ...work.decided] }
+    dropped = null
+    edits++
+  }
+
   /** What is on the canvas counts as loaded from here on. */
   const begin = (snapshot: Snapshot, from: BasedOn, had: Work) => {
     hasWorkOf(from)
     work = had
     decisions = [...had.decided]
+    dropped = null
     latest = snapshot
     seenVersion = deps.version(snapshot)
   }
@@ -390,10 +408,29 @@ export function createAutosave<Snapshot, Scene>(
     },
 
     /** Whether that change is in the drawing here, if this page knows. */
-    decided: ({ interview, turn, text }: Omit<Decision, "made">) =>
-      decisions.findLast(
-        (d) => d.interview === interview && d.turn === turn && d.text === text
-      )?.made,
+    decided: ({ interview, turn }: Omit<Decision, "made">) =>
+      decisions.findLast((d) => d.interview === interview && d.turn === turn)
+        ?.made,
+
+    /**
+     * The interviewer is told of the drawing as it is here and goes on from
+     * that. So a change that the server does not have yet will not be made
+     * again, and is kept apart should a newer version have come first.
+     */
+    wentOn: () => {
+      const from = ({ drawn, decided }: Work): Work => ({
+        drawn,
+        decided: decided.map((decision) => ({ ...decision, wentOn: true })),
+      })
+      work = from(work)
+      if (sending.decided.length) sending = from(sending)
+      if (dropped) {
+        dropped = from(dropped)
+        keepDropped()
+        schedule()
+      }
+      persist()
+    },
 
     persist,
 

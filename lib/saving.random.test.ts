@@ -12,13 +12,13 @@ import {
   loadScene,
 } from "@/components/canvas/load-scene"
 import type { Doc } from "@/convex/_generated/dataModel"
-import { appendAssistantTurn, submitAnswer } from "@/convex/interviews"
+import { appendAssistantTurn, rewind, submitAnswer } from "@/convex/interviews"
 import { memoryConvex } from "@/convex/memory.fake"
 import { get, remove, saveScene } from "@/convex/projects"
 
 import { createAutosave, saveLeftWork, type Autosave } from "./autosave"
 import { fakeBrowser } from "./browser.fake"
-import { canMake, changeAsked, changeOf } from "./interviewer-change"
+import { canMake, changeAsked, changeOf, isSame } from "./interviewer-change"
 import type { BasedOn, SceneStore, Work } from "./scene-store"
 
 /**
@@ -35,9 +35,14 @@ import type { BasedOn, SceneStore, Work } from "./scene-store"
  * 3. In the end every open page shows what the server has, by itself.
  * 4. Every drawing has a file, and a file has one drawing.
  * 5. One person who draws in one place on a working network never gets a second
- *    drawing, wherever else it is open; and nobody does who does not draw.
+ *    drawing, wherever else it is open; and nobody does who does not draw, but
+ *    for a change that 7 keeps.
  * 6. A change by the interviewer is in a drawing once or not at all, at every
- *    moment as the interview says, and in the end none is left waiting.
+ *    moment as the interview says, and in the end none is left waiting. Also
+ *    after going back to an earlier question, where the interviewer says the
+ *    same words again.
+ * 7. A change that was there when the interview went on is kept as 2 says: the
+ *    interviewer has been told of it.
  *
  * Known, and about one in two thousand of these: a tab takes over what another
  * left, and someone draws in a third that shows the version before it. That is
@@ -56,7 +61,11 @@ type Options = {
   handsOff?: boolean
   /** An interviewer asks, and changes the drawing. */
   interviewer?: boolean
-  /** 01db032: every page made the change, not only the one that was asked. */
+  /**
+   * 01db032: every page made the change, not only the one that was asked. Nobody
+   * goes back then: of a turn that is gone, the server cannot tell whether
+   * another page has saved its change.
+   */
   eachMakesIt?: boolean
   /** Another device saves at any moment, without a page of its own here. */
   device?: boolean
@@ -75,8 +84,10 @@ type Options = {
  * and "i…" is by the interviewer. One with a "?" lacks what the canvas fills in.
  */
 type Draw = string[]
-type Saved = { id: string; name: string } | null
+type Saved = { id: string; name: string; dropped?: true } | null
 type Interview = Doc<"interviews">
+/** What a turn wants in the drawing. Its words are always the same. */
+const wanted = (turn: object) => (turn as { change: string }).change
 const filledIn = (draw: Draw) => draw.map((e) => e.replace("?", ""))
 
 type Left = { json: string; basedOn?: BasedOn } & Partial<Work>
@@ -103,7 +114,7 @@ type Page = {
   /** As this page heard it last. */
   interview: Interview | null
   /** What the panel remembers of the change it made. */
-  made: { key: number; of: ReturnType<typeof changeOf>; before: Draw } | null
+  made: { of: ReturnType<typeof changeOf>; what: string; before: Draw } | null
   /** What it waits for to make the next one. */
   waits: { for: string; over: AbortController } | null
 }
@@ -202,6 +213,10 @@ async function play(seed: number, options: Options) {
   let delay = pick([50, 4000])
   let edits = 0
   let copies = false
+  /** One of them without anything that had to be kept. */
+  let needless = false
+  /** Changes that were there when the interview went on. */
+  const told = new Set<string>()
 
   const convex = memoryConvex()
   const enter = (page: Page) => {
@@ -262,6 +277,7 @@ async function play(seed: number, options: Options) {
     const file = convex.files.get(convex.projects.get(id)?.sceneFileId ?? "")
     return file === undefined ? null : fromJson(file)
   }
+  const isInD = (e: string) => !!contentOf("d")?.includes(e)
   /** Unsaved work in the browser of that page, whoever's it is. */
   const copiesIn = (page: Page, id: string): Draw[] =>
     Object.entries(page.browser.storage)
@@ -293,7 +309,8 @@ async function play(seed: number, options: Options) {
     for (const turn of interview()?.turns ?? []) {
       if (oldTab || turn.role !== "assistant" || turn.kind !== "question")
         continue
-      const { text, applied } = turn
+      const { applied } = turn
+      const text = wanted(turn)
       const isThere = !!contentOf("d")?.includes(text)
       if (!!applied !== isThere)
         wrong(`the interview says of ${text}: ${applied}`)
@@ -322,6 +339,7 @@ async function play(seed: number, options: Options) {
     if (!basedOn)
       for (const e of contentOf(id) ?? [])
         if (!fromJson(convex.files.get(storageId)!).includes(e)) given.add(e)
+    const before = new Set(convex.projects.keys())
     const saved = await convex.run<Saved>(saveScene, {
       id,
       storageId,
@@ -332,8 +350,12 @@ async function play(seed: number, options: Options) {
     if (!saved) say(`${who}: no room`)
     else {
       const content = contentOf(saved.id)
+      const known = before.has(saved.id)
       say(`${who} saved ${content?.join(" ")} in ${saved.id} as ${storageId}`)
-      if (/other version/.test(saved.name)) copies = true
+      if (!known) {
+        copies = true
+        needless ||= !content?.some((e) => told.has(e) && !isInD(e))
+      }
       content?.forEach((e) => had.add(e))
     }
     tell()
@@ -483,8 +505,9 @@ async function play(seed: number, options: Options) {
   const panel = (page: Page) => {
     const { screen, interview, made } = page
     const asked = screen?.id === "d" ? changeAsked(interview) : null
-    const ready = screen?.owner.getState().ready && made?.key !== asked?.key
-    const waitsFor = asked && ready ? `${asked.key} ${page.load}` : ""
+    const isMine = !!asked && made?.of.turn === asked.id
+    const ready = screen?.owner.getState().ready && !isMine
+    const waitsFor = asked && ready ? `${asked.id} ${page.load}` : ""
     if (waitsFor === (page.waits?.for ?? "")) return
     page.waits?.over.abort()
     page.waits = null
@@ -492,22 +515,23 @@ async function play(seed: number, options: Options) {
     const over = new AbortController()
     page.waits = { for: waitsFor, over }
     const { store } = page.tab
-    const isMine = eachMakesIt
+    const request = interview!.askedBy ?? asked.id
+    const isAsked = eachMakesIt
       ? Promise.resolve(true)
-      : store.askedHere("d", "talk", asked.key, over.signal)
-    void isMine.then((mine) => {
-      if (mine && !over.signal.aborted) later(() => make(page, asked.key))
+      : store.askedHere("d", request, over.signal)
+    const of = changeOf("talk", asked)
+    void isAsked.then((mine) => {
+      if (mine && !over.signal.aborted) later(() => make(page, of))
     })
   }
-  const make = (page: Page, key: number) => {
+  const make = (page: Page, of: ReturnType<typeof changeOf>) => {
     const { screen, interview } = page
-    if (!screen || !canMake(screen.owner, interview, "talk", key)) return
-    const asked = changeAsked(interview)!
+    if (!screen || !canMake(screen.owner, interview, of)) return
+    const what = wanted(changeAsked(interview)!.turn)
     const before = screen.draw!
-    const of = changeOf("talk", asked)
-    const add = (draw: Draw) => [...draw, `${asked.turn.text}?`]
-    say(`page ${page.n} makes ${asked.turn.text}`)
-    page.made = { key, of, before }
+    const add = (draw: Draw) => [...draw, `${what}?`]
+    say(`page ${page.n} makes ${what}`)
+    page.made = { of, what, before }
     screen.owner.change(add, { ...of, made: true })
   }
 
@@ -596,21 +620,38 @@ async function play(seed: number, options: Options) {
     if (interview()?.status !== "awaiting_answer") return
     const page = active1()
     if (page.screen?.id !== "d") return
-    const turns = interview()!.turns.length
-    on.run(page, () => page.tab.store.asking("d", "talk", turns + 2))
-    await convex.run(submitAnswer, { id: "talk", answer: "yes" })
-    const text = `i${++edits}`
-    say(`asked on page ${page.n}; the interviewer wants ${text}`)
-    const turn = { role: "assistant", kind: "question", text, ops: [{}] }
-    await convex.run(appendAssistantTurn, { id: "talk", turn })
+    const { turns } = interview()!
+    // Back to one of the earlier questions; the first answer follows none.
+    const answers = turns.flatMap((t, i) => (t.role === "user" && i ? [i] : []))
+    if (answers.length && !eachMakesIt && random() < 0.4) {
+      const turnIndex = pick(answers)
+      say(`page ${page.n} goes back to turn ${turnIndex - 1}`)
+      await convex.run(rewind, { id: "talk", turnIndex })
+    }
+    for (const e of page.screen.draw ?? [])
+      if (e[0] === "i") {
+        told.add(e)
+        drawn.add(e)
+      }
+    const askedBy = on.run(page, () => {
+      page.screen!.owner.wentOn()
+      return page.tab.store.asking("d")
+    })
+    await convex.run(submitAnswer, { id: "talk", answer: "yes", askedBy })
+    const change = `i${++edits}`
+    say(`asked on page ${page.n}; the interviewer wants ${change}`)
+    const words = { role: "assistant", kind: "question", text: "Done?" }
+    const turn = { ...words, change, ops: [{}] }
+    await convex.run(appendAssistantTurn, { id: "talk", turn, askedBy })
     tell()
   }
   const undo = () => {
     const page = active1()
     const { screen, made } = page
     if (!screen?.draw || !made) return
-    if (made.key !== changeAsked(page.interview)?.key) return
-    say(`page ${page.n} undoes ${made.of.text}`)
+    const asked = changeAsked(page.interview)
+    if (!asked || !isSame(made.of, changeOf("talk", asked))) return
+    say(`page ${page.n} undoes ${made.what}`)
     // As on `master`: with what was drawn since the change.
     for (const e of screen.draw) if (!made.before.includes(e)) given.add(e)
     page.made = null
@@ -760,15 +801,15 @@ async function play(seed: number, options: Options) {
     const waiting = changeAsked(interview())
     if (waiting && waiting.turn.applied === undefined) {
       // This browser had no room to note where the answer was given.
-      if (!wasFull) wrong(`${waiting.turn.text} is still waiting`)
+      if (!wasFull) wrong(`${wanted(waiting.turn)} is still waiting`)
       // Somebody presses the button that is there then.
       leave(pages[0])
       open(pages[0], "d")
       await pass(60_000)
-      on.run(pages[0], () => make(pages[0], waiting.key))
+      on.run(pages[0], () => make(pages[0], changeOf("talk", waiting)))
       await pass(60_000)
       if (changeAsked(interview())?.turn.applied !== true)
-        wrong(`${waiting.turn.text} cannot be made`)
+        wrong(`${wanted(waiting.turn)} cannot be made`)
     }
     const there = everywhere()
     for (const e of drawn)
@@ -778,7 +819,7 @@ async function play(seed: number, options: Options) {
     leave(page)
     forget(page)
   }
-  return { seed, problem, log, copies }
+  return { seed, problem, log, copies, needless }
 }
 
 const RUNS = Number(process.env.SAVING_RUNS ?? 500)
@@ -790,11 +831,13 @@ async function playAll(options: Options, runs = RUNS) {
     bad.sort((a, b) => a.log.length - b.log.length)[0]
   const broken = results.filter((r) => r.problem)
   const copied = results.filter((r) => r.copies)
+  const needless = results.filter((r) => r.needless)
   return {
     broken: broken.length,
     copied: copied.length,
+    needless: needless.length,
     first: shortest(broken),
-    copy: shortest(copied),
+    copy: shortest(needless),
   }
 }
 const told = (r?: { seed: number; problem: string | null; log: string[] }) =>
@@ -826,7 +869,7 @@ test.each<[string, Options]>([
   async (_, options) => {
     const r = await playAll(options)
     expect(r.broken, told(r.first)).toBe(0)
-    expect(r.copied, told(r.copy)).toBe(0)
+    expect(r.needless, told(r.copy)).toBe(0)
   },
   MINUTE
 )
@@ -879,7 +922,7 @@ test("even when each page makes the change, it is there once", async () => {
   const options = { pages: 2, interviewer: true, handsOff: true }
   const r = await playAll({ ...options, eachMakesIt: true })
   expect(r.broken, told(r.first)).toBe(0)
-  expect(r.copied, told(r.copy)).toBe(0)
+  expect(r.needless, told(r.copy)).toBe(0)
 }, 60_000)
 
 // be085a0: the last save won, whatever it replaced. Without the rule these

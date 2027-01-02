@@ -64,7 +64,14 @@ function Project({ projectId }: { projectId: Id<"projects"> }) {
   // Here and not in the panel, which is there only while it is open. Once
   // another version is on the canvas, what was done here is not in that one.
   const [change, setChange] = React.useState<MadeChange | null>(null)
-  const onReplaced = React.useCallback(() => setChange(null), [])
+  const onReplaced = React.useCallback(
+    () =>
+      // One that is still being drawn, or could not be, is not in any version.
+      setChange((now) =>
+        now?.status === "working" || now?.status === "failed" ? now : null
+      ),
+    []
+  )
   const [drawing, setDrawing] = React.useState<Drawing | null>(null)
   const onApi = React.useCallback(
     (api: ExcalidrawImperativeAPI, owner: DrawingOwner) =>

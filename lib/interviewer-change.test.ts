@@ -5,12 +5,19 @@ vi.mock("../convex/auth", () => ({
 }))
 
 import type { Doc } from "@/convex/_generated/dataModel"
-import { submitAnswer } from "@/convex/interviews"
+import { appendAssistantTurn, rewind, submitAnswer } from "@/convex/interviews"
 import { memoryConvex } from "@/convex/memory.fake"
 import { saveScene } from "@/convex/projects"
 
 import { createAutosave, IDLE_MS } from "./autosave"
-import { canMake, changeAsked, changeOf, isCurrent } from "./interviewer-change"
+import {
+  answerTo,
+  canMake,
+  changeAsked,
+  changeOf,
+  drawnOnce,
+  isCurrent,
+} from "./interviewer-change"
 import type { BasedOn, Work } from "./scene-store"
 
 /** Pages with one drawing open, whose interviewer wants a shop in it. */
@@ -22,6 +29,9 @@ const version = (d: Draw) => {
   if (!numbers.has(d.join())) numbers.set(d.join(), numbers.size)
   return numbers.get(d.join())!
 }
+
+const WANTS = { role: "assistant", kind: "question", text: "?", ops: [{}] }
+const SHOP = { interview: "i", turn: "one" }
 
 let convex: ReturnType<typeof memoryConvex>
 let first: string
@@ -39,7 +49,7 @@ beforeEach(() => {
   put("interviews", "i", {
     projectId: "d",
     status: "awaiting_answer",
-    turns: [{ role: "assistant", kind: "question", text: "?", ops: [{}] }],
+    turns: [{ ...WANTS, id: "one" }],
   })
 })
 afterEach(() => {
@@ -53,6 +63,8 @@ const applied = () => (talk().turns[0] as { applied?: boolean }).applied
 const server = () => convex.projects.get("d")!.sceneFileId as string
 const onServer = () => JSON.parse(convex.files.get(server())!).elements as Draw
 const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms)
+
+type Saved = { id: string; name: string; dropped?: true }
 
 function page() {
   const canvas = { draw: ["a"] }
@@ -68,7 +80,7 @@ function page() {
       return convex.store(content)
     },
     commit: ({ file, ...save }) =>
-      convex.run<{ id: string; name: string }>(saveScene, {
+      convex.run<Saved>(saveScene, {
         id: "d",
         storageId: file,
         ...save,
@@ -91,7 +103,7 @@ function page() {
     owner.edited(canvas.draw)
   }
   show()
-  const can = () => canMake(owner, talk(), "i", 1)
+  const can = (of = SHOP) => canMake(owner, talk(), of)
   const decide = (made: boolean, make: (d: Draw) => Draw) =>
     owner.change(make, { ...changeOf("i", asked()), made })
   return {
@@ -103,6 +115,8 @@ function page() {
       canvas.draw = [...canvas.draw, edit]
       owner.edited(canvas.draw)
     },
+    /** The canvas has it, and nobody was told yet. */
+    drawUntold: (edit: string) => void (canvas.draw = [...canvas.draw, edit]),
     make: () => decide(true, (d) => [...d, "shop"]),
     undo: (before: Draw) => decide(false, () => before),
     follow: () => {
@@ -119,7 +133,7 @@ test("a change is on the canvas at once, and its decision goes with it", async (
   expect(make()).toBe(true)
   expect(canvas.draw).toEqual(["a", "shop"])
   expect(can()).toBe(false)
-  const decided = [{ interview: "i", turn: 0, text: "?", made: true }]
+  const decided = [{ ...SHOP, made: true }]
   expect(kept.at(-1)).toMatchObject({
     json: json(["a", "shop"]),
     work: { drawn: false, decided },
@@ -233,10 +247,123 @@ test("a page that hears late of its own save does not take it for another's", as
   expect(owner.getState().outdated).toBe(false)
 })
 
+const savedElsewhere = async (edit: string) => {
+  const other = page()
+  other.draw(edit)
+  await pass(IDLE_MS + uploadMs)
+}
+
+// 1295f91: the change was dropped, nobody made it again, and the interviewer had
+// been told that it was there.
+test.each([
+  ["while it is uploaded", 100],
+  ["right after the server dropped it", 400],
+])(
+  "once the interview went on from a change (%s), it is kept apart",
+  async (_, ms) => {
+    const one = page()
+    await savedElsewhere("theirs")
+    one.make()
+    await pass(ms - 1)
+    const told = pass(1)
+    one.owner.wentOn()
+    await told
+    await pass(60_000)
+    expect(onServer()).toEqual(["a", "theirs"])
+    expect([...convex.projects.values()].map((p) => p.name)).toEqual([
+      "Shop",
+      "Shop (other version)",
+    ])
+    expect([...convex.files.values()]).toContain(json(["a", "shop"]))
+  }
+)
+
+test("with nothing unsaved, going on changes nothing for the next change", async () => {
+  const one = page()
+  one.owner.wentOn()
+  await savedElsewhere("theirs")
+  one.make()
+  await pass(60_000)
+  expect(convex.projects.size).toBe(1)
+})
+
+test("an undo that meets a newer version is kept apart, as it is a person's", async () => {
+  const one = page()
+  one.make()
+  await pass(uploadMs)
+  const before = server()
+  convex.projects.get("d")!.sceneFileId = convex.store(
+    json(["a", "shop", "theirs"])
+  ) as never
+  one.undo(["a"])
+  await pass(60_000)
+  expect(before).not.toBe(server())
+  expect(onServer()).toEqual(["a", "shop", "theirs"])
+  expect(convex.projects.size).toBe(2)
+  expect([...convex.files.values()]).toContain(json(["a"]))
+})
+
+test("what a hand did right before the change is not taken for the interviewer's", async () => {
+  const one = page()
+  await savedElsewhere("theirs")
+  one.drawUntold("mine")
+  one.make()
+  expect(one.kept.at(-1)).toMatchObject({
+    json: json(["a", "mine", "shop"]),
+    work: { drawn: true },
+  })
+  await pass(60_000)
+  expect([...convex.files.values()]).toContain(json(["a", "mine", "shop"]))
+})
+
+// 1295f91: "Updating the drawing…" for good.
+test("after going back, the same words again are another change", async () => {
+  const answered = { role: "user", answer: "x" }
+  const row = convex.interviews.get("i") as unknown as { turns: object[] }
+  row.turns = [{ ...WANTS, ops: [], id: "first" }, answered, ...row.turns]
+  const one = page()
+  one.make()
+  one.undo(["a"])
+  await pass(60_000)
+  await convex.run(rewind, { id: "i", turnIndex: 1 })
+  await convex.run(submitAnswer, { id: "i", answer: "y" })
+  await convex.run(appendAssistantTurn, { id: "i", turn: WANTS })
+  expect(one.can()).toBe(false)
+  expect(one.can(changeOf("i", asked()))).toBe(true)
+  one.make()
+  await pass(60_000)
+  expect(onServer()).toEqual(["a", "shop"])
+  expect((talk().turns[2] as { applied?: boolean }).applied).toBe(true)
+})
+
+test("an answer that is being changed is found by its question, or is gone", () => {
+  const first = { ...WANTS, id: "first" }
+  const answered = { role: "user", answer: "x" }
+  const at = (...turns: object[]) => answerTo(turns as never, "first")
+  expect(at(first, answered, WANTS)).toBe(1)
+  expect(at(first)).toBeNull()
+  expect(at({ ...first, id: "other" }, answered)).toBeNull()
+  expect(answerTo([first, answered] as never, null)).toBeNull()
+})
+
+// 1295f91: a newer version made the page ask the paid model again.
+test("a redraw is asked for once, and again only after it failed", async () => {
+  const ask = vi.fn(async () => "flow")
+  const both = [drawnOnce(SHOP, ask), drawnOnce({ ...SHOP }, ask)]
+  expect(await Promise.all(both)).toEqual(["flow", "flow"])
+  expect(ask).toHaveBeenCalledTimes(1)
+  await drawnOnce({ ...SHOP, turn: "two" }, ask)
+  expect(ask).toHaveBeenCalledTimes(2)
+  const failing = { ...SHOP, turn: "three" }
+  const fail = async () => Promise.reject(new Error("offline"))
+  await expect(drawnOnce(failing, fail)).rejects.toThrow("offline")
+  expect(await drawnOnce(failing, ask)).toBe("flow")
+})
+
 // While the earlier one counted as the one that is open, the next was not made.
 test("a change before a question is open until that brings one of its own", () => {
-  const made = { of: { interview: "i", turn: 0, text: "Shop" }, kind: "edit" }
-  const edit = { role: "assistant", kind: "edit", text: "Shop", ops: [{}] }
+  const made = { of: { ...SHOP }, kind: "edit" }
+  const edit = { role: "assistant", kind: "edit", id: "one", ops: [{}] }
   const answer = { role: "user", answer: "" }
   const next = { role: "assistant", kind: "question", text: "?" }
   const after = (...turns: object[]) =>
@@ -248,6 +375,8 @@ test("a change before a question is open until that brings one of its own", () =
   expect(after(edit, answer, next)).toBe(true)
   expect(after(edit, answer, { ...next, ops: [{}] })).toBe(false)
   expect(after(edit, answer, next, answer, next)).toBe(false)
+  expect(after({ ...edit, id: "two" })).toBe(false)
+  expect(after({ ...edit, id: "two" }, answer, next)).toBe(false)
   expect(isCurrent({ ...made, kind: "question" }, talk())).toBe(true)
   made.of.interview = "another"
   expect(after(edit)).toBe(false)

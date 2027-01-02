@@ -56,7 +56,7 @@ export function createPage(
       page: string,
       then: () => T | Promise<T>
     ): Promise<{ result: T } | null> => {
-      if (!locks || page === id) return null
+      if (!locks) return null
       const waiting = new AbortController()
       const timer = setTimeout(() => waiting.abort(), GONE_MS)
       let started = false

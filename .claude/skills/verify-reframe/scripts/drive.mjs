@@ -81,8 +81,131 @@ const interview = async (me, script) => {
   await begin(me, script)
   return id
 }
-const answer = (page) =>
-  page.getByRole("button", { name: "Customers" }).first().click()
+const answer = (page, name = "Customers") =>
+  page.getByRole("button", { name }).first().click()
+const button = (page, name) =>
+  page.locator(".reframe-panel").getByRole("button", { name, exact: true })
+/** Opens an earlier answer, the first by default, to give another one. */
+const change = async (page, at = 0) => {
+  const open = button(page, "Change").nth(at)
+  if (!(await open.count()))
+    await page.getByRole("button", { name: /\d answered/ }).click()
+  await open.hover({ force: true })
+  await open.click({ force: true })
+}
+/** What can be pressed or filled in, apart from the list of answers. */
+const waysOn = (page) =>
+  page
+    .locator(".reframe-panel")
+    .first()
+    .locator("button:enabled, input:enabled")
+    .evaluateAll((all) =>
+      all
+        .map((one) => one.innerText || one.placeholder)
+        .filter((text) => text && !/answered/.test(text))
+    )
+const times = (all, label) => all.filter((text) => text === label).length
+/** The answer to the first question brings a change; then there is one more. */
+const goBackScripts = {
+  question: [adds("Shop"), { ...adds("Shop"), text: "What else is in Shop?" }],
+  edit: [addsFirst("Shop"), { ...addsFirst("Shop"), text: "One more Shop" }],
+  redraw: [redraws, { ...redraws, text: "Drawing it again" }],
+}
+/**
+ * 1295f91: a change went by the place and the words of its turn, so the same
+ * ones after going back counted as made or undone before.
+ */
+const goBack =
+  (kind) =>
+  async ({ proof, me }) => {
+    const first = question("Who signs in here?")
+    const last = question("Anything else?")
+    const [same, other] = goBackScripts[kind]
+    const label = kind === "redraw" ? "Alpha" : "Shop"
+    const cases = [
+      ["undone", "the same words", same],
+      ["deleted by hand", "the same words", same],
+      ["still there", "the same words", same],
+      ["undone", "other words", other],
+    ]
+    for (const [state, words, next] of cases) {
+      const one = await Device.open(me.browser, me.url)
+      await one.ready()
+      const { page } = one
+      const id = await interview(one, {
+        turns: [first, same, last],
+        again: [first, next, last],
+        sketch: twoBoxes,
+      })
+      await answer(page)
+      await button(page, "Undo").waitFor({ timeout: 20_000 })
+      if (kind === "redraw" && state !== "undone")
+        await button(page, "Keep it").click()
+      if (state === "undone") await button(page, "Undo").click()
+      if (kind !== "question") await page.getByText(last.text).waitFor()
+      if (state === "deleted by hand") {
+        await page.mouse.click(500, 780)
+        for (let left = true; left;) {
+          const at = await page.evaluate((text) => {
+            const all = window.__reframe.api.getSceneElements()
+            const it = all.find((e) => e.type === "text" && e.text === text)
+            return it ? all.findIndex((e) => e.id === it.containerId) : -1
+          }, label)
+          left = at >= 0
+          if (!left) break
+          await page.mouse.click(...(await one.edge(at)))
+          await page.keyboard.press("Delete")
+        }
+      }
+      await page.waitForTimeout(2500)
+      await poll(one.saveLabel, (l) => l === "")
+      const before = times(await labels(page), label)
+      await change(page)
+      await answer(page, "Staff")
+      await poll(
+        () => labels(page),
+        (all) => times(all, label) === before + 1,
+        20_000
+      )
+      const offered = await button(page, "Undo")
+        .waitFor({ timeout: 5000 })
+        .then(
+          () => true,
+          () => false
+        )
+      const turn = () => interviewOf(id).turns[2]
+      await poll(() => turn()?.applied, Boolean)
+      const there = await one.elsewhere()
+      const counts = [before]
+      for (const at of [page, there.page])
+        counts.push(times(await labels(at), label))
+      await there.close()
+      await proof.see(
+        `${state}, then ${words}: the change is made once more`,
+        same3(counts, state === "still there" ? 1 : 0) &&
+          turn().applied === true &&
+          offered &&
+          drawingsWith(id).length === 1,
+        page,
+        { counts, turn: turn(), offered }
+      )
+      if (kind === "redraw") await button(page, "Keep it").click()
+      if (kind !== "question")
+        await proof.see(
+          "and the interviewer goes on",
+          await page
+            .getByText(last.text)
+            .waitFor()
+            .then(
+              () => interviewOf(id).turns.length === 5,
+              () => false
+            )
+        )
+      await one.close()
+    }
+  }
+const same3 = ([before, ...after], was) =>
+  before === was && after.every((n) => n === was + 1)
 const rightClick = async (page) => {
   await page.mouse.click(700, 700, { button: "right" })
   await page.keyboard.press("Escape")
@@ -977,6 +1100,200 @@ const journeys = {
         }
         await there.close()
       }
+  },
+
+  "interview-go-back-question": goBack("question"),
+  "interview-go-back-edit": goBack("edit"),
+  "interview-go-back-redraw": goBack("redraw"),
+
+  // 1295f91: the change was gone, and the interviewer had been told it was there.
+  async "interview-went-on"({ proof, me }) {
+    const turns = [question("Who signs in here?"), adds("Shop")]
+    const id = await interview(me, { turns: [...turns, question("And?")] })
+    const first = saved(id).sceneFileId
+    const other = await me.elsewhere()
+    const letGo = await hold(me)
+    await answer(me.page)
+    await me.page.getByText("What is in Shop?").waitFor()
+    await poll(
+      () => labels(me.page),
+      (all) => all.includes("Shop")
+    )
+    await other.draw(300, 600)
+    await savedAgain(id, first)
+    const theirs = await ids(other)
+    await answer(me.page)
+    await me.page.getByText("And?").waitFor()
+    await letGo()
+    const rescued = await rescuedFrom(id, [id])
+    await note(me).waitFor()
+    await proof.see(
+      "a change that the interview went on from is not lost: the page says where it is",
+      same(await ids(me), theirs) && rescued,
+      me.page,
+      rescued
+    )
+    await me.page
+      .getByRole("button", { name: rescued?.name, exact: true })
+      .click()
+    await me.page.waitForURL((u) => u.href.includes(rescued._id))
+    await me.ready()
+    await poll(
+      () => labels(me.page),
+      (all) => all.includes("Shop")
+    )
+    await proof.see(
+      "and it is there",
+      same(await labels(me.page), ["Shop"]) && drawingsWith(id).length === 2,
+      me.page
+    )
+    await other.close()
+  },
+
+  // 1295f91: the model, which costs money, was asked twice, and Undo was gone.
+  async "interview-redraw-newer"({ proof, me }) {
+    const turns = [question("Who signs in here?"), redraws, question("And?")]
+    let asked = 0
+    me.page.on("websocket", (socket) =>
+      socket.on("framesent", ({ payload }) => {
+        if (/sketchActions:fromReference/.test(`${payload}`)) asked++
+      })
+    )
+    await me.page.reload()
+    await me.ready()
+    const id = await interview(me, { thinks: 6000, turns, sketch: twoBoxes })
+    const other = await me.elsewhere()
+    await answer(me.page)
+    await me.page.getByText("Drawing the flow").waitFor()
+    const before = saved(id).sceneFileId
+    await other.draw(300, 640)
+    await savedAgain(id, before)
+    const theirs = await ids(other)
+    await button(me.page, "Undo").waitFor({ timeout: 20_000 })
+    const now = await ids(me)
+    await proof.see(
+      "a redraw is asked for once, and drawn in the version that came meanwhile",
+      asked === 1 &&
+        theirs.every((shape) => now.includes(shape)) &&
+        times(await labels(me.page), "Alpha") === 1,
+      me.page,
+      { asked }
+    )
+    await button(me.page, "Undo").click()
+    await me.page.getByText("And?").waitFor()
+    await proof.see(
+      "and Undo leaves what came meanwhile",
+      same(await ids(me), theirs) && drawingsWith(id).length === 1,
+      me.page
+    )
+    await other.close()
+  },
+
+  // 1295f91: in each of these the panel had nothing to press that did anything.
+  async "interview-ways-on"({ proof, me }) {
+    const last = question("And?")
+    const open = async (script) => {
+      const one = await Device.open(me.browser, me.url)
+      await one.ready()
+      return [one, await interview(one, script)]
+    }
+    const showPanel = async ({ page }) => {
+      if (!(await page.locator(".reframe-panel").count()))
+        await toggle(page).click()
+    }
+
+    const second = question("And then?")
+    const script = { turns: [question("Who signs in here?"), second, last] }
+    let [one] = await open({ ...script, sketch: twoBoxes })
+    const keyless = await one.elsewhere()
+    await keyless.page.evaluate(() =>
+      localStorage.removeItem("reframe:anthropic-key")
+    )
+    await keyless.page.reload()
+    await keyless.ready()
+    await showPanel(keyless)
+    await keyless.page.getByText("Who signs in here?").waitFor()
+    await proof.see(
+      "a device without the key asks for it during an interview",
+      await keyless.page.getByPlaceholder(/^sk-ant/).isVisible(),
+      keyless.page
+    )
+    await keyless.close()
+
+    const other = await one.elsewhere()
+    await showPanel(other)
+    for (const text of ["And then?", "And?"]) {
+      await answer(one.page)
+      await one.page.getByText(text, { exact: true }).waitFor()
+    }
+    await change(one.page, 1)
+    await change(other.page, 0)
+    await answer(other.page, "Staff")
+    await other.page.getByText("And then?", { exact: true }).waitFor()
+    await one.page.waitForTimeout(1500)
+    await proof.see(
+      "when the answer that is being changed is gone, the open question is there",
+      (await waysOn(one.page)).some((text) => /Customers/.test(text)),
+      one.page,
+      await waysOn(one.page)
+    )
+    await one.close()
+    await other.close()
+
+    ;[one] = await open({
+      thinks: 5000,
+      turns: [question("Who signs in here?"), redraws, last],
+      sketch: twoBoxes,
+    })
+    await answer(one.page)
+    await one.page.getByText("Drawing the flow").waitFor()
+    const skip = button(one.page, "Skip")
+    await proof.see(
+      "a redraw can be skipped while it is made",
+      await pressable(skip),
+      one.page
+    )
+    await skip.click()
+    await one.page.getByText("And?", { exact: true }).waitFor()
+    await one.page.waitForTimeout(6000)
+    await proof.see(
+      "and does not come after all",
+      !(await labels(one.page)).length,
+      one.page
+    )
+    await one.close()
+
+    one = await Device.open(me.browser, me.url)
+    await one.ready()
+    const id = one.drawing()
+    await one.draw(300)
+    await savedAgain(id)
+    await poll(one.saveLabel, (l) => l === "")
+    const key = keyFor({ thinks: 3000, turns: [addsFirst("Shop"), last] })
+    await toggle(one.page).click()
+    await one.page.getByPlaceholder(/^sk-ant/).fill(key)
+    await button(one.page, "Save key").click()
+    await button(one.page, "Start the interview").click()
+    await poll(() => interviewOf(id)?.status === "thinking", Boolean)
+    await one.page.waitForTimeout(500)
+    const there = await one.elsewhere()
+    await one.page.close()
+    await showPanel(there)
+    const here = button(there.page, "Do it here")
+    await here.waitFor({ timeout: 25_000 }).catch(() => {})
+    await proof.see(
+      "a change before the first question is offered when its page is gone",
+      await pressable(here),
+      there.page
+    )
+    await here.click()
+    await there.page.getByText("And?", { exact: true }).waitFor()
+    await proof.see(
+      "and the interviewer goes on after it",
+      same(await labels(there.page), ["Shop"]) && drawingsWith(id).length === 1,
+      there.page
+    )
+    await there.close()
   },
 
   async "interview-answers"({ proof, me }) {

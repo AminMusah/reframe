@@ -14,17 +14,30 @@ import {
 // What the model may say is defined in lib/llm/turn.ts; a stored turn is that
 // plus whose turn it is and, for a drawing change, what the author decided.
 const said = { role: v.literal("assistant") }
+/**
+ * Which turn it is: after a rewind another one can have its place and its
+ * words. Made by the server when the turn is added (`appendAssistantTurn`).
+ * Older turns have none; `turnId` in lib/interviewer-change.ts says what they
+ * go by.
+ */
+const named = { id: v.optional(v.string()) }
 /** Absent while the change is pending. */
 const decided = { applied: v.optional(v.boolean()) }
 
 export const doneTurn = zodToConvex(doneSchema).extend(said)
-export const editTurn = zodToConvex(editSchema).extend({ ...said, ...decided })
+export const editTurn = zodToConvex(editSchema).extend({
+  ...said,
+  ...named,
+  ...decided,
+})
 export const sketchTurn = zodToConvex(sketchTurnSchema).extend({
   ...said,
+  ...named,
   ...decided,
 })
 export const questionTurn = zodToConvex(questionSchemaBase).extend({
   ...said,
+  ...named,
   ...decided,
   // A drawing change the previous answer called for, applied on arrival.
   // Older rows have neither.
@@ -48,10 +61,11 @@ export const turn = v.union(
 /** What a save says of a turn's change: it is in this version, or not any more. */
 export const decision = v.object({
   interview: v.id("interviews"),
-  turn: v.number(),
-  /** What the turn said. After a rewind another one can have its place. */
-  text: v.string(),
+  /** Its `turnId`. */
+  turn: v.string(),
   made: v.boolean(),
+  /** The interview went on from it, so the page will not make it again. */
+  wentOn: v.optional(v.boolean()),
 })
 
 export const interviewStatus = v.union(
@@ -107,6 +121,9 @@ export default defineSchema({
     status: interviewStatus,
     lastError: v.optional(errorCode),
     turns: v.array(turn),
+    // The last request for a turn. The page that made it knows it, and makes the
+    // change that comes back. Absent when a tab from before this asked.
+    askedBy: v.optional(v.string()),
     // Restart-with-context: the interview this one continues from.
     priorInterviewId: v.optional(v.id("interviews")),
     createdAt: v.number(),

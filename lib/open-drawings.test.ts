@@ -106,8 +106,21 @@ test("a deleted drawing leaves nothing here", () => {
   open(async () => {})
   keep("x")
   browser.open().store.keep("a", "another tab's", [null], DRAWN)
-  store.asking("a", "talk", 1)
+  store.asking("a")
   discardDrawing("a")
+  expect(Object.keys(browser.storage)).toEqual([])
+})
+
+test("an edit that was not saved yet does not bring a deleted drawing back", async () => {
+  const upload = vi.fn(async () => {})
+  const owner = open(upload)
+  owner.edited({ version: 2 })
+  owner.persist()
+  discardDrawing("a")
+  owner.persist()
+  owner.close()
+  await vi.advanceTimersByTimeAsync(MAX_WAIT_MS * 2)
+  expect(upload).not.toHaveBeenCalled()
   expect(Object.keys(browser.storage)).toEqual([])
 })
 

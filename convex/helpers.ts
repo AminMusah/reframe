@@ -12,7 +12,7 @@ export async function loadPng(ctx: ActionCtx, id: Id<"_storage">) {
   return { base64, mediaType: blob.type || "image/png" }
 }
 
-/** Stored turns as the interviewer said them: without who spoke and what was decided. */
+/** Stored turns as the interviewer said them: without who spoke, which one it is and what was decided. */
 export function toHistory(turns: Doc<"interviews">["turns"]): HistoryEntry[] {
   return turns.map((t) => {
     if (t.role === "user") return { role: "user", answer: t.answer }
@@ -20,7 +20,7 @@ export function toHistory(turns: Doc<"interviews">["turns"]): HistoryEntry[] {
       const { role, ...turn } = t
       return { role, turn }
     }
-    const { role, applied, ...turn } = t
+    const { role, applied, id, ...turn } = t
     return turn.kind === "question"
       ? {
           role,

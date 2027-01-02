@@ -128,26 +128,24 @@ test("a tab that reloads has its work back before the others look at it", async 
 
 test("the tab that was answered on makes the change; another only once it is gone", async () => {
   const [here, other] = [browser.open(), browser.open()]
-  here.store.asking("d", "talk", 3)
-  expect(await here.store.askedHere("d", "talk", 3, never)).toBe(true)
+  const request = here.store.asking("d")
+  expect(await here.store.askedHere("d", request, never)).toBe(true)
   const answer = vi.fn()
-  void other.store.askedHere("d", "talk", 3, never).then(answer)
+  void other.store.askedHere("d", request, never).then(answer)
   await pass(60_000)
   expect(answer).not.toHaveBeenCalled()
   here.die()
   await pass(COMES_BACK_MS + 2000)
   expect(answer).toHaveBeenCalledWith(true)
-  const again = here.store.askedHere("d", "talk", 4, never)
-  expect(await again).toBe(false)
 })
 
 test("after a reload the same tab makes the change, and no other", async () => {
   const [here, other] = [browser.open(), browser.open()]
-  here.store.asking("d", "talk", 3)
+  const request = here.store.asking("d")
   const answers: [string, boolean][] = []
   const ask = (name: string, tab: Tab) =>
     tab.store
-      .askedHere("d", "talk", 3, never)
+      .askedHere("d", request, never)
       .then((mine) => answers.push([name, mine]))
   void ask("other", other)
   await pass(1000)
@@ -158,11 +156,23 @@ test("after a reload the same tab makes the change, and no other", async () => {
   expect(answers).toEqual([["here again", true]])
 })
 
-test("a tab on another device or interview does not think it was asked", async () => {
-  const tab = browser.open()
-  expect(await tab.store.askedHere("d", "talk", 3, never)).toBe(false)
-  tab.store.asking("d", "talk", 3)
-  expect(await tab.store.askedHere("d", "other", 3, never)).toBe(false)
+// 1295f91: a request went by how many turns it made, and after going back
+// another one made as many. So two pages made the change.
+test("a page does not take another request for its own", async () => {
+  const [one, two] = [browser.open(), browser.open()]
+  const first = one.store.asking("d")
+  const second = two.store.asking("d")
+  expect(second).not.toBe(first)
+  one.store.asking("d")
+  expect(await one.store.askedHere("d", first, never)).toBe(false)
+  expect(await one.store.askedHere("d", second, never)).toBe(false)
+  one.store.asking("d", second)
+  expect(await one.store.askedHere("d", second, never)).toBe(true)
+  const reloaded = browser.open(one.session)
+  one.die()
+  const again = reloaded.store.askedHere("d", second, never)
+  await pass(2000)
+  expect(await again).toBe(true)
 })
 
 test("a page that follows does not take another tab's unsaved work", async () => {

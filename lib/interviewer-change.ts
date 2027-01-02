@@ -1,4 +1,4 @@
-import type { Doc } from "@/convex/_generated/dataModel"
+import type { Doc } from "../convex/_generated/dataModel"
 
 import type { Autosave } from "./autosave"
 import type { Decision } from "./scene-store"
@@ -9,34 +9,58 @@ import type { Decision } from "./scene-store"
  * edit by hand (`change` in lib/autosave.ts). Other pages follow the drawing.
  */
 
-type Turn = Doc<"interviews">["turns"][number]
-export type ChangeTurn = Extract<Turn, { text: string; kind: string }>
+type Interview = Doc<"interviews">
+type Turns = Interview["turns"]
+export type ChangeTurn = Extract<Turns[number], { text: string; kind: string }>
 
 /** So long before another page offers to do it, should the first be gone. */
 export const OFFER_MS = 10_000
 
 /**
+ * Which turn of the interviewer it is. Never by its place or its words alone:
+ * after going back to an earlier question, another one can have both.
+ *
+ * Turns stored before they had an id go by both. That is safe: every turn that
+ * is added now has an id, which has no colon, so only that old turn itself can
+ * go by such a name.
+ */
+export function turnId(turns: Turns, at: number): string | undefined {
+  const turn = turns[at]
+  if (turn?.role !== "assistant" || turn.kind === "done") return undefined
+  return turn.id ?? `${at}:${turn.text}`
+}
+
+/** A turn that wants the drawing changed. */
+export type Asked = { turn: ChangeTurn; id: string }
+
+/**
  * The change that came with the latest turn: ops attached to a question, a
- * standalone edit, or a sketch. `key` is how many turns there are.
+ * standalone edit, or a sketch.
  */
 export function changeAsked(
-  interview: Pick<Doc<"interviews">, "status" | "turns"> | null | undefined
-): { turn: ChangeTurn; key: number } | null {
-  const turn = interview?.turns.at(-1)
-  return interview?.status === "awaiting_answer" &&
-    turn?.role === "assistant" &&
+  interview: Pick<Interview, "status" | "turns"> | null | undefined
+): Asked | null {
+  if (interview?.status !== "awaiting_answer") return null
+  const last = interview.turns.length - 1
+  const turn = interview.turns[last]
+  const id = turnId(interview.turns, last)
+  return id !== undefined &&
+    turn.role === "assistant" &&
     (turn.kind === "edit" ||
       turn.kind === "sketch" ||
       (turn.kind === "question" && !!turn.ops?.length))
-    ? { turn, key: interview.turns.length }
+    ? { turn, id }
     : null
 }
 
 /** Which change it is, wherever the decision about it goes. */
-export const changeOf = (
-  interview: string,
-  { turn, key }: { turn: ChangeTurn; key: number }
-): Omit<Decision, "made"> => ({ interview, turn: key - 1, text: turn.text })
+export type ChangeId = Omit<Decision, "made">
+export const changeOf = (interview: string, { id }: Asked): ChangeId => ({
+  interview,
+  turn: id,
+})
+export const isSame = (a: ChangeId, b: ChangeId) =>
+  a.interview === b.interview && a.turn === b.turn
 
 /**
  * Is that the change to talk about now? The one that came with the latest turn,
@@ -44,27 +68,29 @@ export const changeOf = (
  * next answer.
  */
 export function isCurrent(
-  made: { of: Omit<Decision, "made">; kind: string },
-  interview: Pick<Doc<"interviews">, "_id" | "status" | "turns">
+  made: { of: ChangeId; kind: string },
+  interview: Pick<Interview, "_id" | "status" | "turns">
 ): boolean {
-  if (made.of.interview !== interview._id) return false
+  const { _id, turns } = interview
+  if (made.of.interview !== _id) return false
   const asked = changeAsked(interview)
   return asked
-    ? asked.key === made.of.turn + 1
-    : made.kind === "edit" && made.of.turn + 3 === interview.turns.length
+    ? asked.id === made.of.turn
+    : made.kind === "edit" && turnId(turns, turns.length - 3) === made.of.turn
 }
 
-type Asked = { turn: ChangeTurn; key: number }
 type Owner = Pick<Autosave<unknown, unknown>, "decided" | "getState">
 
-/** Nobody has made it or undone it, as far as the server and this page know. */
-export const isUndecided = (
-  owner: Pick<Owner, "decided">,
+/**
+ * Is the change in the drawing? Undefined while nobody has made it or undone
+ * it. What was done on this page comes before what the server has heard of it.
+ */
+export const isMade = (
+  owner: Pick<Owner, "decided"> | undefined,
   interview: string,
   asked: Asked
-): boolean =>
-  asked.turn.applied === undefined &&
-  owner.decided(changeOf(interview, asked)) === undefined
+): boolean | undefined =>
+  owner?.decided(changeOf(interview, asked)) ?? asked.turn.applied
 
 /**
  * Is it still the change that waits to be made, and can it be made on this
@@ -72,15 +98,41 @@ export const isUndecided = (
  */
 export function canMake(
   owner: Owner,
-  latest: Doc<"interviews"> | null | undefined,
-  interview: string,
-  key: number
+  latest: Interview | null | undefined,
+  of: ChangeId
 ): boolean {
   const now = changeAsked(latest)
   return (
-    latest?._id === interview &&
-    now?.key === key &&
-    isUndecided(owner, interview, now) &&
+    !!now &&
+    isSame(changeOf(latest!._id, now), of) &&
+    isMade(owner, of.interview, now) === undefined &&
     owner.getState().ready
   )
+}
+
+/** Where in the interview the answer to that question is, if it still is. */
+export function answerTo(turns: Turns, question: string | null): number | null {
+  const at = turns.findIndex(
+    (turn, i) => turn.role === "user" && turnId(turns, i - 1) === question
+  )
+  return at < 0 ? null : at
+}
+
+const redrawn = new Map<string, Promise<unknown>>()
+/**
+ * What the model drew for this change. It is paid for, so it is asked for once:
+ * should a newer version arrive, the same is drawn in that one. Only a failure
+ * is forgotten, so that it can be tried again.
+ */
+export function drawnOnce<Sketch>(
+  { interview, turn }: ChangeId,
+  ask: () => Promise<Sketch>
+): Promise<Sketch> {
+  const key = `${interview} ${turn}`
+  const known = redrawn.get(key) as Promise<Sketch> | undefined
+  if (known) return known
+  const sketch = ask()
+  redrawn.set(key, sketch)
+  sketch.catch(() => redrawn.delete(key))
+  return sketch
 }

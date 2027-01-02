@@ -20,7 +20,11 @@ const INTERVIEW = `${SCRIPT}
   if (script) {
     await new Promise((r) => setTimeout(r, script.thinks ?? 300))
     const said = input.history.filter((turn) => turn.role === "assistant")
-    return script.turns[said.length] as InterviewTurn
+    const isAgain = input.history.some(
+      (turn) => turn.role === "user" && turn.answer.endsWith("Staff")
+    )
+    const turns = (isAgain && script.again) || script.turns
+    return turns[said.length] as InterviewTurn
   }
 `
 const SKETCH = `${SCRIPT}
@@ -56,7 +60,10 @@ export function installIn(app) {
   )
 }
 
-/** `turns`, `sketch`, and how many milliseconds it `thinks`. */
+/**
+ * `turns`, `sketch`, and how many milliseconds it `thinks`. With `again`, those
+ * are its turns once somebody answers `Staff`.
+ */
 export const keyFor = (script) =>
   KEY + Buffer.from(JSON.stringify(script)).toString("base64url")
 

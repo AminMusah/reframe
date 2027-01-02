@@ -11,15 +11,16 @@ export type BasedOn = (string | null)[]
 /** A change by the interviewer was made in the drawing, or undone again. */
 export type Decision = {
   interview: string
-  /** The turn that asked for it, and what that said: a turn can be replaced. */
-  turn: number
-  text: string
+  /** The `turnId` of the turn that asked for it (lib/interviewer-change.ts). */
+  turn: string
   made: boolean
+  /** The interview went on from it, so it will not be made again. */
+  wentOn?: boolean
 }
 
 /** What is in a drawing that the server does not have yet. */
 export type Work = {
-  /** By a person's hand. Without it, all of it can be made again. */
+  /** By a person's hand. */
   drawn: boolean
   decided: readonly Decision[]
 }
@@ -43,8 +44,8 @@ const ASKED = "reframe:asked:"
 /** Nobody is the page of what was kept before copies had one. */
 const NOBODY = ""
 
-/** An answer was given on this page; the next turn makes it so many. */
-type Asked = { interview: string; turns: number; page: string }
+/** The interviewer was asked for a turn on this page. */
+type Asked = { request: string; page: string }
 
 /**
  * What this browser keeps of a drawing:
@@ -63,7 +64,8 @@ export function createSceneStore(
 ) {
   const key = (id: string, of = page.id) =>
     of === NOBODY ? SCENES + id : `${SCENES}${id}:${of}`
-  const asks = new Map<string, Omit<Asked, "page">>()
+  const asks = new Map<string, string>()
+  let requests = 0
 
   /** The other pages that left unsaved work in this drawing, or still have it. */
   const others = (id: string) => {
@@ -177,28 +179,30 @@ export function createSceneStore(
       onOthers(look, signal)
     },
 
-    asking: (id: string, interview: string, turns: number) => {
-      asks.set(id, { interview, turns })
-      write(ASKED + id, { interview, turns, page: page.id })
+    /**
+     * The next turn is asked for here. Gives the request a name that no other
+     * one has; with one, this page takes that request over.
+     */
+    asking: (id: string, request = `${page.id}-${++requests}`): string => {
+      asks.set(id, request)
+      write(ASKED + id, { request, page: page.id })
+      return request
     },
 
     /**
-     * Was the answer given here that this turn follows, or on a page that is
-     * gone now? Waits for that one to go. At most one page gets true, and
-     * what a reload made of the page that was asked does before any other.
+     * Was this request made here, or on a page that is gone now? Waits for that
+     * one to go. At most one page gets true, and what a reload made of the page
+     * that was asked does before any other.
      */
     askedHere: async (
       id: string,
-      interview: string,
-      turns: number,
+      request: string,
       signal: AbortSignal
     ): Promise<boolean> => {
-      const isIt = (a?: Omit<Asked, "page"> | null) =>
-        a?.interview === interview && a.turns === turns
-      if (isIt(asks.get(id))) return true
+      if (asks.get(id) === request) return true
       while (!signal.aborted) {
         const asked = read<Asked>(ASKED + id)
-        if (!asked || !isIt(asked)) return false
+        if (asked?.request !== request) return false
         if (asked.page !== page.before) {
           await page.untilGone(asked.page, signal)
           if (signal.aborted) break
@@ -207,7 +211,7 @@ export function createSceneStore(
           // What a page left unsaved may have the change, and comes first.
           if (read<Asked>(ASKED + id)?.page !== asked.page || others(id).length)
             return false
-          asks.set(id, { interview, turns })
+          asks.set(id, request)
           write(ASKED + id, { ...asked, page: page.id })
           return true
         })

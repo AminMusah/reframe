@@ -2,7 +2,7 @@ import { deleteFile, requireFree } from "./helpers"
 import { ConvexError, v } from "convex/values"
 
 import { authComponent } from "./auth"
-import { recordDecisions } from "./interviews"
+import { canMakeAgain, recordDecisions } from "./interviews"
 import { decision } from "./schema"
 import type { Doc, Id } from "./_generated/dataModel"
 import {
@@ -180,7 +180,8 @@ export const generateUploadUrl = mutation({
  * it is true for, and only if that is now the drawing's own.
  *
  * Gives the drawing that has the work now, or null when there is no room for
- * another one: then nothing was saved.
+ * another one: then nothing was saved. `dropped` says that nobody has it, since
+ * it can be made again.
  */
 export const saveScene = mutation({
   args: {
@@ -194,7 +195,8 @@ export const saveScene = mutation({
     sceneHash: v.string(),
     /**
      * False when nothing in it is by a person's hand. The page that made the
-     * interviewer's change can make that again, in the newer version.
+     * interviewer's change can make that again, in the newer version, unless the
+     * interview went on from it.
      */
     drawn: v.optional(v.boolean()),
     decided: v.optional(v.array(decision)),
@@ -212,7 +214,7 @@ export const saveScene = mutation({
       decided = [],
       suggestedName,
     }
-  ): Promise<{ id: Id<"projects">; name: string } | null> => {
+  ): Promise<{ id: Id<"projects">; name: string; dropped?: true } | null> => {
     const opened = await ownedProject(ctx, id)
     const title = suggestedName?.trim()
     const nameFor = (p: Doc<"projects">) =>
@@ -234,9 +236,9 @@ export const saveScene = mutation({
       project = mine.find(
         (p) => p.sceneFileId && includes.includes(p.sceneFileId)
       )
-      if (!project && !drawn) {
+      if (!project && !drawn && (await canMakeAgain(ctx, decided))) {
         for (const file of includes) if (file) await deleteFile(ctx, file)
-        return { id, name: opened.name }
+        return { id, name: opened.name, dropped: true }
       }
       if (!project && mine.length >= MAX_WITH_RESCUED) {
         // Not an error, which would undo this and leave a file per attempt.

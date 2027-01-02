@@ -14,8 +14,8 @@ export const PROVIDER_LABEL: Record<Provider, string> = {
  *
  * Before adding one, put it in the list and run
  * `pnpm eval --model <id> --reps 3`: at least 81% of the needed
- * questions asked, and no fixture over its limit of turns. In September 2026
- * Sonnet 5 was the only one that had shown that.
+ * questions asked, and no fixture over its limit of turns. Only Sonnet 5 and
+ * GPT-5.6 Terra have results on record: the table in scripts/eval.ts.
  */
 export const MODELS = [
   {
