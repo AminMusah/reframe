@@ -121,7 +121,12 @@ export function Chrome({
       "local"
     )
     const id = await create({ name: `${projectName} copy` })
-    writeMirror(id, { json, dirty: true, savedAt: Date.now() })
+    writeMirror(id, {
+      json,
+      basedOn: [null],
+      dirty: true,
+      savedAt: Date.now(),
+    })
     openDrawing(id)
   }
 

@@ -47,6 +47,7 @@ To check something that has no journey yet, add one to `journeys` in `scripts/dr
 | To do | Use |
 | --- | --- |
 | Draw a rectangle | `me.draw(x, y)` picks the tool and drags |
+| Know which shape is which, on any device | the `id` in `me.shapes()` |
 | Know where a shape is | `me.edge(i)`. An empty shape is only hit on its edge |
 | Read what is on the canvas | `me.shapes()`. Reading only; never put shapes there from code |
 | Read the save label | `me.saveLabel()` gives `Unsaved`, `Saving…`, `Save failed — retrying`, or nothing |

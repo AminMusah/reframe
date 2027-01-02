@@ -12,6 +12,7 @@ import { api } from "@/convex/_generated/api"
 import type { Id } from "@/convex/_generated/dataModel"
 import { useNavigation } from "@/hooks/use-navigation"
 import type { SaveStatus } from "@/lib/autosave"
+import { openDrawings, type Rescued } from "@/lib/open-drawings"
 import type { SerializedScene } from "@/lib/serializer"
 import { cn } from "@/lib/utils"
 
@@ -56,6 +57,14 @@ function Project({ projectId }: { projectId: Id<"projects"> }) {
     },
     []
   )
+  // Loads the drawing afresh when another device has made it a newer one.
+  const [round, setRound] = React.useState(0)
+  const onOutdated = React.useCallback(() => setRound((n) => n + 1), [])
+  const rescued = React.useSyncExternalStore(
+    openDrawings.subscribe,
+    () => openDrawings.rescuedFrom(projectId),
+    () => null
+  )
   const apiRef = React.useRef<ExcalidrawImperativeAPI | null>(null)
   const onApi = React.useCallback((api: ExcalidrawImperativeAPI | null) => {
     apiRef.current = api
@@ -66,6 +75,7 @@ function Project({ projectId }: { projectId: Id<"projects"> }) {
   return (
     <div className="relative h-dvh">
       <Canvas
+        key={round}
         projectId={projectId}
         project={project}
         panelOpen={!!interview && interview.status !== "done"}
@@ -88,9 +98,45 @@ function Project({ projectId }: { projectId: Id<"projects"> }) {
         onStatus={setStatus}
         onScene={onScene}
         onApi={onApi}
+        onOutdated={onOutdated}
       />
+      {rescued && <RescuedNote from={projectId} rescued={rescued} />}
       <SaveStatusLabel status={status} />
     </div>
+  )
+}
+
+/** One line when the work done here became a drawing of its own. */
+function RescuedNote({ from, rescued }: { from: string; rescued: Rescued }) {
+  const { openDrawing } = useNavigation()
+  const forget = () => openDrawings.forgetRescued(from)
+  return (
+    <p
+      role="status"
+      className="absolute bottom-40 left-1/2 z-10 flex w-max max-w-[calc(100vw-2rem)] -translate-x-1/2 items-center gap-1 rounded-lg bg-background py-1.5 pr-1.5 pl-3 text-sm text-foreground shadow-md sm:bottom-12"
+    >
+      <span>
+        This drawing was changed somewhere else too. Your version is saved as{" "}
+        <button
+          type="button"
+          className="font-medium underline underline-offset-2"
+          onClick={() => {
+            forget()
+            openDrawing(rescued.id)
+          }}
+        >
+          {rescued.name}
+        </button>
+      </span>
+      <Button
+        size="icon-sm"
+        variant="ghost"
+        aria-label="Close"
+        onClick={forget}
+      >
+        ×
+      </Button>
+    </p>
   )
 }
 

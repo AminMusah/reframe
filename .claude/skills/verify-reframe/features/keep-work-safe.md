@@ -32,4 +32,4 @@ Run `node .claude/skills/verify-reframe/scripts/drive.mjs keep-work-safe`.
 - Clicking `Selection` while it is active switches to the lasso, and a click then selects nothing.
 - An empty shape is selected by its edge, and another device may have scrolled. Use `edge()`.
 - Another save means another `sceneFileId`. `sceneHash` does not change for a colour or a small move, by design.
-- A drawing nobody reloads does not follow another device live. Reload before looking.
+- A drawing nobody reloads does not follow another device live. Reload before looking. Drawing on without a reload makes a second drawing; that is [Two devices](./two-devices.md).

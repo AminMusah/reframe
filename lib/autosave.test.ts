@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest"
 
 import { createAutosave, IDLE_MS, MAX_WAIT_MS } from "./autosave"
+import type { BasedOn } from "./scene-store"
 
 type Drawing = { version: number }
-type Copy = { json: string; dirty: boolean; savedAs?: string }
+type Copy = { json: string; dirty: boolean; basedOn: BasedOn }
 
 function setup(
   upload: (json: string) => Promise<void> = async () => {},
@@ -13,23 +14,28 @@ function setup(
   const browser: { copy: Copy | null } = { copy: null }
   const onSettled = vi.fn()
   const autosave = createAutosave<Drawing, { of: number }>({
+    id: "p",
     version: (d) => d.version,
     toJson: (d) => `v${d.version}`,
     toScene: (d) => ({ of: d.version }),
     hash: async (scene) => `hash${scene.of}`,
-    upload: async ({ json }) => {
+    upload: async (json) => {
       uploads.push(json)
       await upload(json)
       return `file${uploads.length}`
     },
+    commit: async ({ id }) => ({ id, name: "Mine" }),
     mirror: {
-      keep: (json) => {
-        if (room) browser.copy = { json, dirty: true }
+      keep: (_, json, basedOn) => {
+        if (room) browser.copy = { json, dirty: true, basedOn }
         return room
       },
-      confirm: (json, savedAs) => {
+      note: (_, json, basedOn) => {
+        if (browser.copy?.json === json) browser.copy.basedOn = basedOn
+      },
+      confirm: (_, json, savedAs) => {
         if (browser.copy?.json === json)
-          browser.copy = { json, dirty: false, savedAs }
+          browser.copy = { json, dirty: false, basedOn: [savedAs] }
       },
       clear: () => (browser.copy = null),
     },
@@ -71,7 +77,11 @@ test("one edit is saved, however often the screen redraws", async () => {
   await vi.advanceTimersByTimeAsync(IDLE_MS)
   expect(uploads).toEqual(["v2"])
   expect(status(autosave)).toBe("saved")
-  expect(browser.copy).toEqual({ json: "v2", dirty: false, savedAs: "file1" })
+  expect(browser.copy).toEqual({
+    json: "v2",
+    dirty: false,
+    basedOn: ["file1"],
+  })
 })
 
 test("a drawing this browser had not uploaded yet is uploaded on load", async () => {

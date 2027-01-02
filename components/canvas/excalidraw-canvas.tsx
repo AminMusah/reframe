@@ -44,6 +44,8 @@ export type CanvasProps = {
   onStatus?: (status: SaveStatus) => void
   onScene?: (scene: SerializedScene | null, sceneHash: string | null) => void
   onApi?: (api: ExcalidrawImperativeAPI | null) => void
+  /** What is on screen is another drawing now; this one has newer work. */
+  onOutdated?: () => void
 }
 
 export default function ExcalidrawCanvas({
@@ -55,9 +57,10 @@ export default function ExcalidrawCanvas({
   onStatus,
   onScene,
   onApi,
+  onOutdated,
 }: CanvasProps) {
   const { resolvedTheme } = useTheme()
-  const { onChange, status, scene, sceneHash, prime, held } =
+  const { onChange, status, scene, sceneHash, savedIn, prime, held } =
     useAutosave(projectId)
   const apiRef = React.useRef<ExcalidrawImperativeAPI | null>(null)
   const [dialog, setDialog] = React.useState<ChromeDialog>(null)
@@ -67,6 +70,14 @@ export default function ExcalidrawCanvas({
     () => onScene?.(scene, sceneHash),
     [onScene, scene, sceneHash]
   )
+
+  // Only once all of it is saved there and no shape or text is half done, so
+  // nobody is interrupted.
+  const [busy, setBusy] = React.useState(false)
+  const outdated = savedIn !== projectId && status === "saved" && !busy
+  React.useEffect(() => {
+    if (outdated) onOutdated?.()
+  }, [onOutdated, outdated])
 
   const current = React.useRef(project)
   const left = React.useRef(false)
@@ -90,8 +101,8 @@ export default function ExcalidrawCanvas({
       )
       if (!loaded) return null
       setUnread(false)
-      const { data, dirty } = loaded
-      prime(data, dirty)
+      const { data, dirty, basedOn } = loaded
+      prime(data, dirty, basedOn)
       // Everything floats: Excalidraw's own sidebar (search, library) too.
       return {
         ...data,
@@ -177,7 +188,11 @@ export default function ExcalidrawCanvas({
       <AccountAvatar onOpenKey={() => setDialog("key")} />
       <Excalidraw
         initialData={initialData}
-        onChange={onChange}
+        onChange={(elements, appState, files) => {
+          const { editingTextElement, newElement, multiElement } = appState
+          setBusy(!!(editingTextElement ?? newElement ?? multiElement))
+          onChange(elements, appState, files)
+        }}
         onExcalidrawAPI={(api) => {
           apiRef.current = api
           setApi(api)

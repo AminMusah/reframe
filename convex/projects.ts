@@ -13,6 +13,10 @@ import {
 export const DEFAULT_NAME = "Untitled"
 /** Storage is on the deployment, not the user, so projects per user are bounded. */
 export const MAX_PROJECTS_PER_USER = 10
+/** Work that would be lost otherwise may go past that, up to here. */
+export const MAX_WITH_RESCUED = 20
+/** What a rescued drawing is called after the one it came from. */
+const rescuedName = (name: string) => `${name} (other version)`
 
 async function requireUserId(ctx: QueryCtx | MutationCtx): Promise<string> {
   const user = await authComponent.getAuthUser(ctx)
@@ -165,26 +169,93 @@ export const generateUploadUrl = mutation({
   },
 })
 
-/** Swap in a freshly uploaded scene file and drop the previous one. */
+/**
+ * Make a freshly uploaded file the drawing's current one. The server decides
+ * which version is current: a save made from another version than the one it
+ * has never replaces that one, and becomes a drawing of its own instead.
+ *
+ * Gives the drawing that has the work now, or null when there is no room for
+ * another one: then nothing was saved.
+ */
 export const saveScene = mutation({
   args: {
     id: v.id("projects"),
     storageId: v.id("_storage"),
+    /**
+     * Every file whose work is in this one; null stands for the empty drawing.
+     * Tabs opened before this existed do not send it and save as they did.
+     */
+    basedOn: v.optional(v.array(v.union(v.id("_storage"), v.null()))),
     sceneHash: v.string(),
     // A title read off the drawing; adopted only while the project is unnamed.
     suggestedName: v.optional(v.string()),
   },
-  handler: async (ctx, { id, storageId, sceneHash, suggestedName }) => {
-    const project = await ownedProject(ctx, id)
-    const name = suggestedName?.trim()
-    await ctx.db.patch(id, {
+  handler: async (
+    ctx,
+    { id, storageId, basedOn, sceneHash, suggestedName }
+  ): Promise<{ id: Id<"projects">; name: string } | null> => {
+    const opened = await ownedProject(ctx, id)
+    const title = suggestedName?.trim()
+    const nameFor = (p: Doc<"projects">) =>
+      title && p.name === DEFAULT_NAME ? title : p.name
+
+    let project: Doc<"projects"> | undefined = opened
+    if (basedOn) {
+      const includes = [...basedOn, storageId]
+      const stale = !includes.includes(opened.sceneFileId ?? null)
+      // More than one: an earlier save may have arrived, or still be under way.
+      const mine =
+        stale || basedOn.length > 1
+          ? await ctx.db
+              .query("projects")
+              .withIndex("by_owner_and_updatedAt", (q) =>
+                q.eq("ownerId", opened.ownerId)
+              )
+              .collect()
+          : []
+      if (stale) {
+        // Overtaken by a later save that has this work, which removed the file.
+        if (!(await ctx.db.system.get("_storage", storageId)))
+          return { id, name: opened.name }
+        // Rescued before, and the browser never heard of it.
+        project = mine.find(
+          (p) => p.sceneFileId && includes.includes(p.sceneFileId)
+        )
+        if (!project && mine.length >= MAX_WITH_RESCUED) {
+          // Not an error, which would undo this and leave a file per attempt.
+          await deleteFile(ctx, storageId)
+          return null
+        }
+      }
+      const used = mine.map((p) => p.sceneFileId)
+      if (basedOn.length > 1)
+        for (const file of basedOn)
+          if (file && file !== storageId && !used.includes(file))
+            await deleteFile(ctx, file)
+      if (!project) {
+        const name = rescuedName(nameFor(opened))
+        const rescued = await ctx.db.insert("projects", {
+          ownerId: opened.ownerId,
+          name,
+          sceneFileId: storageId,
+          sceneHash,
+          // Just below the one it came from, so `/` still opens that.
+          updatedAt: opened.updatedAt - 1,
+        })
+        return { id: rescued, name }
+      }
+    }
+
+    const name = nameFor(project)
+    await ctx.db.patch(project._id, {
       sceneFileId: storageId,
       sceneHash,
       updatedAt: Date.now(),
-      ...(name && project.name === DEFAULT_NAME ? { name } : {}),
+      name,
     })
     if (project.sceneFileId && project.sceneFileId !== storageId) {
       await deleteFile(ctx, project.sceneFileId)
     }
+    return { id: project._id, name }
   },
 })

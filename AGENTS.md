@@ -33,6 +33,7 @@ Each rule here has something that fails when it is broken. Add a rule only toget
 | Rule | Enforced by |
 | --- | --- |
 | What the interviewer can say, drawing edits included, is defined in `lib/llm/turn.ts` and derived everywhere else | ESLint in `convex/`; types |
+| A save never replaces a version it was not made from. The server decides (`saveScene`), and keeps both | `convex/projects.test.ts`; `lib/saving.random.test.ts` plays random edits, failures, reloads and second devices |
 | Unsaved work has one owner, `lib/autosave.ts`; React only subscribes | `lib/autosave.test.ts` |
 | Pages change through `useNavigation()` or `leaveTo()` only | ESLint, `next/navigation` and `location`; `lib/navigation.test.ts` |
 | The scanner reads meaning, not spelling: the same code written another way gives the same map | `packages/codemap/test/spellings.test.ts` |

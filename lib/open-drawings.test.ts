@@ -7,6 +7,7 @@ import { discardDrawing, openDrawings } from "./open-drawings"
 import {
   clearMirror,
   confirmMirror,
+  noteMirror,
   readMirror,
   writeMirror,
 } from "./scene-store"
@@ -40,6 +41,7 @@ const dirty = (json: string) => ({
 
 function open(upload: () => Promise<void>, isGone?: (err: unknown) => boolean) {
   const owner = createAutosave<Drawing, Drawing>({
+    id: "a",
     version: (d) => d.version,
     toJson: (d) => JSON.stringify({ elements: [d] }),
     toScene: (d) => d,
@@ -48,11 +50,13 @@ function open(upload: () => Promise<void>, isGone?: (err: unknown) => boolean) {
       await upload()
       return "file"
     },
+    commit: async ({ id }) => ({ id, name: "Mine" }),
     isGone,
     mirror: {
-      keep: (json) => writeMirror("a", dirty(json)),
-      confirm: (json, savedAs) => confirmMirror("a", json, savedAs),
-      clear: () => clearMirror("a"),
+      keep: (id, json, basedOn) => writeMirror(id, { ...dirty(json), basedOn }),
+      note: noteMirror,
+      confirm: confirmMirror,
+      clear: clearMirror,
     },
   })
   openDrawings.keep("a", owner)
@@ -66,7 +70,7 @@ test("only the copy that the server has is called saved", () => {
   confirmMirror("a", "old", "file")
   expect(readMirror("a")).toMatchObject({ json: "new", dirty: true })
   confirmMirror("a", "new", "file")
-  expect(readMirror("a")).toMatchObject({ dirty: false, savedAs: "file" })
+  expect(readMirror("a")).toMatchObject({ dirty: false, basedOn: ["file"] })
 })
 
 test("a drawing that is opened again has the same owner until it is let go of", () => {
@@ -87,7 +91,7 @@ test("what is written here during an upload, without an edit, is saved too", asy
   owner.persist()
   done()
   await vi.advanceTimersByTimeAsync(0)
-  expect(readMirror("a")).toMatchObject({ dirty: false, savedAs: "file" })
+  expect(readMirror("a")).toMatchObject({ dirty: false, basedOn: ["file"] })
 })
 
 test("what the owner holds is loaded before any other copy", async () => {
@@ -231,12 +235,19 @@ test("loading goes on until it works, and stops when the drawing is left", async
 test("nothing is saved for a drawing that has not loaded", async () => {
   const upload = vi.fn(async () => "file")
   const owner = createAutosave<Drawing, Drawing>({
+    id: "a",
     version: (d) => d.version,
     toJson: (d) => JSON.stringify({ elements: [d] }),
     toScene: (d) => d,
     hash: async () => "hash",
     upload,
-    mirror: { keep: () => true, confirm: () => {}, clear: () => {} },
+    commit: async ({ id }) => ({ id, name: "Mine" }),
+    mirror: {
+      keep: () => true,
+      note: () => {},
+      confirm: () => {},
+      clear: () => {},
+    },
   })
   owner.resume()
   owner.edited({ version: 5 })
@@ -250,7 +261,11 @@ test("nothing is saved for a drawing that has not loaded", async () => {
 
 test("a copy here is used only for the very file the server has", async () => {
   const copy = (color: string) => JSON.stringify({ elements: [{ color }] })
-  writeMirror("a", { ...dirty(copy("black")), dirty: false, savedAs: "first" })
+  writeMirror("a", {
+    ...dirty(copy("black")),
+    dirty: false,
+    basedOn: ["first"],
+  })
   const answer = vi.fn(async () => ({
     ok: true,
     text: async () => copy("red"),
@@ -266,4 +281,15 @@ test("a copy here is used only for the very file the server has", async () => {
   // A copy from before files were compared says nothing about which it is.
   writeMirror("a", { ...dirty(copy("black")), dirty: false })
   expect(await load(undefined)).toEqual([{ color: "red" }])
+})
+
+test("a drawing comes with the files that it is based on", async () => {
+  const answer = async () => ({ ok: true, text: async () => '{"elements":[]}' })
+  expect((await server(answer))?.basedOn).toEqual(["new"])
+  const unsaved = dirty('{"elements":["mine"]}')
+  writeMirror("a", { ...unsaved, basedOn: ["old", "sent"] })
+  expect((await server(answer))?.basedOn).toEqual(["old", "sent"])
+  // Written by a version of the app that did not note it: saved as it was then.
+  writeMirror("a", unsaved)
+  expect((await server(answer))?.basedOn).toEqual(["new"])
 })

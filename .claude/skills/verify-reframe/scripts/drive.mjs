@@ -26,6 +26,20 @@ const savedAgain = (id, before) =>
     20_000
   )
 
+/** Every drawing of whoever has this one. */
+const drawingsWith = (id) => {
+  const all = rows("projects")
+  const { ownerId } = all.find((p) => p._id === id)
+  return all.filter((p) => p.ownerId === ownerId)
+}
+const rescuedFrom = (id, known) =>
+  poll(
+    () => drawingsWith(id).find((p) => !known.includes(p._id)),
+    Boolean,
+    20_000
+  )
+const ids = async (device) => (await device.shapes()).map((s) => s.id)
+
 const UPLOAD = /\/api\/storage\/upload/
 const FILE = /\/api\/storage\/(?!upload)[^/]+$/
 const MESSAGE = "This drawing can’t be loaded right now"
@@ -78,6 +92,207 @@ const journeys = {
       "another device of the same person shows both",
       (await other.shapes()).length === 2,
       other.page
+    )
+    await other.close()
+
+    // Left at a different moment of a slow save each time.
+    await me.context.route(UPLOAD, async (r) => {
+      await new Promise((done) => setTimeout(done, 700))
+      await r.continue()
+    })
+    for (const ms of [1400, 1900, 2250, 2400, 2700]) {
+      await me.draw(420, 450)
+      await me.page.waitForTimeout(ms)
+      await me.page.reload()
+      await me.ready()
+    }
+    await poll(me.saveLabel, (l) => l === "")
+    await me.page.waitForTimeout(4000)
+    const last = await me.elsewhere()
+    const end = { shapes: (await last.shapes()).length, drawings: 0 }
+    end.drawings = drawingsWith(id).length
+    await proof.see(
+      "reloading during a save loses nothing and makes no second drawing",
+      end.shapes === 7 && end.drawings === 1,
+      last.page,
+      end
+    )
+    await last.close()
+  },
+
+  async "two-devices"({ proof, me }) {
+    const { page } = me
+    const note = (device) =>
+      device.page.getByText("This drawing was changed somewhere else too")
+    const id = me.drawing()
+    await me.draw(380)
+    const first = await savedAgain(id)
+    const other = await me.elsewhere()
+    await other.draw(560)
+    const second = await savedAgain(id, first)
+    const theirs = await ids(other)
+
+    await me.draw(740)
+    const mine = await ids(me)
+    const rescued = await rescuedFrom(id, [id])
+    await proof.see(
+      "drawing on, on a device that has not seen that, makes a second drawing",
+      rescued && saved(id).sceneFileId === second,
+      undefined,
+      rescued
+    )
+    await poll(
+      () => ids(me),
+      (now) => `${now}` === `${theirs}`
+    )
+    await proof.see(
+      "this device shows the newer drawing, and says where its own work went",
+      `${await ids(me)}` === `${theirs}` &&
+        (await note(me).isVisible()) &&
+        me.drawing() === id,
+      page
+    )
+    await page.getByRole("button", { name: rescued?.name, exact: true }).click()
+    await page.waitForURL((u) => u.href.includes(rescued._id))
+    await me.ready()
+    await poll(
+      () => ids(me),
+      (now) => now.length === 2
+    )
+    await proof.see(
+      "the link opens it, with what was drawn here",
+      `${await ids(me)}` === `${mine}` && !(await note(me).isVisible()),
+      page
+    )
+    const all = new Set([...theirs, ...(await ids(me))])
+    await proof.see(
+      "all three shapes are there",
+      all.size === 3,
+      undefined,
+      all.size
+    )
+    await me.draw(740, 450)
+    await savedAgain(rescued._id, rescued.sceneFileId)
+    await proof.see(
+      "drawing on in it saves it there",
+      saved(rescued._id).sceneFileId !== rescued.sceneFileId &&
+        drawingsWith(id).length === 2,
+      page
+    )
+
+    // Unsaved work that is found again after the drawing went on elsewhere.
+    await page.goto(other.page.url())
+    await me.ready()
+    await me.context.route(UPLOAD, (r) => r.abort())
+    await me.draw(380, 450)
+    const unsaved = await ids(me)
+    await page.goto("about:blank")
+    await me.context.unroute(UPLOAD)
+    await other.draw(560, 450)
+    await savedAgain(id, second)
+    const newer = await ids(other)
+    const known = drawingsWith(id).map((p) => p._id)
+    await page.goto(other.page.url())
+    await me.ready()
+    const found = await rescuedFrom(id, known)
+    await poll(
+      () => ids(me),
+      (now) => `${now}` === `${newer}`
+    )
+    await proof.see(
+      "older unsaved work is kept apart when its drawing is opened again",
+      found &&
+        `${await ids(me)}` === `${newer}` &&
+        (await note(me).isVisible()),
+      page
+    )
+    await page.getByRole("button", { name: found?.name, exact: true }).click()
+    await page.waitForURL((u) => u.href.includes(found._id))
+    await me.ready()
+    await poll(
+      () => ids(me),
+      (now) => now.length === unsaved.length
+    )
+    await proof.see(
+      "and has every shape",
+      `${await ids(me)}` === `${unsaved}`,
+      page
+    )
+
+    // Both saves are let go at the same moment.
+    await page.goto(other.page.url())
+    await me.ready()
+    let go
+    const gate = new Promise((r) => (go = r))
+    let waiting = 0
+    for (const device of [me, other])
+      await device.context.route(UPLOAD, async (r) => {
+        waiting++
+        await gate
+        await r.continue()
+      })
+    await Promise.all([me.draw(380, 580), other.draw(560, 580)])
+    const before = drawingsWith(id).map((p) => p._id)
+    const drawn = new Set([...(await ids(me)), ...(await ids(other))])
+    await poll(
+      () => waiting,
+      (n) => n === 2
+    )
+    go()
+    const loser = await rescuedFrom(id, before)
+    for (const device of [me, other]) await device.context.unroute(UPLOAD)
+    const a = await me.elsewhere()
+    const kept = new Set(await ids(a))
+    await a.page.goto(a.page.url().replace(id, loser._id))
+    await a.ready()
+    for (const shape of await ids(a)) kept.add(shape)
+    await proof.see(
+      "two saves at the same moment are both kept",
+      [...drawn].every((shape) => kept.has(shape)) &&
+        drawingsWith(id).length === before.length + 1,
+      a.page,
+      { drawn: drawn.size, kept: kept.size }
+    )
+    await a.close()
+
+    // The same with as many drawings as one may make.
+    while (drawingsWith(id).length < 10) {
+      const at = me.drawing()
+      await me.openList()
+      await page.getByRole("button", { name: "New drawing" }).click()
+      await page.waitForURL((u) => !u.href.includes(at))
+      await me.ready()
+    }
+    await page.goto(other.page.url())
+    await me.ready()
+    await other.page.reload()
+    await other.ready()
+    const was = saved(id).sceneFileId
+    await other.draw(900)
+    await savedAgain(id, was)
+    const ten = drawingsWith(id).map((p) => p._id)
+    await me.draw(900, 450)
+    const eleventh = await rescuedFrom(id, ten)
+    await note(me).waitFor()
+    await me.openList()
+    await page.getByRole("button", { name: "New drawing" }).click()
+    const refused = page.getByText(
+      "You can have up to 10 drawings. Delete one first.",
+      { exact: true }
+    )
+    await refused.waitFor()
+    await proof.see(
+      "with 10 drawings the work is still kept, and a new one still refused",
+      ten.length === 10 && eleventh && drawingsWith(id).length === 11,
+      page
+    )
+    const files = new Set(rows("_storage").map((f) => f._id))
+    const used = drawingsWith(id).flatMap((p) => p.sceneFileId ?? [])
+    await proof.see(
+      "every drawing has a file of its own",
+      used.every((f) => files.has(f)) && new Set(used).size === used.length,
+      undefined,
+      { files: files.size, used: used.length }
     )
     await other.close()
   },

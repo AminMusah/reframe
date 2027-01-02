@@ -1,3 +1,5 @@
+import type { BasedOn } from "./scene-store"
+
 /**
  * The one owner of a drawing's unsaved work: what is newest, what has been
  * saved, every timer, the copy in this browser and the upload. React only
@@ -16,33 +18,50 @@ export type AutosaveState<Scene> = {
   scene: Scene | null
   /** Hash of the newest drawing, compared with the interview's pinned hash. */
   sceneHash: string | null
+  /**
+   * The drawing this work is saved in. Another one than it was opened from once
+   * that had changed elsewhere, and the server gave this work its own.
+   */
+  savedIn: string
 }
 
 export type AutosaveDeps<Snapshot, Scene> = {
+  /** The drawing that is opened. */
+  id: string
   /** Changes with every edit, and only then. */
   version: (snapshot: Snapshot) => number
   toJson: (snapshot: Snapshot) => string
   toScene: (snapshot: Snapshot) => Scene
   hash: (scene: Scene) => Promise<string>
-  /** Gives the id that the server has it under. */
-  upload: (
-    saved: { json: string; sceneHash: string },
+  /** Stores a file that no drawing has yet, and gives its id. */
+  upload: (json: string) => Promise<string>
+  /**
+   * Asks the server to make that file the drawing's current one. Gives the
+   * drawing that has it now, or null when there is no room for another one.
+   */
+  commit: (
+    save: { id: string; file: string; basedOn: BasedOn; sceneHash: string },
     snapshot: Snapshot
-  ) => Promise<string>
+  ) => Promise<{ id: string; name: string } | null>
   mirror: {
     /**
      * Keep a copy in this browser that the server does not have yet. False
      * when it could not: storage may be full or switched off.
      */
-    keep: (json: string) => boolean
+    keep: (id: string, json: string, basedOn: BasedOn) => boolean
+    /** This copy may have arrived as one of these files. */
+    note: (id: string, json: string, basedOn: BasedOn) => void
     /** The server has exactly this copy; a newer one stays unsaved. */
-    confirm: (json: string, savedAs: string) => void
-    clear: () => void
+    confirm: (id: string, json: string, savedAs: string) => void
+    /** With `json`, only if that is the copy that is there. */
+    clear: (id: string, json?: string) => void
   }
   /** The server has no such drawing (any more), so trying again is no use. */
   isGone?: (err: unknown) => boolean
+  /** This work has a drawing of its own now; the one it was in has newer work. */
+  onRescued?: (from: string, to: { id: string; name: string }) => void
   /** Nothing is left to do for a drawing that is no longer open. */
-  onSettled?: () => void
+  onSettled?: (id: string) => void
 }
 
 export type Autosave<Snapshot, Scene> = ReturnType<
@@ -56,6 +75,7 @@ export function createAutosave<Snapshot, Scene>(
     status: "idle",
     scene: null,
     sceneHash: null,
+    savedIn: deps.id,
   }
   const listeners = new Set<() => void>()
   let latest: Snapshot | null = null
@@ -67,6 +87,8 @@ export function createAutosave<Snapshot, Scene>(
   let discarded = false
   /** The copy in this browser, when it could be written. */
   let kept: string | null = null
+  /** The files whose work is in `latest`. */
+  let basedOn: BasedOn = [null]
 
   const set = (change: Partial<AutosaveState<Scene>>) => {
     state = { ...state, ...change }
@@ -76,7 +98,7 @@ export function createAutosave<Snapshot, Scene>(
     latest !== null && state.status !== "idle" && state.status !== "saved"
 
   const keep = (json: string) => {
-    kept = deps.mirror.keep(json) ? json : null
+    kept = deps.mirror.keep(state.savedIn, json, basedOn) ? json : null
   }
 
   const stopTimers = () => {
@@ -117,14 +139,35 @@ export function createAutosave<Snapshot, Scene>(
       const json = deps.toJson(snapshot)
       keep(json)
       const sceneHash = await describe(snapshot)
-      const savedAs = await deps.upload({ json, sceneHash }, snapshot)
+      const savedAs = await deps.upload(json)
+      // From here on it may arrive without this page hearing of it. What is
+      // here then has to know that file as its own.
+      const before = basedOn
+      basedOn = [...before, savedAs]
+      if (kept !== null) deps.mirror.note(state.savedIn, kept, basedOn)
+      const saved = await deps.commit(
+        { id: state.savedIn, file: savedAs, basedOn: before, sceneHash },
+        snapshot
+      )
+      if (!saved) {
+        basedOn = before
+        throw new Error("no room for another drawing")
+      }
+      basedOn = [savedAs]
       uploading = false
       const newest = latest === null || deps.version(latest) === version
+      if (saved.id !== state.savedIn && !discarded) {
+        const from = state.savedIn
+        deps.mirror.clear(from, kept ?? undefined)
+        set({ savedIn: saved.id })
+        if (!newest) keep(deps.toJson(latest!))
+        deps.onRescued?.(from, saved)
+      }
       // Without an edit since, what was written here meanwhile is the same work.
       if (!discarded) {
         // Nothing newer fitted here, so what is left is older than the server's.
-        if (kept === null) deps.mirror.clear()
-        else deps.mirror.confirm(newest ? kept : json, savedAs)
+        if (kept === null) deps.mirror.clear(state.savedIn)
+        else deps.mirror.confirm(state.savedIn, newest ? kept : json, savedAs)
       }
       if (newest) {
         stopTimers()
@@ -141,14 +184,14 @@ export function createAutosave<Snapshot, Scene>(
       // Expected now and then (network blip, backend hiccup). Try again: now,
       // or when it is next opened if this browser has a copy until then.
       if (deps.isGone?.(err)) {
-        if (!open) return deps.onSettled?.()
+        if (!open) return deps.onSettled?.(state.savedIn)
       } else if ((open || kept === null) && !discarded) {
         console.warn("autosave failed, retrying", err)
         saveIn(MAX_WAIT_MS)
       }
     }
     // Work that is nowhere but here is not let go of.
-    if (!open && (!unsaved() || kept !== null)) deps.onSettled?.()
+    if (!open && (!unsaved() || kept !== null)) deps.onSettled?.(state.savedIn)
   }
 
   /** Write unsaved work to this browser now; for when there is no time to upload. */
@@ -173,9 +216,12 @@ export function createAutosave<Snapshot, Scene>(
     /**
      * The drawing as it was loaded, so the first real edit is not mistaken for
      * the canvas mounting. Work the server does not have yet is uploaded.
+     * Without `from` it is what `held` gave, and a save under way may have
+     * changed since what that is based on.
      */
-    prime: (snapshot: Snapshot, dirty: boolean) => {
+    prime: (snapshot: Snapshot, dirty: boolean, from?: BasedOn) => {
       latest = snapshot
+      if (from) basedOn = from
       seenVersion = deps.version(snapshot)
       void describe(snapshot)
       if (dirty) schedule()
@@ -206,14 +252,14 @@ export function createAutosave<Snapshot, Scene>(
       stopTimers()
       if (uploading) persist()
       else if (unsaved()) void save()
-      else deps.onSettled?.()
+      else deps.onSettled?.(state.savedIn)
     },
 
     /** The drawing was deleted: nothing may bring it back. */
     discard: () => {
       discarded = true
       stopTimers()
-      deps.mirror.clear()
+      deps.mirror.clear(state.savedIn)
     },
   }
 }

@@ -24,6 +24,7 @@ What a person can do in Reframe, and how to prove that it works. Read this first
 ## Features
 
 - [Draw and save](./save-drawing.md): drawing, saving by itself, reload, another device.
+- [Two devices](./two-devices.md): one drawing changed in two places, both kept.
 - [Drawings](./drawings.md): rename, new, switch, delete.
 - [Keep work safe](./keep-work-safe.md): failed saves, drawings that do not load, changes from another device.
 - [Interview](./interview.md): the example, the key, starting. Answers need a paid key.

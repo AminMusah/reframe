@@ -1,4 +1,12 @@
 /**
+ * The files on the server whose work is in a drawing; null is the empty one it
+ * starts as. Every save makes a new file, so another id is another version, also
+ * when only a colour differs. More than one while it is not known whether a
+ * save arrived.
+ */
+export type BasedOn = (string | null)[]
+
+/**
  * localStorage mirror of a project's scene. Written on every autosave tick so a
  * reload is instant and a failed upload loses nothing; `dirty` stays true until
  * Convex has confirmed the upload.
@@ -6,10 +14,11 @@
 export type SceneMirror = {
   json: string
   /**
-   * The file on the server that this is a copy of. Every save makes a new file,
-   * so another id is another drawing, also when only a colour differs.
+   * Written together with the drawing, never apart from it: another drawing's
+   * note would let a save replace work it does not have. Records from before
+   * this existed have none.
    */
-  savedAs?: string
+  basedOn?: BasedOn
   dirty: boolean
   savedAt: number
 }
@@ -35,6 +44,16 @@ export function writeMirror(projectId: string, mirror: SceneMirror): boolean {
   }
 }
 
+/** Work of `json` may be on the server as one of these files from now on. */
+export function noteMirror(
+  projectId: string,
+  json: string,
+  basedOn: BasedOn
+): void {
+  const mirror = readMirror(projectId)
+  if (mirror?.json === json) writeMirror(projectId, { ...mirror, basedOn })
+}
+
 /** The server has `json`. Anything written here since then is newer and stays dirty. */
 export function confirmMirror(
   projectId: string,
@@ -44,12 +63,14 @@ export function confirmMirror(
   const mirror = readMirror(projectId)
   if (mirror?.json !== json) return
   // A copy that cannot be marked as saved would pass for newer work later.
-  if (!writeMirror(projectId, { ...mirror, savedAs, dirty: false }))
+  if (!writeMirror(projectId, { ...mirror, basedOn: [savedAs], dirty: false }))
     clearMirror(projectId)
 }
 
-export function clearMirror(projectId: string): void {
+/** With `json`: only if that is what is there, and not another tab's work. */
+export function clearMirror(projectId: string, json?: string): void {
   try {
+    if (json !== undefined && readMirror(projectId)?.json !== json) return
     localStorage.removeItem(key(projectId))
   } catch {
     // Storage may be unavailable; nothing to clear then.

@@ -73,6 +73,7 @@ export class Device {
   shapes = () =>
     this.page.evaluate(() =>
       (window.__reframe?.api.getSceneElements() ?? []).map((e) => ({
+        id: e.id,
         type: e.type,
         stroke: e.strokeColor,
       }))

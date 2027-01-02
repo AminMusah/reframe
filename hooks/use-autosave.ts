@@ -12,7 +12,13 @@ import type { Id } from "@/convex/_generated/dataModel"
 import { createAutosave, type Autosave } from "@/lib/autosave"
 import { openDrawings } from "@/lib/open-drawings"
 import { sceneTitle } from "@/lib/scene-title"
-import { clearMirror, confirmMirror, writeMirror } from "@/lib/scene-store"
+import {
+  clearMirror,
+  confirmMirror,
+  noteMirror,
+  writeMirror,
+  type BasedOn,
+} from "@/lib/scene-store"
 import {
   hashScene,
   serializeScene,
@@ -33,46 +39,50 @@ export function useAutosave(projectId: Id<"projects">) {
   const [autosave] = React.useState(() =>
     openDrawings.get<Autosave<Snapshot, SerializedScene>>(projectId, () =>
       createAutosave<Snapshot, SerializedScene>({
+        id: projectId,
         version: (s) => getSceneVersion(s.elements),
         toJson: (s) =>
           serializeAsJSON(s.elements, s.appState, s.files, "local"),
         toScene: (s) => serializeScene(s.elements),
         hash: (scene) => hashScene(scene.text),
-        upload: async ({ json, sceneHash }, { elements }) => {
+        upload: async (json) => {
           const res = await fetch(await generateUploadUrl(), {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: json,
           })
           if (!res.ok) throw new Error(`upload failed: ${res.status}`)
-          const { storageId } = (await res.json()) as {
-            storageId: Id<"_storage">
-          }
-          await saveScene({
-            id: projectId,
-            storageId,
-            sceneHash,
-            suggestedName: sceneTitle(elements) ?? undefined,
-          })
+          const { storageId } = (await res.json()) as { storageId: string }
           return storageId
         },
+        commit: ({ id, file, basedOn, sceneHash }, { elements }) =>
+          saveScene({
+            id: id as Id<"projects">,
+            storageId: file as Id<"_storage">,
+            basedOn: basedOn as (Id<"_storage"> | null)[],
+            sceneHash,
+            suggestedName: sceneTitle(elements) ?? undefined,
+          }),
         mirror: {
-          keep: (json) =>
-            writeMirror(projectId, {
+          keep: (id, json, basedOn) =>
+            writeMirror(id, {
               json,
+              basedOn,
               dirty: true,
               savedAt: Date.now(),
             }),
-          confirm: (json, savedAs) => confirmMirror(projectId, json, savedAs),
-          clear: () => clearMirror(projectId),
+          note: noteMirror,
+          confirm: confirmMirror,
+          clear: clearMirror,
         },
         isGone: (err) =>
           err instanceof ConvexError && err.data?.code === "not_found",
-        onSettled: () => openDrawings.release(projectId),
+        onRescued: openDrawings.rescued,
+        onSettled: openDrawings.release,
       })
     )
   )
-  const { status, scene, sceneHash } = React.useSyncExternalStore(
+  const { status, scene, sceneHash, savedIn } = React.useSyncExternalStore(
     autosave.subscribe,
     autosave.getState
   )
@@ -99,7 +109,8 @@ export function useAutosave(projectId: Id<"projects">) {
         appState?: Partial<AppState> | null
         files?: BinaryFiles | null
       } | null,
-      dirty: boolean
+      dirty: boolean,
+      basedOn?: BasedOn
     ) =>
       autosave.prime(
         {
@@ -107,7 +118,8 @@ export function useAutosave(projectId: Id<"projects">) {
           appState: data?.appState ?? {},
           files: data?.files ?? {},
         },
-        dirty
+        dirty,
+        basedOn
       ),
     [autosave]
   )
@@ -122,5 +134,13 @@ export function useAutosave(projectId: Id<"projects">) {
     [autosave]
   )
 
-  return { onChange, status, scene, sceneHash, prime, held: autosave.held }
+  return {
+    onChange,
+    status,
+    scene,
+    sceneHash,
+    savedIn,
+    prime,
+    held: autosave.held,
+  }
 }
