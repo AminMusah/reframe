@@ -1,7 +1,7 @@
 import type { ExcalidrawElement } from "@excalidraw/excalidraw/element/types"
 import type { convertToExcalidrawElements } from "@excalidraw/excalidraw"
 
-import type { EditOp } from "@/lib/llm/interview"
+import type { EditOp } from "@/lib/llm/turn"
 import type { Box } from "@/lib/serializer"
 
 import { audit, layoutScene } from "./layout"

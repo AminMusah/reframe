@@ -21,3 +21,28 @@ Convex agent skills for common tasks can be installed by running
 `npx convex ai-files install`.
 
 <!-- convex-ai-end -->
+
+# Checks
+
+`pnpm check` is what GitHub runs: types, lint with no warnings, tests, and the scanner's scored run over public projects. Run it before you push.
+
+To see a change work in the real app, use the `verify-reframe` skill (`.claude/skills/verify-reframe/SKILL.md`): it runs a private copy with its own database. Do it before you say that something on screen works.
+
+Each rule here has something that fails when it is broken. Add a rule only together with its check.
+
+| Rule | Enforced by |
+| --- | --- |
+| What the interviewer can say, drawing edits included, is defined in `lib/llm/turn.ts` and derived everywhere else | ESLint in `convex/`; types |
+| Unsaved work has one owner, `lib/autosave.ts`; React only subscribes | `lib/autosave.test.ts` |
+| Pages change through `useNavigation()` or `leaveTo()` only | ESLint, `next/navigation` and `location`; `lib/navigation.test.ts` |
+| The scanner reads meaning, not spelling: the same code written another way gives the same map | `packages/codemap/test/spellings.test.ts` |
+| A table the scanner finds today is still found tomorrow, and none are invented | `pnpm corpus`, against `packages/codemap/corpus/scores.json` |
+| In the sample projects, one whose tables are missed has at least one gap that says so | `silent` in `pnpm corpus` must be empty; `packages/codemap/src/gaps.ts` is where a miss is reported |
+| "Not used" is not said while a file or an import went unread, or while some text names the file it is in | `packages/codemap/test/scan.test.ts`, "what the map does not know" |
+| Only `packages/codemap/src/syntax/` knows how a language is written; everything else sees Values | ESLint, `typescript` import |
+| A library file decides by Values and `link.origin()`, never by source text, and never turns "could not read" into an empty list | ESLint, `packages/codemap/src/libraries/` |
+| Names are followed in `link.ts` and nowhere else | Review. `packages/codemap/test/libraries.test.ts` fails for a library that follows names its own way and misses an import style |
+| A library reads its tables however it is imported, and without it the map says what is missing | `packages/codemap/test/libraries.test.ts`; every library needs an example there |
+| A shop written in any language, in any layout, gives the same map | `packages/codemap/test/languages.test.ts`; every language and library needs an example (`examples.test.ts`) |
+| What a review found once stays fixed | `packages/codemap/test/review.test.ts` and `circles.test.ts`; add the case there before fixing it |
+| Known answers (`corpus/projects.ts`, `test/history.expected.ts`) come from the projects, never from scanner output | Review: a change to either needs its source in the PR |

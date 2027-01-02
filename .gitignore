@@ -38,3 +38,6 @@ next-env.d.ts
 
 # interview eval runs
 .eval/
+
+# proof from .claude/skills/verify-reframe
+/.verify/

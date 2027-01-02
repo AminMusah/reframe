@@ -1,0 +1,248 @@
+{
+  "mongoose-commonjs": {
+    "found": {
+      "Token (documents)": 5,
+      "User (documents)": 5
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "prisma-next": {
+    "found": {
+      "accounts": 14,
+      "sessions": 4,
+      "users": 11,
+      "verification_tokens": 3,
+      "posts": 7
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "drizzle-next": {
+    "found": {
+      "User": 9,
+      "Chat": 5,
+      "Message_v2|message": 6,
+      "Vote_v2|vote": 3,
+      "Document": 6,
+      "Suggestion": 9,
+      "Stream": 3
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "typeorm-nest": {
+    "found": {
+      "article": 10,
+      "comment": 3,
+      "follows": 3,
+      "tag": 2,
+      "user": 6
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "sequelize": {
+    "found": {
+      "instrument": 3,
+      "orchestra": 2,
+      "user": 2
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "django": {
+    "found": {
+      "Article|articles_article": 7,
+      "Comment|articles_comment": 5,
+      "Tag|articles_tag": 4,
+      "User|authentication_user": 9,
+      "Profile|profiles_profile": 5
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "fastapi-sqlmodel": {
+    "found": {
+      "User": 7,
+      "Item": 5
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "go-gorm": {
+    "found": {
+      "ArticleModel": 9,
+      "TagModel": 5,
+      "FavoriteModel": 6,
+      "ArticleUserModel": 5,
+      "CommentModel": 7,
+      "UserModel": 6,
+      "FollowModel": 6
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "rails": {
+    "found": {
+      "articles": 9,
+      "comments": 6,
+      "favorites": 5,
+      "follows": 8,
+      "taggings": 8,
+      "tags": 3,
+      "users": 16
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "laravel": {
+    "found": {
+      "users": 9,
+      "articles": 8,
+      "comments": 6,
+      "tags": 4,
+      "article_tag": 2,
+      "favorites": 4,
+      "follows": 4
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "spring-jpa": {
+    "found": {
+      "owners": 6,
+      "pets": 4,
+      "types|PetType": 2,
+      "visits": 3,
+      "specialties": 2,
+      "vets": 3
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "dotnet-ef": {
+    "found": {
+      "Articles": 7,
+      "Comments": 6,
+      "Persons": 7,
+      "Tags": 1,
+      "ArticleTags": 2,
+      "ArticleFavorites": 2,
+      "FollowedPeople": 2
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "rust-sqlx": {
+    "found": {
+      "user": 8,
+      "follow": 4,
+      "article": 9,
+      "article_favorite": 4,
+      "article_comment": 6
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "django-auth": {
+    "found": {
+      "CustomUser|accounts_customuser": 10
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "dotnet-clean": {
+    "found": {
+      "TodoLists": 7,
+      "TodoItems": 10
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "flask-sqlalchemy": {
+    "found": {
+      "favoritor_assoc": 2,
+      "tag_assoc": 2,
+      "Tags": 2,
+      "Comment": 6,
+      "Article": 8,
+      "followers_assoc": 2,
+      "UserProfile": 2,
+      "User": 8
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "prisma-express": {
+    "found": {
+      "Article": 8,
+      "Comment": 6,
+      "Tag": 2,
+      "User": 7
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "spring-mybatis": {
+    "found": {
+      "users": 6,
+      "articles": 8,
+      "article_favorites": 2,
+      "follows": 2,
+      "tags": 2,
+      "article_tags": 2,
+      "comments": 6
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "nest-two-stores": {
+    "found": {
+      "role": 2,
+      "status": 2,
+      "file": 2,
+      "user": 13,
+      "session": 6,
+      "FileSchemaClass|files (documents)": 1,
+      "SessionSchemaClass|sessions (documents)": 5,
+      "UserSchemaClass|users (documents)": 12
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  },
+  "spring-rest": {
+    "found": {
+      "owners": 6,
+      "pets": 5,
+      "types|PetType": 2,
+      "visits": 4,
+      "specialties": 2,
+      "vets": 3,
+      "users": 3,
+      "roles": 3
+    },
+    "missed": [],
+    "silent": [],
+    "invented": []
+  }
+}

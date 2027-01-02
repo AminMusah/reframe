@@ -36,6 +36,7 @@ When the interviewer edits the drawing, a tidy pass makes room (and lays the who
 | `pnpm test` | Unit tests: the serializer over `fixtures/*.excalidraw`, the tidy and layout passes |
 | `pnpm dump-graph fixtures/x.excalidraw` | Print what the model sees for a drawing |
 | `pnpm eval [fixture] [--brief]` | Interview evals: simulated author + judge (needs `ANTHROPIC_API_KEY` in env or `.env.local`) |
+| `pnpm map <folder>` | Live map of a codebase: scans the folder, opens it in Reframe and follows changes until you press Ctrl+C. Reads only; starts Reframe if it isn't running |
 | `pnpm build` | Static export to `out/` |
 | `npx convex run stats:summary --prod` | Product numbers: owners, drawings, interviews by status/model/language, prompts. Page views are in Vercel → Analytics. |
 

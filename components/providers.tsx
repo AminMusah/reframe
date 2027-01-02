@@ -9,6 +9,7 @@ import * as React from "react"
 
 import { api } from "@/convex/_generated/api"
 import { authClient } from "@/lib/auth-client"
+import { claimDrawings } from "@/lib/claim"
 import { armLeaveGuard } from "@/lib/leave"
 import { PENDING_LINK_KEY } from "@/lib/pending-link"
 
@@ -30,6 +31,14 @@ export function Providers({ children }: { children: React.ReactNode }) {
   )
 }
 
+function pendingToken(): string | null {
+  try {
+    return localStorage.getItem(PENDING_LINK_KEY)
+  } catch {
+    return null
+  }
+}
+
 /**
  * Every visitor gets an anonymous account on first load so every row has an
  * owner. Children render only once Convex has an authenticated identity.
@@ -41,13 +50,7 @@ function AnonymousSignIn({ children }: { children: React.ReactNode }) {
   const completeLink = useMutation(api.users.completeLink)
   // Back from an OAuth redirect with a prepareLink token: claim the anonymous
   // user's work before anything renders, so the drawing in the URL is ours.
-  const [linking, setLinking] = React.useState(() => {
-    try {
-      return !!localStorage.getItem(PENDING_LINK_KEY)
-    } catch {
-      return false
-    }
-  })
+  const [linking, setLinking] = React.useState(() => !!pendingToken())
   // Read once: the provider strips `ott` from the URL as it verifies it.
   const [hadOtt] = React.useState(
     () =>
@@ -65,30 +68,14 @@ function AnonymousSignIn({ children }: { children: React.ReactNode }) {
       setLinking(false)
     }
     if (user.isAnonymous) return clear() // the sign-in never completed
-    let token: string | null = null
-    try {
-      token = localStorage.getItem(PENDING_LINK_KEY)
-    } catch {}
+    const token = pendingToken()
     if (!token) return clear()
     let cancelled = false
-    void (async () => {
-      // The Convex connection re-authenticates as the new user a moment
-      // after the session changes; until then the server refuses the claim.
-      for (let attempt = 0; attempt < 15 && !cancelled; attempt++) {
-        try {
-          await completeLink({ token })
-          break
-        } catch (err) {
-          const code = (err as { data?: { code?: string } }).data?.code
-          if (code !== "anonymous") {
-            console.warn("could not claim earlier drawings", err)
-            break
-          }
-          await new Promise((r) => setTimeout(r, 1000))
-        }
-      }
+    void claimDrawings(() => completeLink({ token }), {
+      cancelled: () => cancelled,
+    }).then(() => {
       if (!cancelled) clear()
-    })()
+    })
     return () => {
       cancelled = true
     }

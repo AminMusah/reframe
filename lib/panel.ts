@@ -17,3 +17,17 @@ export function consumeGenerate(): boolean {
   requestedAt = 0
   return fresh
 }
+
+type Interview = { status: string } | null | undefined
+
+/** No interview is under way. */
+export const isIdle = (interview: Interview) =>
+  !interview || interview.status === "done"
+
+/**
+ * Show the start screen: no interview yet, or a finished one whose canvas was
+ * cleared (it comes back with the drawing, and "Interview again" would carry
+ * its answers forward anyway).
+ */
+export const startsFresh = (interview: Interview, nodeCount: number) =>
+  !interview || (isIdle(interview) && nodeCount === 0)

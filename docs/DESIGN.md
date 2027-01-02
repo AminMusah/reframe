@@ -4,7 +4,7 @@ _Agreed 2026-09-12. Reframe turns a freeform diagram into a coding-agent prompt 
 
 ## Product loop
 
-1. User draws in Excalidraw. That is the only input — no intent field, no diagram-type picker.
+1. User draws in Excalidraw. That is the only input — no intent field, no diagram-type picker. (The live map, below, is a second and separate one: it reads code, and never mixes with drawings.)
 2. User clicks **Reframe**. The client exports a PNG and a compacted scene graph; both go to the model.
 3. The model **interviews** the user one question at a time. Each question has options plus a free-text "something else" escape hatch. The model decides when it has enough; the user can also end it at any point with a quiet **"Enough — write the brief"** link under the options (no model round-trip). There is no hard cap on turns.
 4. A separate call writes a **brief** (streamed) in a fixed structure, ready to paste into Claude Code or Cursor.
@@ -34,6 +34,7 @@ Reframe is domain-agnostic: UI sketches, architecture diagrams, flows, data mode
 ### Code layout
 
 - `lib/serializer/` — pure, deterministic, Vitest-tested.
+- `lib/llm/turn.ts` — what the interviewer can say, including drawing edits, defined once. The model's output schema, the app's types and the database validators (`convex/schema.ts`, through `zodToConvex`) all come from it. What is stored must stay readable: a new field is optional in the stored turn.
 - `lib/llm/interview.ts`, `lib/llm/brief.ts` — pure functions `(model, apiKey, graph, pngBase64, history) → typed result`, **no Convex imports**. Convex actions are thin wrappers (load storage → call → write). `scripts/eval.ts` imports the same functions.
 - Excalidraw: client-component wrapper importing `@excalidraw/excalidraw/index.css`, loaded with `next/dynamic` + `ssr: false` from a client component.
 
@@ -169,7 +170,9 @@ briefs     { interviewId, target, text, status }
 Scenes and PNGs go in file storage (docs are capped at 1 MB). Turns live as an array on the interview doc; split into a table only if restart-with-context lands.
 
 - **Projects:** `/` with no `?p=` opens the most-recent project (creating one if none).
-- **Autosave:** `onChange` → ignore if no element `version` changed → debounce ~1.5 s idle (max ~10 s) → upload scene JSON to file storage → mutation swaps `sceneFileId`/`sceneHash` and deletes the old file. Every debounced tick also mirrors the scene to `localStorage` so reload is instant and a failed upload loses nothing. PNGs are exported only on Reframe.
+- **One owner for unsaved work:** `lib/autosave.ts` holds the newest drawing, its timers, the copy in this browser and the upload; `hooks/use-autosave.ts` only connects it to Excalidraw. Leaving a drawing saves it at once, and coming back while that upload runs finds the same owner (`lib/open-drawings.ts`). Deleting goes through `discardDrawing`, after which nothing is written again.
+- **One owner for going somewhere else:** `useNavigation()` (`lib/navigation.ts`), and `leaveTo()` for a fresh load.
+- **Autosave:** `onChange` → ignore if no element `version` changed → debounce ~1.5 s idle (max ~10 s) → upload scene JSON to file storage → mutation swaps `sceneFileId`/`sceneHash` and deletes the old file. Every debounced tick also mirrors the scene to `localStorage` so reload is instant and a failed upload loses nothing. That copy names the file it was saved as and is used only while the server still has that file; `sceneHash` cannot tell, since it leaves out colour and small moves. PNGs are exported only on Reframe.
 - **PNG export:** `exportToBlob`, scaled so the long edge ≤ 1568 px (Anthropic downscales beyond that), light theme + white background regardless of canvas theme, `exportPadding` ~32. Action loads it via `ctx.storage.get` → base64 image part.
 - **Restart with context:** any restart from an existing interview (banner, or "Interview again") passes `priorInterviewId`; the action prepends the earlier graph + transcript to the first message and tells the model not to re-ask what was settled.
 - **Interviews per project:** append-only. On load the panel shows the latest interview (+ brief) if its `sceneHash` matches the current scene, else the idle Reframe state. Reframe on an unfinished interview with the same hash focuses it; a different hash creates a new one (after the banner). No history UI in v1.
@@ -243,6 +246,30 @@ Deleting a node deletes the arrows bound to it (and their labels); a one-ended a
 The canvas is the input, so the interviewer handles this itself — but it asks first: when the canvas is essentially a picture of a diagram, its first question offers "Redraw it as editable shapes" / "Interview me from the picture as it is"; only when the author picks the redraw (or asks in their own words) does the model return a **`sketch` turn** `{ text, instruction, mode: add|replace }` instead of a question. The client then, behind the scenes: exports the canvas PNG → `sketchActions.fromReference` (Node, stores nothing, deletes the PNG after reading) asks a vision model for `{ canvas: {w,h}, nodes: [{ref,type,label,x,y,w,h}], arrows: [{from,to,label,bidirectional}] }` on a grid whose longer side is 100 (`lib/llm/sketch.ts`) → `lib/edits/sketch-apply.ts` lays it out and builds shapes via `convertToExcalidrawElements` plus hand-bound arrows (`buildArrow`, shared with edits). The card shows progress, then the same **Accept / Undo** as an edit; Accept rebases the interview onto the sketched drawing. `replace` deletes non-image, non-frame elements and places the sketch under the pictures; `add` goes below everything.
 
 Layout is corrected client-side because the model cannot be trusted with it: every box is at least wide/tall enough for its label (~11 px per character, 28 px per line, plus padding); the whole sketch (positions and sizes together, so containers keep containing) is scaled up until no two boxes are within 32 px — or, for boxes joined by a labelled arrow, within the label's width — capped at 2×; container-ish pairs (much larger box holding ≥ 50 % of the smaller) are not crowding. Arrows sharing a pair of boxes (one each way) attach at offset points so they run side by side. Sketches are ≥ 1100 px wide. Text nodes that duplicate an arrow's label are dropped, and the sketch prompt keeps arrow labels to a few words. There is no manual "sketch" box in the UI (tried, removed: it made the author do the deciding).
+
+### Live map — stage 1 built on branch `live-map` (2027-01-01)
+
+A map of a real codebase, kept in step with it while you or an agent work. `pnpm map <folder>` scans the project, opens `/map` and watches until stopped. Development only: production shows one line of text there.
+
+- **Scanner** (`packages/codemap`): a pure `scan(files, name)` over the syntax tree of each file. No AI model, nothing in the project is run, env **names** are read but never values. Reads JavaScript, TypeScript, Python, Java, C#, Go, Ruby and PHP, the usual table libraries of each, and SQL files. Every box and line carries the file and line that prove it. What it cannot identify is "Unknown service", dotted, never a guess. Fix general rules; never special-case a project, and never edit `test/history.expected.ts` to match the output.
+- **Local program**: reads the project and never writes to it. Listens on 127.0.0.1 only, accepts Reframe's origin and a token made fresh each run. Nothing about the project goes to Convex. Layout, corrections and the last map seen are in `~/.reframe/maps`.
+- **Levels**: the top shows only what runs or stores data; three or more services of one kind are grouped. Opening an app shows its folders and shared packages; opening a database shows its tables. Another app that only shares a package is left out.
+- **Changes** stay marked (new / changed / removed) until **Mark as seen**; a change further in marks the box that holds it. Formatting and edits inside functions are not changes. A file with a syntax error keeps what it last said.
+- **Layout**: a box that has a place keeps it; only new ones are placed.
+- **Corrections** (rename, hide, group) change the map only, can be undone, and ask for a second look when the code they were based on changes. No adding boxes by hand.
+- Client code imports `view`, `protocol` and `types` directly, not the package index, which would pull in the TypeScript compiler.
+
+Agreed, not built: **stage 2**, edits on the map become dashed *proposals*; "Make this change in the codebase?" is asked once per set; the agent collects the approved task over MCP (copy/paste as fallback) and works on its own git branch; a proposal turns solid only when the scanner finds it in the code. The program itself never changes code or starts agents. Also later: a switcher for agent worktrees, and testing the deployed site's connection to a local program before any public release.
+
+**What it does not know is part of the map.** Files in a language it cannot read, libraries that define tables their own way, databases without tables, and names it could not follow each become one *gap*: a sentence, on the box it concerns, with the lines to look at. A box says "Not used" when every file and import could be read, nothing that runs leads to it, and no text or script names its file; otherwise it says "Use unclear". Packages nobody recognised are listed in the same place without counting as gaps. A table function handed to other code is a gap as well.
+
+**How a table is found.** `syntax/` turns each file into *Values* (text, name, member, call, record, class), in which `new`, casts and parentheses do not exist. `link.ts` follows a name to where it comes from, through variables, files, re-exports and `module.exports`. Each file in `libraries/` says which of a library's functions declare tables or which annotations and base classes make a class a table, and reads them. Tables are always drawn, also when no connection was found; the map then says so. A new way of writing something is taught to `syntax/` or `link.ts` once, and every library has it. Of a choice (`a ? b : c`) both sides are shown. Every question `link.ts` answers goes through `once`, so code that leads back to itself ends, and the answer does not depend on what was asked before. Values never contain themselves.
+
+**Tables are made in one of three ways**, and a library says which: a call or class declares them (Drizzle, JPA, Django), migrations build them up step by step in a `Ledger` (Rails, Laravel, SQL files), or settings decide where they are (`configured`). A model class of a library with migrations only points at a table that the migrations made. A class kept in its parent's table adds its fields there. A base class from a package nobody here knows means the table may have more fields, and the map says so.
+
+**Another language** is one grammar in `syntax/` on the shared tree reader (`syntax/tree.ts`, parsers from `@vscode/tree-sitter-wasm`), one entry in `ecosystems.ts` (where packages are listed, which are frameworks, drivers and services), its way of finding files in `resolve.ts`, and its libraries in `libraries/`. Languages that find names through packages or namespaces instead of files (`space` and `opens` in the facts) get a virtual file per package in `link.ts`, and need nothing else. It ships only once it does well on projects it was not written with; until then its files are a "not read" gap.
+
+**When a scan fails**, the map on screen stays, and says it is out of date and why.
 
 ## Open items (decide when reached)
 
