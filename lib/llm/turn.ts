@@ -7,7 +7,7 @@ import { z } from "zod"
  * functions can load it.
  *
  * Old interviews stay in the database as they are. A field added to a stored
- * turn has to be optional in `convex/schema.ts`, or they no longer load.
+ * turn has to be optional in `convex/schema.ts`, or the deploy is refused.
  */
 
 export const errorCodeSchema = z.enum([

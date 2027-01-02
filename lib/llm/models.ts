@@ -12,9 +12,10 @@ export const PROVIDER_LABEL: Record<Provider, string> = {
  * Groq is missing because it had no such model in September 2026, and from text
  * alone its interviewer asked 2 of 4 needed questions where Sonnet 5 asked 4.
  *
- * Before adding one, run `pnpm eval --reps 3`: at least 13 of the 16 needed
- * questions, and no fixture over its limit of turns. So far only Sonnet 5 has
- * shown that.
+ * Before adding one, put it in the list and run
+ * `pnpm eval --model <id> --reps 3`: at least 81% of the needed
+ * questions asked, and no fixture over its limit of turns. In September 2026
+ * Sonnet 5 was the only one that had shown that.
  */
 export const MODELS = [
   {

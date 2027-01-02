@@ -7,14 +7,19 @@
  *   pnpm eval three-tier      # one fixture
  *   pnpm eval --brief         # also generate and print the brief
  *   pnpm eval --reps 3        # repeat each fixture; summary reports mean ± spread
+ *   pnpm eval --model <id>    # an interviewer other than the default of the key's provider
  *   pnpm eval --quiet         # only the per-run line and the summary
  *   pnpm eval --openai        # prefer that provider's key (also --google, --openrouter, --anthropic)
  *
  * Text-only: the interviewer gets the graph but no PNG (Node cannot render
  * Excalidraw). Needs ANTHROPIC_API_KEY in the env or .env.local.
  *
- * Needed questions asked, of 16, and turns over all four fixtures, mean of 3
- * (September 2026). Compare a new prompt with the numbers of the same model:
+ * The share of answers that are "something else" says most about the
+ * interviewer: its options did not hold what the author meant.
+ *
+ * Needed questions asked, of 16, and turns, mean of 3 (September 2026), over
+ * the four fixtures of that time: checkout-flow, login-screen, scribble and
+ * three-tier. Name those four to compare a new prompt on the same model:
  *   Sonnet 5        first prompt                             15     33.7 turns
  *   Sonnet 5        1. stop when an engineer could build it  14.3   23.3
  *   GPT-5.6 Terra   1. the same prompt                       11.7   27.7
@@ -32,7 +37,12 @@ import { z } from "zod"
 import { briefAppendix, generateBrief } from "../lib/llm/brief"
 import { interviewTurn } from "../lib/llm/interview"
 import type { HistoryEntry, Question } from "../lib/llm/turn"
-import { providerForKey, type ModelId, type Provider } from "../lib/llm/models"
+import {
+  MODELS,
+  providerForKey,
+  type ModelId,
+  type Provider,
+} from "../lib/llm/models"
 import { languageModel } from "../lib/llm/provider"
 import { serializeScene } from "../lib/serializer"
 
@@ -164,13 +174,25 @@ async function main() {
   const repsArg = args.indexOf("--reps")
   const reps = repsArg >= 0 ? Number(args[repsArg + 1]) || 1 : 1
   const only = args.filter(
-    (a, i) => !a.startsWith("--") && args[i - 1] !== "--reps"
+    (a, i) =>
+      !a.startsWith("--") && !["--reps", "--model"].includes(args[i - 1])
   )
   const say = (...m: unknown[]) => {
     if (!quiet) console.log(...m)
   }
   const apiKey = loadKey()
-  const helpers = HELPERS[providerForKey(apiKey)]
+  const provider = providerForKey(apiKey)
+  const helpers = HELPERS[provider]
+  const modelArg = args.indexOf("--model")
+  const model = MODELS.find((m) => m.id === args[modelArg + 1])
+  // Otherwise the provider's default would be measured under another name.
+  if (modelArg >= 0 && model?.provider !== provider)
+    throw new Error(
+      `--model needs one of: ${MODELS.filter((m) => m.provider === provider)
+        .map((m) => m.id)
+        .join(", ")}`
+    )
+  const interviewer = modelArg >= 0 ? model?.id : undefined
   const models = {
     author: languageModel(apiKey, helpers.author),
     judge: languageModel(apiKey, helpers.judge),
@@ -214,13 +236,25 @@ async function main() {
       let turn
       try {
         turn = await withBackoff("interviewer", () =>
-          interviewTurn({ apiKey, graph, history, validIds })
+          interviewTurn({
+            apiKey,
+            model: interviewer,
+            graph,
+            history,
+            validIds,
+          })
         )
       } catch {
         // One retry, then record the failure instead of aborting the whole run.
         try {
           turn = await withBackoff("interviewer", () =>
-            interviewTurn({ apiKey, graph, history, validIds })
+            interviewTurn({
+              apiKey,
+              model: interviewer,
+              graph,
+              history,
+              validIds,
+            })
           )
         } catch (err2) {
           failed = err2 instanceof Error ? err2.message : String(err2)
