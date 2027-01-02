@@ -36,7 +36,9 @@ Each rule here has something that fails when it is broken. Add a rule only toget
 | A save never replaces a version it was not made from. The server decides (`saveScene`), and keeps both | `convex/projects.test.ts`; `lib/saving.random.test.ts` plays random edits, failures, reloads and second devices |
 | A stored file that any drawing or interview uses is never deleted, and never handed to another one. `deleteFile` and `requireFree` in `convex/helpers.ts` decide | ESLint, `storage.delete` in `convex/`; `convex/files.test.ts`, which also fails for a new field that keeps a file and is not looked at |
 | Unsaved work has one owner, `lib/autosave.ts`; React only subscribes. An owner keeps its copy in the browser under the drawing it was opened in, also when the server saves the work in another | `lib/autosave.test.ts`; `lib/two-owners.test.ts` |
+| What a model answers in is made with `answerAs()` and has nothing a provider refused before: one object at the top, no `oneOf`, no key that may be left out | `lib/llm/portable.test.ts`; ESLint, `Output` import in `lib/` and `convex/` |
 | Pages change through `useNavigation()` or `leaveTo()` only | ESLint, `next/navigation` and `location`; `lib/navigation.test.ts` |
+| A file that nothing uses is deleted, not kept for later | `scripts/unused.test.ts` |
 | The scanner reads meaning, not spelling: the same code written another way gives the same map | `packages/codemap/test/spellings.test.ts` |
 | A table the scanner finds today is still found tomorrow, and none are invented | `pnpm corpus`, against `packages/codemap/corpus/scores.json` |
 | The scanner is also asked about tables that we did not list: a project's own tools did, in a file it never sees. A lost table or a crash fails | `EXAMINED` in `pnpm corpus`; `packages/codemap/test/generated.test.ts` proves that the file stays hidden |
