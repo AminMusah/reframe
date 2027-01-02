@@ -151,8 +151,7 @@ const goBack =
             const it = all.find((e) => e.type === "text" && e.text === text)
             return it ? all.findIndex((e) => e.id === it.containerId) : -1
           }, label)
-          left = at >= 0
-          if (!left) break
+          if (at < 0) break
           await page.mouse.click(...(await one.edge(at)))
           await page.keyboard.press("Delete")
         }
