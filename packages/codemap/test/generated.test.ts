@@ -59,6 +59,8 @@ test.each<[string, Record<string, string>]>([
         'import { pgTable, text } from "drizzle-orm/pg-core"; export const seen = pgTable("seen", { a: text() })',
       "drizzle/meta/0009_snapshot.json": snapshot("seen", "dropped"),
       "drizzle/meta/0010_snapshot.json": snapshot("seen", "hidden"),
+      "drizzle/meta/_journal.json": "{}",
+      "drizzle/0010_add.sql": 'CREATE TABLE "hidden" ("a" text);',
     },
   ],
   [

@@ -175,8 +175,6 @@ export const EXAMINED: (Source & { differs?: string })[] = [
     name: "openstatus",
     repo: "openstatusHQ/openstatus",
     commit: "4c9c2c466140f0a8dde711446163702c37c0f4ee",
-    differs:
-      "status_reports_to_pages is real: migration 0011 makes it and none drops it. Only the code stopped using it.",
   },
   {
     name: "eShop",

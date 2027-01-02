@@ -29,8 +29,14 @@ const ANSWERS: { is: RegExp; read: (text: string) => string[] }[] = [
     read: (text) => all(text, /\bcreate_table "([^"]+)"/g),
   },
 ]
-/** EF Core writes the same answers again next to every migration. */
-const COPIES = /\.Designer\.cs$/
+/**
+ * The same answers once more, made from the code: EF Core's next to every
+ * migration, Drizzle's as SQL beside `meta`. Left in, a reader that stopped
+ * finding tables in the code would still get them here.
+ */
+const isCopy = (path: string, tracked: Set<string>) =>
+  /\.Designer\.cs$/.test(path) ||
+  (path.endsWith(".sql") && tracked.has(`${folder(path)}meta/_journal.json`))
 
 const all = (text: string, name: RegExp) =>
   [...text.matchAll(name)].map((m) => m[1])
@@ -43,9 +49,10 @@ const folder = (path: string) => path.slice(0, path.lastIndexOf("/") + 1)
 async function takeAnswers(dir: string): Promise<string[]> {
   const git = async (...args: string[]) =>
     (await run("git", ["-C", dir, ...args], { maxBuffer: 1 << 28 })).stdout
-  const paths = (await git("ls-tree", "-r", "-z", "--name-only", "HEAD"))
-    .split("\0")
-    .filter((p) => COPIES.test(p) || ANSWERS.some((a) => a.is.test(p)))
+  const tree = await git("ls-tree", "-r", "-z", "--name-only", "HEAD")
+  const tracked = new Set(tree.split("\0"))
+  const paths = [...tracked]
+    .filter((p) => isCopy(p, tracked) || ANSWERS.some((a) => a.is.test(p)))
     .sort()
   await Promise.all(paths.map((p) => rm(join(dir, p), { force: true })))
   const tables = new Set<string>()
