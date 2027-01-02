@@ -2,6 +2,21 @@ import { defineConfig, globalIgnores } from "eslint/config"
 import nextVitals from "eslint-config-next/core-web-vitals"
 import nextTs from "eslint-config-next/typescript"
 
+// What a model answers in goes through answerAs(), so the test sees every format.
+const answerFormats = {
+  imports: {
+    name: "ai",
+    importNames: ["Output", "generateObject", "streamObject"],
+    message:
+      "Providers refuse different formats. Make this one with answerAs(name, schema) from lib/llm/portable.ts, at the top of the file, and pass it as `output`; portable.test.ts then checks it.",
+  },
+  syntax: {
+    selector: ":function CallExpression[callee.name='answerAs']",
+    message:
+      "Call answerAs() at the top of the file, not inside a function: lib/llm/portable.test.ts only sees the formats that exist once the file is loaded.",
+  },
+}
+
 const eslintConfig = defineConfig([
   ...nextVitals,
   ...nextTs,
@@ -34,6 +49,7 @@ const eslintConfig = defineConfig([
               message:
                 'Going to another page has one owner: useNavigation() in hooks/use-navigation.ts. On the static export a plain replace("/") leaves the page blank. Add a way to go there in lib/navigation.ts.',
             },
+            answerFormats.imports,
           ],
         },
       ],
@@ -45,6 +61,7 @@ const eslintConfig = defineConfig([
           message:
             'Leaving the page has one owner: leaveTo() in lib/leave.ts. It keeps the "Leave site?" prompt away and forgets the old session.',
         },
+        answerFormats.syntax,
       ],
     },
   },
@@ -53,6 +70,7 @@ const eslintConfig = defineConfig([
     files: ["convex/**/*.ts"],
     ignores: ["convex/_generated/**"],
     rules: {
+      "no-restricted-imports": ["error", { paths: [answerFormats.imports] }],
       "no-restricted-syntax": [
         "error",
         {
@@ -61,6 +79,7 @@ const eslintConfig = defineConfig([
           message:
             "This is a second copy of what the interviewer can say, and the two drift apart. Define it in lib/llm/turn.ts and derive the validator with zodToConvex() as convex/schema.ts does.",
         },
+        answerFormats.syntax,
       ],
     },
   },

@@ -1,8 +1,9 @@
-import { generateText, Output } from "ai"
+import { generateText } from "ai"
 import { z } from "zod"
 
 import { classifyError, LlmError } from "./errors"
 import type { ModelId } from "./models"
+import { answerAs } from "./portable"
 import { languageModel, supportsVision } from "./provider"
 
 // Pure: no Convex imports. "Sketch from reference" turns a picture on the
@@ -43,6 +44,8 @@ export const sketchSchema = z.object({
 })
 
 export type Sketch = z.infer<typeof sketchSchema>
+
+const SKETCH = answerAs("sketch", sketchSchema)
 
 export const SKETCH_PROMPT = `You convert a picture of a diagram into editable shapes.
 
@@ -88,7 +91,7 @@ export async function sketchFromDescription(
       messages: [
         { role: "user", content: `Draw: ${input.instruction.trim()}` },
       ],
-      output: Output.object({ schema: sketchSchema, name: "sketch" }),
+      output: SKETCH,
       maxRetries: 2,
       maxOutputTokens: 8192,
     })
@@ -131,7 +134,7 @@ export async function sketchFromReference(input: SketchInput): Promise<Sketch> {
           ],
         },
       ],
-      output: Output.object({ schema: sketchSchema, name: "sketch" }),
+      output: SKETCH,
       maxRetries: 2,
       maxOutputTokens: 8192,
     })
