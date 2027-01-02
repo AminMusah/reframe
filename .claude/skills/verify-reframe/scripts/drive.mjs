@@ -1229,13 +1229,23 @@ const journeys = {
     await change(one.page, 1)
     await change(other.page, 0)
     await answer(other.page, "Staff")
-    await other.page.getByText("And then?", { exact: true }).waitFor()
-    await one.page.waitForTimeout(1500)
+    await poll(
+      () => {
+        const { status, turns } = interviewOf(one.drawing())
+        return status === "awaiting_answer" && turns.length
+      },
+      (n) => n === 3
+    )
+    const ways = await poll(
+      () => waysOn(one.page),
+      (all) => all.some((text) => /Customers/.test(text)),
+      5000
+    )
     await proof.see(
       "when the answer that is being changed is gone, the open question is there",
-      (await waysOn(one.page)).some((text) => /Customers/.test(text)),
+      ways.some((text) => /Customers/.test(text)),
       one.page,
-      await waysOn(one.page)
+      ways
     )
     await one.close()
     await other.close()

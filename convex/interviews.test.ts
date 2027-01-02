@@ -31,7 +31,8 @@ beforeEach(() => {
   convex = memoryConvex()
   first = convex.store("first")
   put("projects", "d", { ownerId: "me", name: "Shop", sceneFileId: first })
-  const turns = [question, { role: "user", answer: "a shop" }, withShop]
+  const answered = { role: "user", answer: "a shop" }
+  const turns = [{ ...question }, answered, { ...withShop }]
   const more = { sceneHash: "h", graph: "g", turns }
   put("interviews", "i", {
     ownerId: "me",
