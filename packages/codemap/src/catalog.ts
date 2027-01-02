@@ -141,7 +141,10 @@ export function serviceForPackage(spec: string): ServiceInfo | null {
 }
 
 /** They define tables in ways nothing here reads yet. */
-const UNREADABLE: [RegExp, string][] = [
+const STORES: [RegExp, string][] = [
+  [/^mongoose$/, "Mongoose"],
+  [/^drizzle-orm\/[a-z]+-core$/, "Drizzle"],
+  [/^convex\/server$/, "Convex"],
   [/^(@nestjs\/)?typeorm$/, "TypeORM"],
   [/^(@nestjs\/)?sequelize(-typescript)?$/, "Sequelize"],
   [/^@nestjs\/mongoose$/, "Mongoose through NestJS"],
@@ -150,9 +153,9 @@ const UNREADABLE: [RegExp, string][] = [
   [/^@typegoose\/typegoose$/, "Typegoose"],
   [/^@aws-sdk\/lib-dynamodb$/, "DynamoDB"],
 ]
-export function unreadableStore(spec: string): string | null {
+export function storeOf(spec: string): string | null {
   const pkg = packageOf(spec)
-  const hit = UNREADABLE.find(([re]) => re.test(pkg))
+  const hit = STORES.find(([re]) => re.test(pkg) || re.test(spec))
   return hit ? hit[1].replace("$&", pkg) : null
 }
 

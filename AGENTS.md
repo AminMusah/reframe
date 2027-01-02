@@ -34,4 +34,8 @@ Each rule here has something that fails when it is broken. Add a rule only toget
 | A table the scanner finds today is still found tomorrow, and none are invented | `pnpm corpus`, against `packages/codemap/corpus/scores.json` |
 | In the sample projects, one whose tables are missed has at least one gap that says so | `silent` in `pnpm corpus` must be empty; `packages/codemap/src/gaps.ts` is where a miss is reported |
 | "Not used" is not said while a file or an import went unread, or while some text names the file it is in | `packages/codemap/test/scan.test.ts`, "what the map does not know" |
+| Only `packages/codemap/src/syntax/` knows how a language is written; everything else sees Values | ESLint, `typescript` import |
+| A library file decides by Values and `link.origin()`, never by source text, and never turns "could not read" into an empty list | ESLint, `packages/codemap/src/libraries/` |
+| Names are followed in `link.ts` and nowhere else | Review. `packages/codemap/test/libraries.test.ts` fails for a library that follows names its own way and misses an import style |
+| A library reads its tables however it is imported, and without it the map says what is missing | `packages/codemap/test/libraries.test.ts`; every library needs an example there |
 | Known answers (`corpus/projects.ts`, `test/history.expected.ts`) come from the projects, never from scanner output | Review: a change to either needs its source in the PR |

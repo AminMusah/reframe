@@ -1,8 +1,7 @@
-import ts from "typescript"
 import { isBuiltin } from "node:module"
 import { posix } from "node:path"
 
-import type { FileFacts } from "./extract"
+import { parseJson as json } from "./syntax/json"
 
 export type Files = ReadonlyMap<string, string>
 
@@ -19,13 +18,6 @@ export type Manifest = {
   exports: Record<string, string[]>
   workspaces: boolean
 }
-
-const json = (text: string | undefined): Record<string, unknown> | null => {
-  if (text === undefined) return null
-  const { config } = ts.parseConfigFileTextToJson("x.json", text)
-  return config && typeof config === "object" ? config : null
-}
-export const parseJson = json
 
 /** Every string inside an `exports` target, whatever its conditions. */
 const targets = (v: unknown): string[] =>
@@ -260,88 +252,4 @@ export class Resolver {
     }
     return { root, base: root ?? paths?.in ?? ".", paths: paths?.to ?? {} }
   }
-}
-
-export type Target = { file: string; name: string }
-
-/** Follow re-exports to the files that really define a name. */
-export function definition(
-  facts: ReadonlyMap<string, FileFacts>,
-  resolver: Resolver,
-  file: string,
-  name: string,
-  seen = new Set<string>()
-): Target[] {
-  const key = `${file}\0${name}`
-  if (seen.has(key)) return []
-  seen.add(key)
-  const f = facts.get(file)
-  if (!f) return []
-  if (name === "*") {
-    const own = Object.values(f.exports).flatMap((local) =>
-      local_(facts, resolver, f, local, seen)
-    )
-    const passed = f.reexports.flatMap((r) => {
-      const t = resolver.resolve(r.spec, file)
-      return t ? definition(facts, resolver, t, r.name, seen) : []
-    })
-    return [...own, ...passed]
-  }
-  if (Object.hasOwn(f.exports, name)) {
-    return local_(facts, resolver, f, f.exports[name], seen)
-  }
-  for (const r of f.reexports) {
-    if (r.as !== name) continue
-    const t = resolver.resolve(r.spec, file)
-    return t ? definition(facts, resolver, t, r.name, seen) : []
-  }
-  for (const r of f.reexports) {
-    if (r.as !== "*") continue
-    const t = resolver.resolve(r.spec, file)
-    const hit = t ? definition(facts, resolver, t, name, seen) : []
-    if (hit.length) return hit
-  }
-  // `const Order = require("./order")`: `Order.find` is a member of the whole.
-  return f.whole ? local_(facts, resolver, f, f.whole, seen) : []
-}
-
-/**
- * Whether a file has anything by this name. "outside" when it passes on a
- * library's export, where the name cannot be checked.
- */
-export function offers(
-  facts: ReadonlyMap<string, FileFacts>,
-  resolver: Resolver,
-  file: string,
-  name: string,
-  seen = new Set<string>()
-): "yes" | "outside" | "no" {
-  const f = facts.get(file)
-  if (!f || seen.has(file)) return "no"
-  seen.add(file)
-  if (name === "*" || f.whole || Object.hasOwn(f.exports, name)) return "yes"
-  let out: "outside" | "no" = "no"
-  for (const r of f.reexports) {
-    if (r.as === name) return "yes"
-    if (r.as !== "*") continue
-    const t = resolver.resolve(r.spec, file)
-    const there = t ? offers(facts, resolver, t, name, seen) : "outside"
-    if (there === "yes") return "yes"
-    if (there === "outside") out = "outside"
-  }
-  return out
-}
-
-function local_(
-  facts: ReadonlyMap<string, FileFacts>,
-  resolver: Resolver,
-  f: FileFacts,
-  local: string,
-  seen: Set<string>
-): Target[] {
-  if (Object.hasOwn(f.decls, local)) return [{ file: f.path, name: local }]
-  const i = Object.hasOwn(f.imports, local) ? f.imports[local] : null
-  if (!i || i.typeOnly) return []
-  const t = resolver.resolve(i.spec, f.path)
-  return t ? definition(facts, resolver, t, i.name, seen) : []
 }

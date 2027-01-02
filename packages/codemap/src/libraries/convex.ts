@@ -1,0 +1,72 @@
+import type { Linker, Origin } from "../link"
+import { clip, show, within, type Value } from "../syntax/value"
+import type { Library, Ref, TableClaim } from "./library"
+
+const isTable = (o: Origin) =>
+  o.module === "convex/server" && o.path.join() === "defineTable"
+
+/** `v.optional(v.id("users"))` reads as `id("users"), optional`. */
+function type(value: Value): string {
+  if (value.is === "call" && value.callee.is === "member") {
+    const { name } = value.callee
+    if (name === "optional" && value.args[0]) {
+      return `${type(value.args[0])}, optional`
+    }
+    return value.args.length
+      ? `${name}(${value.args.map(type).join(", ")})`
+      : name
+  }
+  if (value.is === "record") {
+    return `{ ${value.entries.map((e) => `${e.key}: ${type(e.value)}`).join(", ")} }`
+  }
+  return show(value)
+}
+
+function table(
+  name: string,
+  value: Value,
+  line: number,
+  file: string,
+  link: Linker
+): TableClaim {
+  const made = link.madeBy(value, file, isTable)
+  const at = { file: made?.file ?? file, line: made?.call.line ?? line }
+  const given = made?.call.args[0]
+  // `defineTable(v.object({ … }))`
+  const object = link.madeBy(
+    given,
+    made?.file ?? file,
+    (o) => o.module === "convex/values" && o.path.join(".") === "v.object"
+  )
+  const body = object
+    ? link.record(object.call.args[0], object.file)
+    : link.record(given, made?.file ?? file)
+  if (!body) return { name, fields: null, refs: [], at }
+  const refs: Ref[] = []
+  const fields = body.entries.map((e) => {
+    for (const v of within(e.value)) {
+      if (v.is !== "call" || v.callee.is !== "member") continue
+      const to = v.callee.name === "id" && link.text(v.args[0], e.file)
+      if (to) refs.push({ field: e.key, to: { name: to } })
+    }
+    return { name: e.key, type: clip(type(e.value)) }
+  })
+  return { name, fields, partial: !body.whole, refs, at }
+}
+
+export const convex: Library = {
+  name: "Convex",
+  modules: /^convex\/server$/,
+  database: "convex",
+  declares: (o) => o.path.join() === "defineSchema",
+  read: (call, file, link) => {
+    const body = link.record(call.args[0], file)
+    if (!body) return [{ unreadable: "the schema" }]
+    return [
+      ...body.entries.map((e) => table(e.key, e.value, e.line, e.file, link)),
+      ...(body.whole
+        ? []
+        : [{ unreadable: "tables added with ... in the schema" }]),
+    ]
+  },
+}

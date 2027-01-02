@@ -1,6 +1,6 @@
 import ts from "typescript"
 
-import type { Field } from "./types"
+import type { Call, Value } from "./value"
 
 /**
  * What one file states, and nothing about what it means. Everything is kept
@@ -32,10 +32,17 @@ export type Decl = {
   /** Makes network requests itself. */
   requests: boolean
   /** `ctx.db.query("x")`, `.collection("x")`, `.from("x")`. */
-  tableCalls: { method: string; table: string; line: number; viaDb: boolean }[]
+  tableCalls: {
+    method: string
+    table: Value | undefined
+    line: number
+    viaDb: boolean
+  }[]
   sql: { text: string; line: number }[]
   /** `generateText({ model: "anthropic/…" })`: who was called, and with what. */
-  models: { fn: string; model: string; line: number }[]
+  models: { fn: string; model: Value; line: number }[]
+  /** Every call it makes to something that is not its own local. */
+  calls: Call[]
   /** First line that uses Convex's `ctx.storage`. */
   storage?: number
 }
@@ -46,14 +53,6 @@ export type Import = {
   name: string
   typeOnly: boolean
   line: number
-}
-
-export type TableFact = {
-  name: string
-  fields: Field[]
-  refs: { field: string; table: string }[]
-  line: number
-  source: "convex" | "drizzle" | "mongoose"
 }
 
 export type FileFacts = {
@@ -73,11 +72,8 @@ export type FileFacts = {
   /** `module.exports = X`: whatever is asked of this file, it gives X. */
   whole?: string
   decls: Record<string, Decl>
-  /** Tables by the local name they are bound to, or "" when inline. */
-  tables: (TableFact & { local: string })[]
-  /** `defineSchema({ users: usersTable, ...others })`. */
-  schemaRefs: { name: string; local: string }[]
-  strings: Record<string, string>
+  /** What each top-level name is, for following it. */
+  values: Record<string, Value>
 }
 
 /** Statements that run on import belong to the module itself. */
@@ -106,9 +102,7 @@ export function extract(path: string, text: string): FileFacts {
     reexports: [],
     exports: {},
     decls: {},
-    tables: [],
-    schemaRefs: [],
-    strings: {},
+    values: {},
   }
   const lineOf = (n: ts.Node) =>
     sf.getLineAndCharacterOfPosition(n.getStart(sf)).line + 1
@@ -124,10 +118,14 @@ export function extract(path: string, text: string): FileFacts {
           tableCalls: [],
           sql: [],
           models: [],
+          calls: [],
         })
 
+  const read = valueReader(lineOf)
+  const NONE: ReadonlySet<string> = new Set()
+
   const walk = (owner: Decl, node: ts.Node) =>
-    visit(node, { facts, owner, lineOf, sf, shadow: [], called: false })
+    visit(node, { facts, owner, lineOf, sf, read, shadow: [], called: false })
 
   for (const st of sf.statements) {
     if (ts.isImportDeclaration(st)) {
@@ -195,12 +193,7 @@ export function extract(path: string, text: string): FileFacts {
           const own = decl(name, d)
           if (d.initializer) walk(own, d.initializer)
         }
-        if (names.length === 1 && d.initializer) {
-          const value = unwrap(d.initializer)
-          const text = constantText(value, facts)
-          if (text !== null) facts.strings[names[0]] = text
-          readTable(names[0], d.initializer, facts, lineOf, sf)
-        }
+        if (d.initializer) bind(d.name, read(d.initializer, NONE), facts.values)
       }
       continue
     }
@@ -210,7 +203,7 @@ export function extract(path: string, text: string): FileFacts {
       // `export = pay` hands over the thing itself, members and all.
       if (st.isExportEquals) facts.whole = facts.exports.default
       if (!ts.isIdentifier(value)) walk(decl("default", st), value)
-      readTable("default", value, facts, lineOf, sf)
+      facts.values.default ??= read(value, NONE)
       continue
     }
     const shared = commonExport(st)
@@ -233,7 +226,7 @@ export function extract(path: string, text: string): FileFacts {
         }
         facts.exports[name] = name
         walk(decl(name, v), v)
-        readTable(name, v, facts, lineOf, sf)
+        facts.values[name] ??= read(v, NONE)
       }
       const value = unwrap(shared.value)
       if (shared.name) give(shared.name, value)
@@ -256,7 +249,6 @@ export function extract(path: string, text: string): FileFacts {
     }
     walk(decl(MODULE, st), st)
   }
-  readSchemas(sf, facts, lineOf, sf)
   return facts
 }
 
@@ -367,6 +359,7 @@ type Ctx = {
   owner: Decl
   lineOf: (n: ts.Node) => number
   sf: ts.SourceFile
+  read: Reader
   /** Names a surrounding function redefines; they are not the module's. */
   shadow: Set<string>[]
   called: boolean
@@ -618,46 +611,61 @@ function readCall(node: ts.CallExpression | ts.NewExpression, ctx: Ctx) {
     facts.specs.push({ spec: required, line: lineOf(node), typeOnly: false })
     return
   }
-  const options = node.arguments?.[0]
-  if (
-    ts.isIdentifier(node.expression) &&
-    options &&
-    ts.isObjectLiteralExpression(options)
-  ) {
-    for (const p of options.properties) {
-      if (!ts.isPropertyAssignment(p) || keyText(p.name) !== "model") continue
-      const v = unwrap(p.initializer)
-      const model = ts.isStringLiteralLike(v)
-        ? v.text
-        : ts.isIdentifier(v)
-          ? `$${v.text}`
-          : null
-      if (model) {
-        owner.models.push({ fn: node.expression.text, model, line: lineOf(p) })
-      }
+  const local = new Set(ctx.shadow.flatMap((s) => [...s]))
+  const made = ctx.read(node, local)
+  if (made.is !== "call") return
+  if (!startsLocally(made)) owner.calls.push(made)
+  const { callee, line } = made
+  const options = made.args[0]
+  if (callee.is === "name" && options?.is === "record") {
+    const model = options.entries.find((e) => e.key === "model")
+    if (model) {
+      const { value, line } = model
+      owner.models.push({ fn: callee.name, model: value, line })
     }
   }
-  if (!ts.isPropertyAccessExpression(node.expression)) return
-  const method = node.expression.name.text
-  if (
-    !/^(query|insert|get|patch|replace|delete|normalizeId|collection|from)$/.test(
-      method
-    )
-  )
+  if (callee.is !== "member" || !DATA_METHOD.test(callee.name)) return
+  const on = callee.of
+  const root = rootName(on)
+  const viaDb = root === "db" || (on.is === "member" && on.name === "db")
+  if (!viaDb && (!options || root === "Array" || root === "Buffer")) return
+  owner.tableCalls.push({ method: callee.name, table: options, line, viaDb })
+}
+
+const DATA_METHOD =
+  /^(query|insert|get|patch|replace|delete|normalizeId|collection|from)$/
+
+/** The `a` of `a.b.c`. */
+function rootName(v: Value): string | null {
+  while (v.is === "member") v = v.of
+  return v.is === "name" ? v.name : null
+}
+
+/** `this.db.model()`, or a call on a parameter: no import leads there. */
+function startsLocally(v: Value): boolean {
+  for (;;) {
+    if (v.is === "call") v = v.callee
+    else if (v.is === "member") v = v.of
+    else return v.is === "name" ? !!v.local : v.is !== "module"
+  }
+}
+
+/** `const { model: m } = mongoose` gives `m` the value `mongoose.model`. */
+function bind(name: ts.BindingName, value: Value, to: Record<string, Value>) {
+  if (ts.isIdentifier(name)) {
+    to[name.text] ??= value
     return
-  const on = memberChain(node.expression.expression)
-  const viaDb = on?.path.at(-1) === "db" || on?.root === "db"
-  const a = node.arguments?.[0]
-  const table = !a
-    ? ""
-    : ts.isStringLiteralLike(a)
-      ? a.text
-      : ts.isIdentifier(a)
-        ? `$${a.text}` // a constant, resolved once every file is read
-        : ""
-  if (!viaDb && (!table || on?.root === "Array" || on?.root === "Buffer"))
-    return
-  owner.tableCalls.push({ method, table, line: lineOf(node), viaDb })
+  }
+  if (!ts.isObjectBindingPattern(name)) return
+  for (const e of name.elements) {
+    const key = e.propertyName
+      ? keyText(e.propertyName)
+      : ts.isIdentifier(e.name)
+        ? e.name.text
+        : null
+    if (key && !e.dotDotDotToken)
+      bind(e.name, { is: "member", of: value, name: key }, to)
+  }
 }
 
 /** `a.b.c` → root a, path [b, c]; null when it does not start at a name. */
@@ -695,22 +703,6 @@ function unwrap(n: ts.Expression): ts.Expression {
   return n
 }
 
-/** A string, or a template made only of strings already known. */
-function constantText(v: ts.Expression, facts: FileFacts): string | null {
-  if (ts.isStringLiteralLike(v)) return v.text
-  if (!ts.isTemplateExpression(v)) return null
-  let out = v.head.text
-  for (const s of v.templateSpans) {
-    if (
-      !ts.isIdentifier(s.expression) ||
-      !Object.hasOwn(facts.strings, s.expression.text)
-    )
-      return null
-    out += facts.strings[s.expression.text] + s.literal.text
-  }
-  return out
-}
-
 function requireSpec(n: ts.Expression): string | null {
   const v = unwrap(n)
   return ts.isCallExpression(v) &&
@@ -729,227 +721,129 @@ function bindingNames(n: ts.BindingName): string[] {
   )
 }
 
-/* ---------- tables declared in code ---------- */
+/* ---------- expressions as values ---------- */
 
 const keyText = (n: ts.PropertyName) =>
-  ts.isIdentifier(n) || ts.isStringLiteralLike(n) ? n.text : null
+  ts.isIdentifier(n) || ts.isStringLiteralLike(n) || ts.isNumericLiteral(n)
+    ? n.text
+    : null
 
-/** The innermost call of `defineTable({…}).index(…).index(…)`. */
-function innerCall(
-  n: ts.Expression
-): ts.CallExpression | ts.NewExpression | null {
-  let v = unwrap(n)
-  for (;;) {
-    if (
-      ts.isCallExpression(v) &&
-      ts.isPropertyAccessExpression(v.expression) &&
-      (ts.isCallExpression(unwrap(v.expression.expression)) ||
-        ts.isNewExpression(unwrap(v.expression.expression)))
-    ) {
-      v = unwrap(v.expression.expression)
-    } else break
+/** One per file: the same expression is always the same Value. */
+type Reader = (n: ts.Expression, local: ReadonlySet<string>) => Value
+
+function valueReader(lineOf: (n: ts.Node) => number): Reader {
+  const known = new Map<ts.Node, Value>()
+  const read: Reader = (node, local) => {
+    const n = unwrap(node)
+    let v = known.get(n)
+    if (!v) known.set(n, (v = make(n, local)))
+    return v
   }
-  return ts.isCallExpression(v) || ts.isNewExpression(v) ? v : null
-}
-
-const short = (text: string) => {
-  const t = text.replace(/\s+/g, " ").trim()
-  return t.length > 60 ? `${t.slice(0, 57)}…` : t
-}
-
-function objectFields(
-  obj: ts.ObjectLiteralExpression,
-  sf: ts.SourceFile,
-  type: (v: ts.Expression) => string,
-  ref: (text: string) => string | null
-) {
-  const fields: Field[] = []
-  const refs: { field: string; table: string }[] = []
-  for (const p of obj.properties) {
-    const name = p.name && keyText(p.name)
-    if (!name) continue
-    if (ts.isPropertyAssignment(p)) {
-      fields.push({ name, type: type(p.initializer) })
-      const table = ref(p.initializer.getText(sf))
-      if (table) refs.push({ field: name, table })
-    } else fields.push({ name, type: "" })
-  }
-  return { fields, refs }
-}
-
-const convexType = (text: string) =>
-  short(
-    text
-      .replace(/\bv\.optional\(([\s\S]*)\)$/, "$1, optional")
-      .replace(/\bv\./g, "")
-      .replace(/\(\)/g, "")
-  )
-
-function convexTable(
-  value: ts.Expression,
-  sf: ts.SourceFile
-): Omit<TableFact, "name" | "line"> | null {
-  const call = innerCall(value)
-  if (
-    !call ||
-    !ts.isIdentifier(call.expression) ||
-    call.expression.text !== "defineTable"
-  )
-    return null
-  const arg = call.arguments?.[0] && unwrap(call.arguments[0])
-  const body =
-    arg && ts.isObjectLiteralExpression(arg)
-      ? objectFields(
-          arg,
-          sf,
-          (v) => convexType(v.getText(sf)),
-          (t) => /\bid\(\s*["'`]([^"'`]+)["'`]\s*\)/.exec(t)?.[1] ?? null
-        )
-      : { fields: [], refs: [] }
-  return { ...body, source: "convex" }
-}
-
-function readTable(
-  local: string,
-  value: ts.Expression,
-  facts: FileFacts,
-  lineOf: (n: ts.Node) => number,
-  sf: ts.SourceFile
-) {
-  const line = lineOf(value)
-  // `models.Order || model("Order", schema)`, so a reload does not redefine it.
-  const either = unwrap(value)
-  if (
-    ts.isBinaryExpression(either) &&
-    /^(\|\||\?\?)$/.test(either.operatorToken.getText(sf))
-  ) {
-    readTable(local, either.right, facts, lineOf, sf)
-    return
-  }
-  const convex = convexTable(value, sf)
-  if (convex) {
-    facts.tables.push({ ...convex, local, name: local, line })
-    return
-  }
-  const call = innerCall(value)
-  if (!call) return
-  const callee = memberChain(call.expression)
-  const fn = callee?.path.at(-1) ?? callee?.root ?? ""
-  const args = (call.arguments ?? []).map(unwrap)
-  if (/^(pg|mysql|sqlite|singlestore)Table$|^table$/.test(fn)) {
-    const [name, cols] = args
-    if (!name || !ts.isStringLiteralLike(name)) return
-    const body =
-      cols && ts.isObjectLiteralExpression(cols)
-        ? objectFields(
-            cols,
-            sf,
-            (v) => {
-              const c = innerCall(v)
-              return c ? short(c.expression.getText(sf)) : ""
-            },
-            (t) =>
-              /\.references\(\s*(?:\(\)\s*(?::[^=]+)?=>)\s*([\w$]+)/.exec(
-                t
-              )?.[1] ?? null
-          )
-        : { fields: [], refs: [] }
-    facts.tables.push({
-      ...body,
-      // Drizzle refs name the variable; resolved once all tables are known.
-      refs: body.refs.map((r) => ({ ...r, table: `$${r.table}` })),
-      local,
-      name: name.text,
-      line,
-      source: "drizzle",
-    })
-    return
-  }
-  if (fn === "model" && callee && /^(mongoose|model)$/.test(callee.root)) {
-    const [name, schema] = args
-    if (!name || !ts.isStringLiteralLike(name)) return
-    const body =
-      schema && ts.isIdentifier(schema)
-        ? mongooseSchema(findInitializer(sf, schema.text), sf)
-        : mongooseSchema(schema, sf)
-    facts.tables.push({
-      ...body,
-      local,
-      name: name.text,
-      line,
-      source: "mongoose",
-    })
-  }
-}
-
-function findInitializer(sf: ts.SourceFile, name: string) {
-  for (const st of sf.statements) {
-    if (!ts.isVariableStatement(st)) continue
-    for (const d of st.declarationList.declarations) {
-      if (ts.isIdentifier(d.name) && d.name.text === name) return d.initializer
+  const make = (n: ts.Expression, local: ReadonlySet<string>): Value => {
+    if (ts.isStringLiteralLike(n)) return { is: "text", text: n.text }
+    if (ts.isIdentifier(n)) {
+      return local.has(n.text)
+        ? { is: "name", name: n.text, local: true }
+        : { is: "name", name: n.text }
     }
-  }
-  return undefined
-}
-
-function mongooseSchema(value: ts.Expression | undefined, sf: ts.SourceFile) {
-  const v = value && unwrap(value)
-  const arg =
-    v && ts.isNewExpression(v) && v.arguments?.[0] && unwrap(v.arguments[0])
-  if (!arg || !ts.isObjectLiteralExpression(arg))
-    return { fields: [], refs: [] }
-  return objectFields(
-    arg,
-    sf,
-    (x) => {
-      const text = x.getText(sf)
-      const named = /\btype:\s*([\w.]+)/.exec(text)?.[1] ?? text
-      // `mongoose.Schema.Types.ObjectId` says no more than its last word.
-      const type = /^[\w.]+$/.test(named) ? named.split(".").pop()! : named
-      return short(text.startsWith("[") && type !== text ? `${type}[]` : type)
-    },
-    (t) => /\bref:\s*["'`]([^"'`]+)/.exec(t)?.[1] ?? null
-  )
-}
-
-/** `defineSchema({ … })`, wherever in the file it is. */
-function readSchemas(
-  node: ts.Node,
-  facts: FileFacts,
-  lineOf: (n: ts.Node) => number,
-  sf: ts.SourceFile
-) {
-  if (
-    ts.isCallExpression(node) &&
-    ts.isIdentifier(node.expression) &&
-    node.expression.text === "defineSchema" &&
-    node.arguments[0]
-  ) {
-    const obj = unwrap(node.arguments[0])
-    if (ts.isObjectLiteralExpression(obj)) {
-      for (const p of obj.properties) {
+    if (ts.isPropertyAccessExpression(n)) {
+      return { is: "member", of: read(n.expression, local), name: n.name.text }
+    }
+    if (
+      ts.isElementAccessExpression(n) &&
+      ts.isStringLiteralLike(n.argumentExpression)
+    ) {
+      const name = n.argumentExpression.text
+      return { is: "member", of: read(n.expression, local), name }
+    }
+    const spec = requireSpec(n)
+    if (spec) return { is: "module", spec }
+    if (ts.isCallExpression(n) || ts.isNewExpression(n)) {
+      return {
+        is: "call",
+        callee: read(n.expression, local),
+        args: (n.arguments ?? []).map((a) =>
+          ts.isSpreadElement(a)
+            ? { is: "opaque", what: "spread arguments" }
+            : read(a, local)
+        ),
+        line: lineOf(n),
+      }
+    }
+    if (ts.isObjectLiteralExpression(n)) {
+      const out: Extract<Value, { is: "record" }> = {
+        is: "record",
+        entries: [],
+        spreads: [],
+      }
+      for (const p of n.properties) {
         if (ts.isSpreadAssignment(p)) {
-          const e = unwrap(p.expression)
-          facts.schemaRefs.push({
-            name: "*",
-            local: ts.isIdentifier(e) ? e.text : "",
-          })
+          out.spreads.push(read(p.expression, local))
           continue
         }
-        const name = p.name && keyText(p.name)
-        if (!name) continue
-        if (ts.isShorthandPropertyAssignment(p)) {
-          facts.schemaRefs.push({ name, local: name })
-        } else if (ts.isPropertyAssignment(p)) {
-          const v = unwrap(p.initializer)
-          const t = convexTable(v, sf)
-          if (t) facts.tables.push({ ...t, local: "", name, line: lineOf(p) })
-          else if (ts.isIdentifier(v)) {
-            facts.schemaRefs.push({ name, local: v.text })
-          }
+        const key = keyText(p.name)
+        const value: Value = ts.isPropertyAssignment(p)
+          ? read(p.initializer, local)
+          : ts.isShorthandPropertyAssignment(p)
+            ? read(p.name, local)
+            : { is: "function", gives: null }
+        // A computed key adds something; what it is called is not known.
+        if (key === null)
+          out.spreads.push({ is: "opaque", what: "a computed name" })
+        else out.entries.push({ key, value, line: lineOf(p) })
+      }
+      return out
+    }
+    if (ts.isArrayLiteralExpression(n)) {
+      return { is: "list", items: n.elements.map((e) => read(e, local)) }
+    }
+    if (ts.isBinaryExpression(n)) {
+      const op = n.operatorToken.kind
+      if (
+        op === ts.SyntaxKind.BarBarToken ||
+        op === ts.SyntaxKind.QuestionQuestionToken
+      ) {
+        return {
+          is: "either",
+          options: [read(n.left, local), read(n.right, local)],
         }
       }
     }
+    if (ts.isConditionalExpression(n)) {
+      return {
+        is: "either",
+        options: [read(n.whenTrue, local), read(n.whenFalse, local)],
+      }
+    }
+    if (ts.isArrowFunction(n) || ts.isFunctionExpression(n)) {
+      const names = new Set(local)
+      for (const p of n.parameters) {
+        for (const x of bindingNames(p.name)) names.add(x)
+      }
+      if (!ts.isBlock(n.body))
+        return { is: "function", gives: read(n.body, names) }
+      const only = n.body.statements.length === 1 ? n.body.statements[0] : null
+      const given = only && ts.isReturnStatement(only) ? only.expression : null
+      return { is: "function", gives: given ? read(given, names) : null }
+    }
+    if (ts.isNumericLiteral(n) || ts.isRegularExpressionLiteral(n)) {
+      return { is: "literal", text: n.text }
+    }
+    if (ts.isTemplateExpression(n)) {
+      const parts: Value[] = [{ is: "text", text: n.head.text }]
+      for (const s of n.templateSpans) {
+        parts.push(read(s.expression, local))
+        parts.push({ is: "text", text: s.literal.text })
+      }
+      return { is: "joined", parts }
+    }
+    if (n.kind === ts.SyntaxKind.TrueKeyword)
+      return { is: "literal", text: "true" }
+    if (n.kind === ts.SyntaxKind.FalseKeyword)
+      return { is: "literal", text: "false" }
+    if (n.kind === ts.SyntaxKind.NullKeyword)
+      return { is: "literal", text: "null" }
+    return { is: "opaque", what: ts.SyntaxKind[n.kind] }
   }
-  ts.forEachChild(node, (c) => readSchemas(c, facts, lineOf, sf))
+  return read
 }

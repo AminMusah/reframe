@@ -156,6 +156,41 @@ export class Gaps {
     )
   }
 
+  someFields(database: string, table: string, at: Evidence) {
+    this.add(
+      "nothing-found",
+      database,
+      "partial",
+      table,
+      at,
+      (tables) =>
+        `${tables.join(", ")} may have more fields than shown: some come from code that could not be followed.`
+    )
+  }
+
+  notRead(database: string, what: string, at: Evidence) {
+    this.add(
+      "nothing-found",
+      database,
+      `read ${what}`,
+      what,
+      at,
+      () => `Could not read ${what}, so something may be missing.`
+    )
+  }
+
+  noDatabase(library: string, at: Evidence) {
+    this.add(
+      "nothing-found",
+      PROJECT,
+      library,
+      library,
+      at,
+      () =>
+        `${library} tables are declared, but no code was found that connects to a database, so they are not shown.`
+    )
+  }
+
   otherModels(database: string, at: Evidence) {
     this.add(
       "nothing-found",
@@ -186,18 +221,6 @@ export class Gaps {
       at,
       (names) =>
         `Reframe does not know what these packages do: ${names.sort().join(", ")}. If one connects to something, it is not on the map.`
-    )
-  }
-
-  noDatabase(library: string, at: Evidence) {
-    this.add(
-      "nothing-found",
-      PROJECT,
-      library,
-      library,
-      at,
-      () =>
-        `${library} tables are declared, but no code was found that connects to a database, so they are not shown.`
     )
   }
 
