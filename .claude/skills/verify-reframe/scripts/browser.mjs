@@ -20,6 +20,12 @@ export async function canvasReady(page) {
   await page
     .getByText("Loading scene")
     .waitFor({ state: "hidden", timeout: 30_000 })
+  // The text may not be there yet either.
+  await page.waitForFunction(
+    () => window.__reframe?.api.getAppState().isLoading === false,
+    undefined,
+    { timeout: 30_000 }
+  )
 }
 
 export async function visit(url) {
