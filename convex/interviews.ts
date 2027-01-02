@@ -125,7 +125,7 @@ export const submitAnswer = mutation({
       })
     }
     await ctx.db.patch(id, {
-      turns: [...interview.turns, { role: "user", answer }],
+      turns: [...leaveOut(interview.turns), { role: "user", answer }],
       status: "thinking",
       lastError: undefined,
     })
@@ -177,7 +177,8 @@ export const rewind = mutation({
       .collect()
     for (const brief of briefs) await ctx.db.delete(brief._id)
     await ctx.db.patch(id, {
-      turns: interview.turns.slice(0, turnIndex),
+      // What it changed in the drawing then is not done again.
+      turns: leaveOut(interview.turns.slice(0, turnIndex)),
       status: "awaiting_answer",
       lastError: undefined,
     })
@@ -221,8 +222,81 @@ export const appendAssistantTurn = internalMutation({
 })
 
 /**
- * An accepted agent edit becomes the interview's new baseline: the pinned
- * hash, graph, and PNG move to the edited drawing, so no restart is needed.
+ * The interviewer's change to the drawing (`made`), or its undo. Every page
+ * that has the interview open may come with one; this takes the first that was
+ * made from the version the drawing has now. The new version, the decision and
+ * what the interview is about change together, and only after that does the
+ * page show it: a page that dies has either done all of it or nothing.
+ * False when it was not taken. Then the file is gone.
+ */
+export const changeDrawing = mutation({
+  args: {
+    id: v.id("interviews"),
+    turnIndex: v.number(),
+    made: v.boolean(),
+    /** The version it was made from; null is the empty drawing. */
+    from: v.union(v.id("_storage"), v.null()),
+    storageId: v.id("_storage"),
+    sceneHash: v.string(),
+    graph: v.string(),
+  },
+  handler: async (
+    ctx,
+    { id, turnIndex, made, from, storageId, sceneHash, graph }
+  ): Promise<boolean> => {
+    const interview = await ownedInterview(ctx, id)
+    const project = await ctx.db.get(interview.projectId)
+    const turn = interview.turns[turnIndex]
+    const open =
+      project?.ownerId === interview.ownerId &&
+      interview.status === "awaiting_answer" &&
+      hasChange(turn) &&
+      // A change belongs to the question that is open; an undo may come later.
+      (made
+        ? !turn.applied && turnIndex === interview.turns.length - 1
+        : !!turn.applied)
+    if (!project || !open || (project.sceneFileId ?? null) !== from) {
+      await deleteFile(ctx, storageId)
+      return false
+    }
+    await requireFree(ctx, storageId)
+    await ctx.db.patch(project._id, {
+      sceneFileId: storageId,
+      sceneHash,
+      updatedAt: Date.now(),
+    })
+    await ctx.db.patch(id, {
+      sceneHash,
+      graph,
+      turns: markChange(interview.turns, made, turnIndex),
+    })
+    if (from) await deleteFile(ctx, from)
+    return true
+  },
+})
+
+/** A picture of the drawing that the interview is about, unless that moved on. */
+export const setPicture = mutation({
+  args: {
+    id: v.id("interviews"),
+    sceneHash: v.string(),
+    pngFileId: v.id("_storage"),
+  },
+  handler: async (ctx, { id, sceneHash, pngFileId }) => {
+    const interview = await ownedInterview(ctx, id)
+    if (interview.sceneHash !== sceneHash) {
+      await deleteFile(ctx, pngFileId)
+      return
+    }
+    await requireFree(ctx, pngFileId, id)
+    await ctx.db.patch(id, { pngFileId })
+    if (interview.pngFileId) await deleteFile(ctx, interview.pngFileId)
+  },
+})
+
+/**
+ * Pin the interview to the drawing as it is now: hash, graph and PNG. Tabs from
+ * before `changeDrawing` also report a change they made this way, and name it.
  */
 export const rebase = mutation({
   args: {
@@ -239,14 +313,16 @@ export const rebase = mutation({
       sceneHash,
       graph,
       ...(pngFileId ? { pngFileId } : {}),
-      turns: markChange(interview.turns, true, turnIndex),
+      ...(turnIndex !== undefined && {
+        turns: markChange(interview.turns, true, turnIndex),
+      }),
     })
     if (pngFileId && interview.pngFileId)
       await deleteFile(ctx, interview.pngFileId)
   },
 })
 
-/** The author undid the edit; record it so the transcript shows the decision. */
+/** An undo by a tab from before `changeDrawing`, which does both in one step. */
 export const rejectEdit = mutation({
   args: { id: v.id("interviews"), turnIndex: v.optional(v.number()) },
   handler: async (ctx, { id, turnIndex }) => {
@@ -257,17 +333,29 @@ export const rejectEdit = mutation({
   },
 })
 
-/** Record the author's decision on the change carried by a turn (default: the last one). */
-function markChange(
-  turns: Doc<"interviews">["turns"],
-  applied: boolean,
-  turnIndex?: number
-) {
+type Turns = Doc<"interviews">["turns"]
+type Change = Extract<Turns[number], { applied?: boolean }>
+
+const hasChange = (t: Turns[number] | undefined): t is Change =>
+  t?.role === "assistant" &&
+  (t.kind === "edit" ||
+    t.kind === "sketch" ||
+    (t.kind === "question" && !!t.ops?.length))
+
+/** Record whether the change carried by a turn (default: the last one) is in the drawing. */
+function markChange(turns: Turns, applied: boolean, turnIndex?: number): Turns {
   const i = turnIndex ?? turns.length - 1
   const t = turns[i]
-  if (!t || t.role !== "assistant" || t.kind === "done") return turns
-  if (t.kind === "question" && !(t.ops && t.ops.length)) return turns
+  if (!hasChange(t)) return turns
   return [...turns.slice(0, i), { ...t, applied }, ...turns.slice(i + 1)]
+}
+
+/** The interview goes on: a change that no page has made yet is not made later. */
+const leaveOut = (turns: Turns) => {
+  const last = turns[turns.length - 1]
+  return hasChange(last) && last.applied === undefined
+    ? markChange(turns, false)
+    : turns
 }
 
 /** A picture that was sent only to be redrawn. False when it is in use. */

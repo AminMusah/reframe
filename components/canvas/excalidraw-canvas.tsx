@@ -8,6 +8,7 @@ import {
   useHandleLibrary,
 } from "@excalidraw/excalidraw"
 import "@excalidraw/excalidraw/index.css"
+import type { ExcalidrawElement } from "@excalidraw/excalidraw/element/types"
 import type {
   AppState,
   ExcalidrawImperativeAPI,
@@ -18,7 +19,11 @@ import { useTheme } from "next-themes"
 import * as React from "react"
 
 import type { Id } from "@/convex/_generated/dataModel"
-import { useAutosave } from "@/hooks/use-autosave"
+import {
+  useAutosave,
+  type DrawingOwner,
+  type Snapshot,
+} from "@/hooks/use-autosave"
 import type { SaveStatus } from "@/lib/autosave"
 import { libraryAdapter } from "@/lib/library-store"
 import type { SerializedScene } from "@/lib/serializer"
@@ -32,7 +37,7 @@ import { NEW_ARROWS } from "@/lib/edits/route"
 import { serializeScene } from "@/lib/serializer"
 
 import { Chrome, type ChromeDialog } from "./chrome"
-import { keepLoading, loadScene } from "./load-scene"
+import { keepLoading, loadSaved, loadScene } from "./load-scene"
 import { RescuedNote } from "./rescued-note"
 
 export { PANEL }
@@ -54,14 +59,16 @@ export type CanvasProps = {
   panelBadge?: string | null
   onStatus?: (status: SaveStatus) => void
   onScene?: (scene: SerializedScene | null, sceneHash: string | null) => void
-  onApi?: (api: ExcalidrawImperativeAPI | null) => void
-  /** A newer drawing took the place of the one that was on the canvas. */
+  onApi?: (api: ExcalidrawImperativeAPI | null, owner: DrawingOwner) => void
+  /** Another version took the place of the one that was on the canvas. */
   onReplaced?: () => void
 }
 
-/** Loading, or a shape or a text is half done. */
+/** Loading, or a shape or a text is half done or held with the mouse. */
 const isBusy = (s: AppState) =>
-  s.isLoading || !!(s.editingTextElement ?? s.newElement ?? s.multiElement)
+  s.isLoading ||
+  s.cursorButton === "down" ||
+  !!(s.editingTextElement ?? s.newElement ?? s.multiElement)
 
 /**
  * Fit the drawing when the saved viewport cannot be trusted to show it: small
@@ -79,6 +86,62 @@ function fitIfNeeded(api: ExcalidrawImperativeAPI) {
     })
 }
 
+const seesAny = (
+  { scrollX, scrollY, zoom, width, height }: AppState,
+  elements: readonly ExcalidrawElement[]
+) =>
+  elements.some((el) => {
+    const x = (el.x + scrollX) * zoom.value
+    const y = (el.y + scrollY) * zoom.value
+    return (
+      x < width &&
+      y < height &&
+      x + el.width * zoom.value > 0 &&
+      y + el.height * zoom.value > 0
+    )
+  })
+
+/**
+ * Another version in the place of this one. Whoever looks at it keeps their
+ * view and selection, unless all that they saw is gone.
+ */
+function replaceDrawing(
+  api: ExcalidrawImperativeAPI,
+  { elements, files }: Pick<Snapshot, "elements" | "files">
+) {
+  const before = api.getSceneElements()
+  const state = api.getAppState()
+  const there = new Set(elements.map((el) => el.id))
+  const still = <T,>(ids: Readonly<Record<string, T>>) =>
+    Object.fromEntries(Object.entries(ids).filter(([id]) => there.has(id)))
+  api.addFiles(Object.values(files))
+  api.updateScene({
+    elements,
+    appState: {
+      selectedElementIds: still(state.selectedElementIds) as Record<
+        string,
+        true
+      >,
+      selectedGroupIds: {},
+      editingGroupId: null,
+      selectedLinearElement: null,
+    },
+    captureUpdate: CaptureUpdateAction.NEVER,
+  })
+  // Undo would bring the other version back into this one.
+  api.history.clear()
+  if (
+    elements.length &&
+    (!before.length || seesAny(state, before)) &&
+    !seesAny(state, elements)
+  )
+    void api.setViewport({
+      target: api.getSceneElements(),
+      fit: "scale-down",
+      offsets: { ui: true },
+    })
+}
+
 export default function ExcalidrawCanvas({
   projectId,
   project,
@@ -91,9 +154,27 @@ export default function ExcalidrawCanvas({
   onReplaced,
 }: CanvasProps) {
   const { resolvedTheme } = useTheme()
-  const { onChange, status, scene, sceneHash, savedIn, prime, held, getState } =
-    useAutosave(projectId)
   const apiRef = React.useRef<ExcalidrawImperativeAPI | null>(null)
+  // A change that the server took: by the interviewer, or its undo.
+  const show = React.useCallback((snapshot: Snapshot): Snapshot => {
+    const api = apiRef.current
+    if (!api) return snapshot
+    api.updateScene({
+      elements: snapshot.elements,
+      captureUpdate: CaptureUpdateAction.IMMEDIATELY,
+    })
+    return { ...snapshot, elements: api.getSceneElementsIncludingDeleted() }
+  }, [])
+  const {
+    onChange,
+    status,
+    scene,
+    sceneHash,
+    savedIn,
+    outdated,
+    prime,
+    owner,
+  } = useAutosave(projectId, project.sceneFileId, show)
   const [dialog, setDialog] = React.useState<ChromeDialog>(null)
 
   React.useEffect(() => onStatus?.(status), [onStatus, status])
@@ -113,10 +194,10 @@ export default function ExcalidrawCanvas({
     return () => void (left.current = true)
   }, [])
 
-  // Read once on mount; later project updates are our own saves echoing back.
+  // Read once on mount; a later version of someone else takes its place below.
   const initialData = React.useMemo(
     () => async () => {
-      const before = held()
+      const before = owner.held()
       const loaded = await keepLoading(
         () => loadScene(projectId, current.current, before),
         () => left.current,
@@ -146,22 +227,20 @@ export default function ExcalidrawCanvas({
   const [api, setApi] = React.useState<ExcalidrawImperativeAPI | null>(null)
   const apiReady = api !== null
 
-  // The work here went to a drawing of its own, and this one has newer work:
-  // that takes its place in the canvas, so whatever else is open stays as it
-  // is. Only once all of it is saved there and nothing is half done.
-  const [busy, setBusy] = React.useState(true)
-  const outdated = savedIn !== projectId && status === "saved" && !busy
+  // The server has a version that was never here. It takes the place of this
+  // one in the canvas, so whatever else is open stays as it is.
+  const { sceneFileId } = project
   React.useEffect(() => {
     if (!outdated || !api) return
     let over = false
     void (async () => {
       const loaded = await keepLoading(
-        () => loadScene(projectId, current.current, null),
+        () => loadSaved(projectId, current.current),
         () => over,
         () => {}
       )
       // Drawn on meanwhile: that is saved first, and then this runs again.
-      if (!loaded || isBusy(api.getAppState()) || getState().status !== "saved")
+      if (!loaded || isBusy(api.getAppState()) || !owner.getState().outdated)
         return
       const { data, dirty, basedOn } = loaded
       const elements = restoreElements(data?.elements, null, {
@@ -170,28 +249,11 @@ export default function ExcalidrawCanvas({
       })
       // Before the canvas has it, or it would pass for an edit.
       prime({ ...data, elements }, dirty, basedOn)
-      const { scrollX = 0, scrollY = 0, zoom } = data?.appState ?? {}
-      api.addFiles(Object.values(data?.files ?? {}))
-      api.updateScene({
-        elements,
-        appState: {
-          scrollX,
-          scrollY,
-          zoom: zoom ?? api.getAppState().zoom,
-          selectedElementIds: {},
-          selectedGroupIds: {},
-          editingGroupId: null,
-          selectedLinearElement: null,
-        },
-        captureUpdate: CaptureUpdateAction.NEVER,
-      })
-      // Undo would bring the other drawing back into this one.
-      api.history.clear()
-      fitIfNeeded(api)
+      replaceDrawing(api, { elements, files: data?.files ?? {} })
       onReplaced?.()
     })()
     return () => void (over = true)
-  }, [api, getState, onReplaced, outdated, prime, projectId])
+  }, [api, onReplaced, outdated, owner, prime, projectId, sceneFileId])
 
   // Installs libraries arriving via #addLibrary (from libraries.excalidraw.com)
   // and persists the library in this browser.
@@ -250,13 +312,13 @@ export default function ExcalidrawCanvas({
       <Excalidraw
         initialData={initialData}
         onChange={(elements, appState, files) => {
-          setBusy(isBusy(appState))
           onChange(elements, appState, files)
+          owner.setBusy(isBusy(appState))
         }}
         onExcalidrawAPI={(api) => {
           apiRef.current = api
           setApi(api)
-          onApi?.(api)
+          onApi?.(api, owner)
           if (process.env.NODE_ENV === "development") {
             // Test hook: replay edit ops against the live canvas (see scripts/).
             void import("@excalidraw/excalidraw").then((m) => {

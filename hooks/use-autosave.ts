@@ -25,19 +25,29 @@ import {
   type SerializedScene,
 } from "@/lib/serializer"
 
-type Snapshot = {
+export type Snapshot = {
   elements: readonly ExcalidrawElement[]
   appState: Partial<AppState>
   files: BinaryFiles
 }
 
-/** Connects the canvas to the owner of its unsaved work (lib/autosave.ts). */
-export function useAutosave(projectId: Id<"projects">) {
+export type DrawingOwner = Autosave<Snapshot, SerializedScene>
+
+/**
+ * Connects the canvas to the owner of its unsaved work (lib/autosave.ts).
+ * `sceneFileId` is the version the server has; `show` puts a drawing on the
+ * canvas and gives it back as it is there.
+ */
+export function useAutosave(
+  projectId: Id<"projects">,
+  sceneFileId: string | undefined,
+  show: (snapshot: Snapshot) => Snapshot
+) {
   const generateUploadUrl = useMutation(api.projects.generateUploadUrl)
   const saveScene = useMutation(api.projects.saveScene)
 
   const [autosave] = React.useState(() =>
-    openDrawings.get<Autosave<Snapshot, SerializedScene>>(projectId, () =>
+    openDrawings.get<DrawingOwner>(projectId, () =>
       createAutosave<Snapshot, SerializedScene>({
         id: projectId,
         version: (s) => getSceneVersion(s.elements),
@@ -82,14 +92,14 @@ export function useAutosave(projectId: Id<"projects">) {
       })
     )
   )
-  const { status, scene, sceneHash, savedIn } = React.useSyncExternalStore(
-    autosave.subscribe,
-    autosave.getState
-  )
+  const { status, scene, sceneHash, savedIn, outdated } =
+    React.useSyncExternalStore(autosave.subscribe, autosave.getState)
 
   React.useEffect(() => {
     openDrawings.keep(projectId, autosave)
-    autosave.resume()
+    autosave.resume(show)
+    // Until the canvas says that it has loaded.
+    autosave.setBusy(true)
     // The page going away leaves no time to upload, but this browser can keep it.
     const onVisibility = () =>
       document.visibilityState === "hidden" && autosave.persist()
@@ -100,7 +110,12 @@ export function useAutosave(projectId: Id<"projects">) {
       document.removeEventListener("visibilitychange", onVisibility)
       autosave.close()
     }
-  }, [autosave, projectId])
+  }, [autosave, projectId, show])
+
+  React.useEffect(
+    () => autosave.serverHas(sceneFileId ?? null),
+    [autosave, sceneFileId]
+  )
 
   const prime = React.useCallback(
     (
@@ -140,8 +155,8 @@ export function useAutosave(projectId: Id<"projects">) {
     scene,
     sceneHash,
     savedIn,
+    outdated,
     prime,
-    held: autosave.held,
-    getState: autosave.getState,
+    owner: autosave,
   }
 }

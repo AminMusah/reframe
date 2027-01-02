@@ -27,13 +27,32 @@ export async function loadScene(
 ): Promise<LoadedScene | null> {
   if (held) return { data: parse(held.json), dirty: held.dirty }
   const mirror = readMirror(projectId)
-  const server = [project.sceneFileId ?? null]
-  const current =
-    project.sceneFileId && mirror?.basedOn?.includes(project.sceneFileId)
-  if (mirror && (mirror.dirty || current)) {
+  if (mirror?.dirty) {
     const data = parse(mirror.json)
-    const basedOn = mirror.basedOn ?? server
-    if (data) return { data, dirty: mirror.dirty, basedOn }
+    const basedOn = mirror.basedOn ?? [project.sceneFileId ?? null]
+    if (data) return { data, dirty: true, basedOn }
+  }
+  return loadSaved(projectId, project)
+}
+
+/**
+ * The version the server has. For a page that is open already: unsaved work in
+ * this browser is then another tab's, which saves it itself.
+ */
+export async function loadSaved(
+  projectId: string,
+  project: ProjectScene
+): Promise<LoadedScene | null> {
+  const mirror = readMirror(projectId)
+  const server = [project.sceneFileId ?? null]
+  if (
+    mirror &&
+    !mirror.dirty &&
+    project.sceneFileId &&
+    mirror.basedOn?.includes(project.sceneFileId)
+  ) {
+    const data = parse(mirror.json)
+    if (data) return { data, dirty: false, basedOn: mirror.basedOn }
   }
   if (project.sceneUrl) {
     try {

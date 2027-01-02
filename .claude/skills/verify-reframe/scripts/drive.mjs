@@ -82,6 +82,50 @@ const pressable = (locator) =>
     () => false
   )
 
+/** The interviewer goes on, with a change to the drawing. Needs no key this way. */
+const goesOn = (projectId, label, question = {}) => {
+  const asked = rows("interviews")
+    .filter((row) => row.projectId === projectId)
+    .sort((a, b) => b.createdAt - a.createdAt)[0]
+  const place = { relative: "right", of: "r1" }
+  const turn = {
+    ...asked.turns[0],
+    text: `What is in ${label}?`,
+    change: `Added ${label}`,
+    ops: [{ op: "add", ref: "new1", type: "rectangle", label, place }],
+    ...question,
+  }
+  delete turn.applied
+  try {
+    const args = JSON.stringify({ id: asked._id, turn })
+    convex("run", "interviews:appendAssistantTurn", args)
+  } catch {
+    // As in `add`; what waits for the question sees whether it is there.
+  }
+  return () => rows("interviews").find((row) => row._id === asked._id)
+}
+const labels = (page) =>
+  page.evaluate(() =>
+    window.__reframe.api
+      .getSceneElements()
+      .flatMap((e) => (e.type === "text" ? [e.text] : []))
+  )
+const same = (a, b) => `${a}` === `${b}`
+/** Uploads of a device wait until told: a slow connection. */
+const hold = async (device) => {
+  let go
+  const gate = new Promise((r) => (go = r))
+  const wait = async (r) => {
+    await gate
+    await r.continue().catch(() => {})
+  }
+  await device.context.route(UPLOAD, wait)
+  return async () => {
+    go()
+    await device.context.unroute(UPLOAD, wait)
+  }
+}
+
 const ids = async (device) => (await device.shapes()).map((s) => s.id)
 
 const UPLOAD = /\/api\/storage\/upload/
@@ -170,15 +214,16 @@ const journeys = {
     await me.draw(380)
     const first = await savedAgain(id)
     const other = await me.elsewhere()
+    let letGo = await hold(me)
+    await me.draw(740)
+    const mine = await ids(me)
     await other.draw(560)
     const second = await savedAgain(id, first)
     const theirs = await ids(other)
-
-    await me.draw(740)
-    const mine = await ids(me)
+    await letGo()
     const rescued = await rescuedFrom(id, [id])
     await proof.see(
-      "drawing on, on a device that has not seen that, makes a second drawing",
+      "drawing on both before either is saved makes a second drawing",
       rescued && saved(id).sceneFileId === second,
       undefined,
       rescued
@@ -310,10 +355,12 @@ const journeys = {
     await other.page.reload()
     await other.ready()
     const was = saved(id).sceneFileId
+    letGo = await hold(me)
+    await me.draw(900, 450)
     await other.draw(900)
     await savedAgain(id, was)
     const ten = drawingsWith(id).map((p) => p._id)
-    await me.draw(900, 450)
+    await letGo()
     const eleventh = await rescuedFrom(id, ten)
     await note(me).waitFor()
     await me.openList()
@@ -350,10 +397,12 @@ const journeys = {
     await page.reload()
     await me.ready()
     const last = saved(id).sceneFileId
-    await other.draw(560, 200)
-    await savedAgain(id, last)
+    letGo = await hold(me)
     await me.draw(740, 200)
     const kept20 = await ids(me)
+    await other.draw(560, 200)
+    await savedAgain(id, last)
+    await letGo()
     const full = await poll(me.saveLabel, (l) => /No room/.test(l), 20_000)
     await proof.see(
       "with 20 drawings it says that one has to be deleted first",
@@ -395,26 +444,20 @@ const journeys = {
     ask(id)
     const other = await me.elsewhere()
     await other.page.getByText("Who signs in here?").waitFor()
-    await other.draw(380, 450)
-    await savedAgain(id, first)
-    const theirs = await ids(other)
 
     // An answer is half typed when the newer drawing arrives.
-    let go
-    const gate = new Promise((r) => (go = r))
-    await me.context.route(UPLOAD, async (r) => {
-      await gate
-      await r.continue()
-    })
+    let letGo = await hold(me)
     await me.draw(560)
     await page.getByRole("button", { name: /^Something else/ }).click()
     await page.keyboard.type("Customers sign in, but")
-    go()
+    await other.draw(380, 450)
+    await savedAgain(id, first)
+    const theirs = await ids(other)
+    await letGo()
     await poll(
       () => ids(me),
       (now) => `${now}` === `${theirs}`
     )
-    await me.context.unroute(UPLOAD)
     const before = saved(id).sceneFileId
     await page.keyboard.type(" staff use a code")
     const box = page.getByPlaceholder(/^Say it in your own words/)
@@ -461,78 +504,246 @@ const journeys = {
       page
     )
 
-    // The interviewer changes the older drawing: that goes along with it.
-    const about = saved(id).sceneHash
+    // Work here is not saved yet, and the drawing is changed elsewhere. Then the
+    // interviewer wants to change it.
+    letGo = await hold(me)
+    await me.draw(560, 600)
+    const mine = await ids(me)
     await other.draw(380, 600)
     await savedAgain(id, before)
     const newer = await ids(other)
     await other.close()
     const known = drawingsWith(id).map((p) => p._id)
-    const sceneHash = saved(id).sceneHash
-    const shop = {
-      text: "What is in the box?",
-      change: "Added a shop",
-      ops: [
-        {
-          op: "add",
-          ref: "new1",
-          type: "rectangle",
-          label: "Shop",
-          place: { relative: "right", of: "r1" },
-        },
-      ],
-    }
-    ask(id, shop, about)
-    await page.getByText("Drawing updated").waitFor()
-    const withShop = await ids(me)
-    const rescued = await rescuedFrom(id, known)
-    await poll(
-      () => ids(me),
-      (now) => `${now}` === `${newer}`
-    )
+    const asked = goesOn(id, "Shop")
+    await page.getByText("What is in Shop?").waitFor()
     await page.waitForTimeout(4000)
     await proof.see(
-      "a change by the interviewer is in the other version only, and not made twice",
-      withShop.length > 2 &&
-        `${await ids(me)}` === `${newer}` &&
-        saved(id).sceneHash === sceneHash &&
-        drawingsWith(id).length === known.length + 1 &&
-        !(await page.getByText("Drawing updated").isVisible()),
-      page,
-      { withShop: withShop.length, newer: newer.length }
-    )
-    // The model answers about the drawing it saw, after the newer one arrived.
-    const asked = rows("interviews")
-      .filter((row) => row.projectId === id)
-      .sort((a, b) => b.createdAt - a.createdAt)[0]
-    const file = saved(id).sceneFileId
-    const turn = { ...asked.turns[0], ...shop, text: "Who runs the shop?" }
-    delete turn.applied
-    try {
-      const args = JSON.stringify({ id: asked._id, turn })
-      convex("run", "interviews:appendAssistantTurn", args)
-    } catch {
-      // As in `add`; the next line sees whether it is there.
-    }
-    await page.getByText("Who runs the shop?").waitFor()
-    await page.getByText(/^Not changed: this was meant for/).waitFor()
-    await page.waitForTimeout(3000)
-    await proof.see(
-      "a change meant for the other version is left out, and it says so",
-      `${await ids(me)}` === `${newer}` && saved(id).sceneFileId === file,
+      "a change by the interviewer waits for what is unsaved here",
+      same(await ids(me), mine) &&
+        (await page.getByText("Updating the drawing…").isVisible()),
       page
+    )
+    await letGo()
+    const rescued = await rescuedFrom(id, known)
+    await page.getByText("Drawing updated").waitFor()
+    await page.waitForTimeout(4000)
+    const withShop = await ids(me)
+    const made = asked().turns.at(-1)
+    await proof.see(
+      "it is made once, in the newer drawing, and the interview is about that",
+      newer.every((shape) => withShop.includes(shape)) &&
+        (await labels(page)).filter((text) => text === "Shop").length === 1 &&
+        made.applied === true &&
+        asked().sceneHash === saved(id).sceneHash &&
+        drawingsWith(id).length === known.length + 1,
+      page,
+      { newer: newer.length, withShop: withShop.length, made }
     )
     await link.click()
     await page.waitForURL((u) => u.href.includes(rescued._id))
     await me.ready()
     await poll(
       () => ids(me),
-      (now) => now.length === withShop.length
+      (now) => same(now, mine)
     )
     await proof.see(
-      "the other version has it",
-      `${await ids(me)}` === `${withShop}`,
+      "the other version has what was drawn here, without that change",
+      same(await ids(me), mine),
       page
+    )
+  },
+
+  // Nobody draws on the second device; it is only left open.
+  async "two-devices-follow"({ proof, me }) {
+    const id = me.drawing()
+    await me.page
+      .getByRole("button", { name: /Load an example drawing/ })
+      .click()
+    await savedAgain(id)
+    await poll(me.saveLabel, (l) => l === "")
+    const other = await me.elsewhere()
+    await other.page.mouse.click(...(await other.edge(0)))
+    const looks = () =>
+      other.page.evaluate(() => {
+        const s = window.__reframe.api.getAppState()
+        const on = Object.keys(s.selectedElementIds)
+        return [s.scrollX, s.scrollY, s.zoom.value, ...on]
+      })
+    await other.page.mouse.wheel(0, 40)
+    await other.page.waitForTimeout(1000)
+    const looked = await looks()
+    await proof.see(
+      "a second device has the drawing open, with a shape selected",
+      looked.length === 4,
+      other.page,
+      looked
+    )
+    let file = saved(id).sceneFileId
+    await me.draw(300, 700)
+    file = await savedAgain(id, file)
+    const now = await ids(me)
+    await poll(
+      () => ids(other),
+      (there) => same(there, now)
+    )
+    await proof.see(
+      "it follows by itself, without a message, and the view and selection stay",
+      same(await ids(other), now) &&
+        same(await looks(), looked) &&
+        !(await note(other).isVisible()),
+      other.page,
+      { before: looked, after: await looks() }
+    )
+    for (let i = 0; i < 3; i++) await other.page.keyboard.press("Control+z")
+    await other.page.waitForTimeout(12_000)
+    await proof.see(
+      "undo there does nothing, and neither device saves it again",
+      same(await ids(other), now) && saved(id).sceneFileId === file,
+      other.page
+    )
+    await other.page.keyboard.press("Escape")
+    await other.draw(560, 700)
+    await savedAgain(id, file)
+    const both = await ids(other)
+    await poll(
+      () => ids(me),
+      (there) => same(there, both)
+    )
+    await proof.see(
+      "drawing on there goes on in the same drawing, and comes back here",
+      same(await ids(me), both) &&
+        both.length === now.length + 1 &&
+        drawingsWith(id).length === 1,
+      me.page
+    )
+    const where = (page) =>
+      page.evaluate(() =>
+        window.__reframe.api.getSceneElements().map((e) => [e.id, e.x, e.y])
+      )
+    await other.page.mouse.move(...(await other.edge(both.length - 1)))
+    await other.page.mouse.down()
+    file = saved(id).sceneFileId
+    await me.draw(820, 700)
+    await savedAgain(id, file)
+    await other.page.waitForTimeout(3000)
+    const held = await ids(other)
+    await other.page.mouse.up()
+    await poll(
+      () => ids(other),
+      (there) => there.length === both.length + 1
+    )
+    await proof.see(
+      "a shape that is held stays until it is let go, and then it follows",
+      same(held, both) && same(await where(other.page), await where(me.page)),
+      other.page,
+      {
+        held: held.length,
+        both: both.length,
+        there: await where(other.page),
+        here: await where(me.page),
+      }
+    )
+    await other.close()
+  },
+
+  async "interview-open-twice"({ proof, me }) {
+    const id = me.drawing()
+    await me.draw(380)
+    await savedAgain(id)
+    await poll(me.saveLabel, (l) => l === "")
+    ask(id)
+    const other = await me.elsewhere()
+    const tab = await me.context.newPage()
+    await tab.goto(me.page.url())
+    const pages = [me.page, other.page, tab]
+    for (const page of pages)
+      await page.getByText("Who signs in here?").waitFor()
+    await tab.waitForTimeout(1500)
+    const shop = ({ length }) => length === 1
+    const shops = (page) =>
+      labels(page).then((all) => all.filter((text) => text === "Shop"))
+
+    let asked = goesOn(id, "Shop")
+    for (const page of pages) {
+      await page.getByText("Drawing updated").waitFor()
+      await poll(() => shops(page), shop)
+    }
+    const undo = (page) =>
+      page.locator(".reframe-panel").getByRole("button", { name: "Undo" })
+    const offers = []
+    for (const page of pages) if (await undo(page).count()) offers.push(page)
+    // Longer than any of them waits before it saves or tries again.
+    await tab.waitForTimeout(12_000)
+    const seen = []
+    for (const page of pages) seen.push((await shops(page)).length)
+    await proof.see(
+      "two devices and a second tab: the change is made once, and nobody drew",
+      same(seen, [1, 1, 1]) && drawingsWith(id).length === 1,
+      pages.find((page) => page !== offers[0]),
+      { seen, drawings: drawingsWith(id).map((p) => p.name) }
+    )
+    let quiet = true
+    for (const page of pages)
+      for (const text of [
+        "The drawing changed since this interview started",
+        "This drawing was changed somewhere else too",
+      ])
+        quiet &&= !(await page.getByText(text).isVisible())
+    await proof.see("without a message or a warning on any of them", quiet)
+    await proof.see(
+      "one of them can undo it",
+      offers.length === 1,
+      offers[0],
+      offers.length
+    )
+    await undo(offers[0]).click()
+    for (const page of pages)
+      await poll(
+        () => shops(page),
+        (s) => !s.length
+      )
+    await tab.waitForTimeout(6000)
+    const left = []
+    for (const page of pages) left.push((await shops(page)).length)
+    await proof.see(
+      "the undo arrives on all, and the change does not come back",
+      same(left, [0, 0, 0]) &&
+        asked().turns.at(-1).applied === false &&
+        drawingsWith(id).length === 1,
+      pages.find((page) => page !== offers[0]),
+      left
+    )
+
+    // A page that stops in the middle of it.
+    await other.close()
+    await tab.close()
+    const letGo = await hold(me)
+    asked = goesOn(id, "Stock")
+    await me.page.getByText("Updating the drawing…").waitFor()
+    await me.page.waitForTimeout(3000)
+    const before = await labels(me.page)
+    await me.page.reload()
+    await letGo()
+    await me.ready()
+    await me.page.getByText("Drawing updated").waitFor()
+    await me.page.waitForTimeout(4000)
+    const stock = (await labels(me.page)).filter((text) => text === "Stock")
+    await proof.see(
+      "reloading while it is being made: it is made once",
+      !before.includes("Stock") &&
+        stock.length === 1 &&
+        asked().turns.at(-1).applied === true &&
+        drawingsWith(id).length === 1,
+      me.page,
+      { before, stock }
+    )
+    await me.page.reload()
+    await me.ready()
+    await me.page.waitForTimeout(5000)
+    await proof.see(
+      "and not again after another reload",
+      (await labels(me.page)).filter((text) => text === "Stock").length === 1,
+      me.page
     )
   },
 

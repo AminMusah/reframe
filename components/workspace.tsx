@@ -6,10 +6,11 @@ import { useSearchParams } from "next/navigation"
 import * as React from "react"
 
 import { Canvas } from "@/components/canvas"
-import { InterviewPanel, type Replaced } from "@/components/interview-panel"
+import { InterviewPanel, type Drawing } from "@/components/interview-panel"
 import { Button } from "@/components/ui/button"
 import { api } from "@/convex/_generated/api"
 import type { Id } from "@/convex/_generated/dataModel"
+import type { DrawingOwner } from "@/hooks/use-autosave"
 import { useNavigation } from "@/hooks/use-navigation"
 import type { SaveStatus } from "@/lib/autosave"
 import type { SerializedScene } from "@/lib/serializer"
@@ -57,19 +58,15 @@ function Project({ projectId }: { projectId: Id<"projects"> }) {
     []
   )
   // Here and not in the panel, which is there only while it is open.
-  const [replaced, setReplaced] = React.useState<Replaced>(null)
-  const pinned = React.useRef<string | null>(null)
-  React.useEffect(() => {
-    pinned.current = interview?.sceneHash ?? null
-  }, [interview])
-  const onReplaced = React.useCallback(
-    () => setReplaced({ pinned: pinned.current }),
+  const [replaced, setReplaced] = React.useState(0)
+  const onReplaced = React.useCallback(() => setReplaced((n) => n + 1), [])
+  const drawing = React.useRef<Drawing | null>(null)
+  const onApi = React.useCallback(
+    (api: ExcalidrawImperativeAPI | null, owner: DrawingOwner) => {
+      drawing.current = api && { api, owner }
+    },
     []
   )
-  const apiRef = React.useRef<ExcalidrawImperativeAPI | null>(null)
-  const onApi = React.useCallback((api: ExcalidrawImperativeAPI | null) => {
-    apiRef.current = api
-  }, [])
 
   if (!project) return null
 
@@ -92,7 +89,8 @@ function Project({ projectId }: { projectId: Id<"projects"> }) {
             projectName={project.name}
             scene={scene}
             sceneHash={sceneHash}
-            excalidrawApi={apiRef}
+            savedHash={project.sceneHash ?? null}
+            drawing={drawing}
             replaced={replaced}
           />
         }

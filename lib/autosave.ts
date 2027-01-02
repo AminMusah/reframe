@@ -21,6 +21,7 @@ class NoRoom extends Error {}
 export const IDLE_MS = 1500
 /** …but never longer than this after the first unsaved edit. */
 export const MAX_WAIT_MS = 10_000
+const BUSY_MS = 100
 
 export type AutosaveState<Scene> = {
   status: SaveStatus
@@ -33,6 +34,11 @@ export type AutosaveState<Scene> = {
    * newer drawing is loaded in its place.
    */
   savedIn: string
+  /**
+   * The server has a version of the drawing that was never here, and nothing
+   * here is unsaved or half done: that version can be shown now.
+   */
+  outdated: boolean
 }
 
 export type AutosaveDeps<Snapshot, Scene> = {
@@ -89,6 +95,7 @@ export function createAutosave<Snapshot, Scene>(
     scene: null,
     sceneHash: null,
     savedIn: deps.id,
+    outdated: false,
   }
   const listeners = new Set<() => void>()
   let latest: Snapshot | null = null
@@ -97,18 +104,37 @@ export function createAutosave<Snapshot, Scene>(
   let maxTimer: ReturnType<typeof setTimeout> | null = null
   let uploading = false
   let open = false
+  let show = (snapshot: Snapshot) => snapshot
   let discarded = false
   /** The copy in this browser, when it could be written. */
   let kept: string | null = null
   /** The files whose work is in `latest`. */
   let basedOn: BasedOn = [null]
+  /**
+   * Every version that was here or was sent from here. One of these on the
+   * server is ours or older, however late this page hears of it.
+   */
+  const seen = new Set<string | null>()
+  let current: string | null | undefined
+  /** A shape or a text is half done. */
+  let busy = false
 
-  const set = (change: Partial<AutosaveState<Scene>>) => {
-    state = { ...state, ...change }
-    listeners.forEach((listener) => listener())
-  }
   const unsaved = () =>
     latest !== null && state.status !== "idle" && state.status !== "saved"
+  const calm = () => latest !== null && !uploading && !unsaved() && !busy
+  const isOutdated = () => calm() && current !== undefined && !seen.has(current)
+  /** Nothing is unsaved or half done, and it is the version the server has. */
+  const isCurrent = () => calm() && !isOutdated() && state.savedIn === deps.id
+
+  const set = (change: Partial<AutosaveState<Scene>> = {}) => {
+    state = { ...state, ...change }
+    state = { ...state, outdated: isOutdated() }
+    listeners.forEach((listener) => listener())
+  }
+  const hasWorkOf = (files: BasedOn) => {
+    basedOn = files
+    files.forEach((file) => seen.add(file))
+  }
 
   const keep = (json: string) => {
     kept = deps.mirror.keep(deps.id, json, basedOn) ? json : null
@@ -156,17 +182,17 @@ export function createAutosave<Snapshot, Scene>(
       // From here on it may arrive without this page hearing of it. What is
       // here then has to know that file as its own.
       const before = basedOn
-      basedOn = [...before, savedAs]
+      hasWorkOf([...before, savedAs])
       if (kept !== null) deps.mirror.note(deps.id, kept, basedOn)
       const saved = await deps.commit(
         { file: savedAs, basedOn: before, sceneHash },
         snapshot
       )
       if (!saved) {
-        basedOn = before
+        hasWorkOf(before)
         throw new NoRoom("no room for another drawing")
       }
-      basedOn = [savedAs]
+      hasWorkOf([savedAs])
       uploading = false
       const newest = latest === null || deps.version(latest) === version
       set({ savedIn: saved.id })
@@ -202,6 +228,54 @@ export function createAutosave<Snapshot, Scene>(
     if (!open && (!unsaved() || kept !== null)) deps.onSettled?.(deps.id)
   }
 
+  /**
+   * Change the drawing by something else than a person's hand. The server has to
+   * agree first: it takes one change, made from the version it has. Only then
+   * does the canvas get it, so a page that stops halfway has changed nothing and
+   * another one can do it. False when it was not taken, or cannot be tried yet.
+   */
+  const change = async (
+    make: (snapshot: Snapshot) => Snapshot,
+    commit: (save: {
+      file: string
+      from: string | null
+      scene: Scene
+      sceneHash: string
+    }) => Promise<boolean>
+  ): Promise<boolean> => {
+    if (!latest || !isCurrent() || basedOn.length !== 1 || discarded)
+      return false
+    const before = latest
+    // No save may start from the version that this takes the place of.
+    uploading = true
+    try {
+      const next = make(before)
+      const scene = deps.toScene(next)
+      const sceneHash = await deps.hash(scene)
+      const file = await deps.upload(deps.toJson(next))
+      const from = basedOn[0]
+      if (!(await commit({ file, from, scene, sceneHash }))) return false
+      while (busy && open) await new Promise((r) => setTimeout(r, BUSY_MS))
+      if (discarded) return true
+      const drawnOn = deps.version(latest) !== deps.version(before)
+      hasWorkOf([file])
+      const changed = drawnOn ? make(latest) : next
+      const shown = open ? show(changed) : changed
+      latest = shown
+      seenVersion = deps.version(shown)
+      if (drawnOn) keep(deps.toJson(shown))
+      void describe(shown)
+      return true
+    } finally {
+      uploading = false
+      set()
+      if (!unsaved()) {
+        if (!open) deps.onSettled?.(deps.id)
+      } else if (open) saveIn(IDLE_MS)
+      else void save()
+    }
+  }
+
   /** Write unsaved work to this browser now; for when there is no time to upload. */
   const persist = () => {
     if (latest && unsaved() && !discarded) keep(deps.toJson(latest))
@@ -231,7 +305,7 @@ export function createAutosave<Snapshot, Scene>(
     prime: (snapshot: Snapshot, dirty: boolean, from?: BasedOn) => {
       latest = snapshot
       if (from) {
-        basedOn = from
+        hasWorkOf(from)
         set({ savedIn: deps.id })
       }
       seenVersion = deps.version(snapshot)
@@ -251,9 +325,32 @@ export function createAutosave<Snapshot, Scene>(
     },
 
     persist,
+    change,
 
-    /** The drawing is on screen. */
-    resume: () => {
+    /** Save now what is unsaved, without waiting for a pause. */
+    flush: () => void (state.status === "dirty" && !uploading && save()),
+
+    isCurrent,
+
+    /** The version the server has now, each time this page hears of it. */
+    serverHas: (file: string | null) => {
+      current = file
+      set()
+    },
+
+    /** Whether a shape or a text is half done; nothing takes its place then. */
+    setBusy: (now: boolean) => {
+      if (busy === now) return
+      busy = now
+      set()
+    },
+
+    /**
+     * The drawing is on screen. `onCanvas` puts a changed one there, and gives
+     * it back as the canvas has it.
+     */
+    resume: (onCanvas = (snapshot: Snapshot) => snapshot) => {
+      show = onCanvas
       open = true
       if (unsaved() && !uploading && !idleTimer) schedule()
     },
