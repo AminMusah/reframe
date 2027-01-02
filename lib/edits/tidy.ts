@@ -2,6 +2,8 @@ import type { ExcalidrawElement } from "@excalidraw/excalidraw/element/types"
 
 import type { Box } from "@/lib/serializer"
 
+import { middle, router, segmentHitsBox, setRoute, slanted } from "./route"
+
 /**
  * Breathing room after an edit. The converter wraps a label to whatever width
  * the box had and grows it downward, and nothing else moves — so a renamed
@@ -14,8 +16,8 @@ import type { Box } from "@/lib/serializer"
  *  2. labelled arrows get enough length for the label;
  *  3. anything a grown or moved box now overlaps is pushed away, cascading;
  *     containers grow to keep their children;
- *  4. arrows bound to moved boxes are re-anchored, and a straight arrow that
- *     would cross another box is routed around it.
+ *  4. arrows bound to moved boxes follow them, and new ones are routed
+ *     (lib/edits/route.ts).
  */
 
 type Mutable<T> = { -readonly [K in keyof T]: T[K] }
@@ -37,7 +39,6 @@ const GAP = 28 // between neighbouring boxes
 const ARROW_MARGIN = 20 // between an arrow label and the boxes it joins
 const ARROW_LABEL_W = 200 // an arrow label wraps beyond this
 const MAX_SHOVE = 260 // a box is never moved further than this to make room
-const ROUTE_CLEAR = 36 // how far a rerouted arrow passes an obstacle
 const MAX_PUSHES = 200
 
 export const SHAPES = new Set(["rectangle", "ellipse", "diamond"])
@@ -300,16 +301,35 @@ export function tidy(
     }
   }
 
-  // 4. Arrows follow their boxes; new straight arrows route around obstacles.
+  // 4. Arrows follow their boxes; new ones are routed around obstacles.
+  const ends = (a: Arrow) => {
+    const from = a.startBinding && byId.get(a.startBinding.elementId)
+    const to = a.endBinding && byId.get(a.endBinding.elementId)
+    return from && to && SHAPES.has(from.type) && SHAPES.has(to.type)
+      ? { from: end(from), to: end(to) }
+      : null
+  }
+  const follows = (a: Arrow) =>
+    moved.has(a.startBinding?.elementId ?? "") ||
+    moved.has(a.endBinding?.elementId ?? "") ||
+    changedIds.has(a.id)
+  const obstacles = shapes.filter((s) => !isContainer(s.id)).map(end)
+  const lines = router(
+    obstacles,
+    arrows.flatMap((a) => ends(a) ?? [])
+  )
+  for (const a of arrows) {
+    const e = ends(a)
+    if (e && !follows(a)) lines.keep(e.from, e.to, scenePoints(a))
+  }
   for (const a of arrows) {
     const from = a.startBinding && byId.get(a.startBinding.elementId)
     const to = a.endBinding && byId.get(a.endBinding.elementId)
     if (!from || !to || !SHAPES.has(from.type) || !SHAPES.has(to.type)) continue
-    const endsMoved = moved.has(from.id) || moved.has(to.id)
-    if (!endsMoved && !changedIds.has(a.id)) continue
-    const straight =
-      a.points.length === 2 || changedIds.has(a.id) || isStraight(a.points)
-    if (!straight) {
+    if (!follows(a)) continue
+    const square =
+      changedIds.has(a.id) || ("elbowed" in a && a.elbowed === true)
+    if (!square && a.points.length > 2 && !isStraight(a.points)) {
       // A hand-drawn multi-point arrow keeps its shape; only its ends move,
       // each staying on the same edge of its box, at the same spot along it.
       const last = a.points.length - 1
@@ -339,91 +359,22 @@ export function tidy(
       a.height = Math.max(...ys) - Math.min(...ys)
       continue
     }
-    const fb = box(from)
-    const tb = box(to)
-    const obstacles = shapes.filter(
-      (s) => s !== from && s !== to && !isContainer(s.id)
-    )
-    const [start, end, sp, ep] = anchors(
-      fb,
-      tb,
-      tOf(a.startBinding?.fixedPoint)
-    )
-    const crossing = obstacles.filter((o) => segmentHitsBox(start, end, box(o)))
-    let points: [number, number][]
-    let origin = start
-    if (crossing.length === 0) {
-      points = [
-        [0, 0],
-        [end.x - start.x, end.y - start.y],
-      ]
-      a.startBinding = { ...a.startBinding!, fixedPoint: sp }
-      a.endBinding = { ...a.endBinding!, fixedPoint: ep }
-    } else if (Math.abs(cy(tb) - cy(fb)) > Math.abs(cx(tb) - cx(fb))) {
-      // A mostly vertical arrow detours left or right of the obstacles.
-      const xLeft = Math.min(
-        Math.min(...crossing.map((o) => o.x)) - ROUTE_CLEAR,
-        fb.x - ROUTE_CLEAR / 2,
-        tb.x - ROUTE_CLEAR / 2
-      )
-      const xRight = Math.max(
-        Math.max(...crossing.map((o) => o.x + o.width)) + ROUTE_CLEAR,
-        fb.x + fb.w + ROUTE_CLEAR / 2,
-        tb.x + tb.w + ROUTE_CLEAR / 2
-      )
-      const costLeft = fb.x - xLeft + (tb.x - xLeft)
-      const costRight = xRight - (fb.x + fb.w) + (xRight - (tb.x + tb.w))
-      const left = costLeft <= costRight
-      const xClear = left ? xLeft : xRight
-      const s0 = { x: left ? fb.x : fb.x + fb.w, y: cy(fb) }
-      const e0 = { x: left ? tb.x : tb.x + tb.w, y: cy(tb) }
-      origin = s0
-      points = [
-        [0, 0],
-        [xClear - s0.x, 0],
-        [xClear - s0.x, e0.y - s0.y],
-        [e0.x - s0.x, e0.y - s0.y],
-      ]
-      a.startBinding = { ...a.startBinding!, fixedPoint: [left ? 0 : 1, 0.5] }
-      a.endBinding = { ...a.endBinding!, fixedPoint: [left ? 0 : 1, 0.5] }
-    } else {
-      // Go over or under the obstacles, whichever is the shorter detour.
-      const yTop = Math.min(
-        Math.min(...crossing.map((o) => o.y)) - ROUTE_CLEAR,
-        fb.y - ROUTE_CLEAR / 2,
-        tb.y - ROUTE_CLEAR / 2
-      )
-      const yBottom = Math.max(
-        Math.max(...crossing.map((o) => o.y + o.height)) + ROUTE_CLEAR,
-        fb.y + fb.h + ROUTE_CLEAR / 2,
-        tb.y + tb.h + ROUTE_CLEAR / 2
-      )
-      const costTop = fb.y - yTop + (tb.y - yTop)
-      const costBottom = yBottom - (fb.y + fb.h) + (yBottom - (tb.y + tb.h))
-      const above = costTop <= costBottom
-      const yClear = above ? yTop : yBottom
-      const s0 = { x: cx(fb), y: above ? fb.y : fb.y + fb.h }
-      const e0 = { x: cx(tb), y: above ? tb.y : tb.y + tb.h }
-      origin = s0
-      points = [
-        [0, 0],
-        [0, yClear - s0.y],
-        [e0.x - s0.x, yClear - s0.y],
-        [e0.x - s0.x, e0.y - s0.y],
-      ]
-      a.startBinding = { ...a.startBinding!, fixedPoint: [0.5, above ? 0 : 1] }
-      a.endBinding = { ...a.endBinding!, fixedPoint: [0.5, above ? 0 : 1] }
-    }
-    a.x = origin.x
-    a.y = origin.y
-    a.points = points as unknown as typeof a.points
-    const xs = points.map((p) => p[0])
-    const ys = points.map((p) => p[1])
-    a.width = Math.max(...xs) - Math.min(...xs)
-    a.height = Math.max(...ys) - Math.min(...ys)
     const label = labelOf(a)
+    const size = label && { w: label.width, h: label.height }
+    // A straight arrow the author drew stays straight while nothing is in its way.
+    const direct = slanted(box(from), box(to))
+    const clear = obstacles.every(
+      (o) =>
+        o.id === from.id ||
+        o.id === to.id ||
+        !segmentHitsBox(direct.points[0], direct.points[1], o.box)
+    )
+    setRoute(
+      a,
+      !square && clear ? direct : lines.route(end(from), end(to), size)
+    )
     if (label) {
-      const mid = midpoint(origin, points)
+      const mid = middle(scenePoints(a))
       label.x = mid.x - label.width / 2
       label.y = mid.y - label.height / 2
     }
@@ -524,13 +475,6 @@ function sameEdge(was: Box, now: Box, p: { x: number; y: number }) {
   }
 }
 
-/** The offset along an edge stored in a fixedPoint (the component that is not 0 or 1). */
-function tOf(fp: readonly [number, number] | null | undefined): number {
-  if (!fp) return 0.5
-  const t = fp.find((v) => v > 0 && v < 1)
-  return t ?? 0.5
-}
-
 function shiftLabel(el: El, label: Text | undefined, dx: number, dy: number) {
   if (!label) return
   label.x += dx
@@ -562,83 +506,6 @@ export function overlapsWithGap(a: Box, b: Box, gap: number): boolean {
   )
 }
 
-/** Same rule as buildArrow: facing edge midpoints, `t` slides along the edge. */
-function anchors(
-  a: Box,
-  b: Box,
-  t = 0.5
-): [
-  { x: number; y: number },
-  { x: number; y: number },
-  [number, number],
-  [number, number],
-] {
-  const dx = cx(b) - cx(a)
-  const dy = cy(b) - cy(a)
-  if (Math.abs(dx) >= Math.abs(dy)) {
-    const right = dx >= 0
-    return [
-      { x: right ? a.x + a.w : a.x, y: a.y + a.h * t },
-      { x: right ? b.x : b.x + b.w, y: b.y + b.h * t },
-      [right ? 1 : 0, t],
-      [right ? 0 : 1, t],
-    ]
-  }
-  const down = dy >= 0
-  return [
-    { x: a.x + a.w * t, y: down ? a.y + a.h : a.y },
-    { x: b.x + b.w * t, y: down ? b.y : b.y + b.h },
-    [t, down ? 1 : 0],
-    [t, down ? 0 : 1],
-  ]
-}
-
-/** Does the open segment p→q pass through the box (shrunk a little)? */
-export function segmentHitsBox(
-  p: { x: number; y: number },
-  q: { x: number; y: number },
-  b: Box
-): boolean {
-  const inset = 4
-  const x1 = b.x + inset
-  const y1 = b.y + inset
-  const x2 = b.x + b.w - inset
-  const y2 = b.y + b.h - inset
-  // Liang–Barsky clipping.
-  let t0 = 0
-  let t1 = 1
-  const dx = q.x - p.x
-  const dy = q.y - p.y
-  const checks: [number, number][] = [
-    [-dx, p.x - x1],
-    [dx, x2 - p.x],
-    [-dy, p.y - y1],
-    [dy, y2 - p.y],
-  ]
-  for (const [pp, qq] of checks) {
-    if (pp === 0) {
-      if (qq < 0) return false
-      continue
-    }
-    const r = qq / pp
-    if (pp < 0) {
-      if (r > t1) return false
-      if (r > t0) t0 = r
-    } else {
-      if (r < t0) return false
-      if (r < t1) t1 = r
-    }
-  }
-  return t1 - t0 > 0.02
-}
-
-function midpoint(
-  origin: { x: number; y: number },
-  points: [number, number][]
-): { x: number; y: number } {
-  // The middle of the middle segment (a straight arrow has one segment).
-  const i = Math.floor((points.length - 1) / 2)
-  const a = points[i]
-  const b = points[Math.min(i + 1, points.length - 1)]
-  return { x: origin.x + (a[0] + b[0]) / 2, y: origin.y + (a[1] + b[1]) / 2 }
-}
+const end = (el: El) => ({ id: el.id, box: box(el), type: el.type })
+const scenePoints = (a: Arrow) =>
+  a.points.map(([x, y]) => ({ x: a.x + x, y: a.y + y }))

@@ -3,14 +3,8 @@ import type { ExcalidrawElement } from "@excalidraw/excalidraw/element/types"
 
 import type { Box } from "@/lib/serializer"
 
-import {
-  bump,
-  fitLabel,
-  overlapsWithGap,
-  segmentHitsBox,
-  SHAPES,
-  type Measure,
-} from "./tidy"
+import { middle, router, segmentHitsBox, setRoute } from "./route"
+import { bump, fitLabel, overlapsWithGap, SHAPES, type Measure } from "./tidy"
 
 /**
  * The tidy pass makes room locally; after enough edits a drawing can still
@@ -251,57 +245,30 @@ export function layoutScene(elements: El[], measure: Measure): string[] {
     moved.add(n.id)
   }
 
+  const end = (n: El) => ({ id: n.id, box: box(n), type: n.type })
+  const lines = router(
+    nodes.map(end),
+    edges.map((a) => ({
+      from: end(byId.get(a.startBinding!.elementId)!),
+      to: end(byId.get(a.endBinding!.elementId)!),
+    }))
+  )
   for (const a of arrows) {
     const from = a.startBinding && byId.get(a.startBinding.elementId)
     const to = a.endBinding && byId.get(a.endBinding.elementId)
     if (edges.includes(a)) {
-      const e = g.edge(a.startBinding!.elementId, a.endBinding!.elementId, a.id)
-      const raw = (e.points ?? []).map((p: { x: number; y: number }) => ({
-        x: p.x + ox,
-        y: p.y + oy,
-      }))
-      if (raw.length < 2) continue
-      // Straight where it can be: drop points that lie on the line between
-      // their neighbours.
-      const fb = box(from!)
-      const tb = box(to!)
-      const start = clampToBorder(raw[0], centre(tb), fb, from!.type)
-      const end = clampToBorder(raw[raw.length - 1], centre(fb), tb, to!.type)
-      raw[0] = start
-      raw[raw.length - 1] = end
-      const pts = simplify(squareEnds(raw, fb, tb))
-      a.x = start.x
-      a.y = start.y
-      a.points = pts.map((p) => [
-        p.x - start.x,
-        p.y - start.y,
-      ]) as unknown as typeof a.points
-      const xs = pts.map((p) => p.x)
-      const ys = pts.map((p) => p.y)
-      a.width = Math.max(...xs) - Math.min(...xs)
-      a.height = Math.max(...ys) - Math.min(...ys)
-      // Straight legs; a curved multi-point arrow would bow into things.
-      if (pts.length > 2) a.roundness = null
-      a.startBinding = {
-        elementId: from!.id,
-        fixedPoint: fixedPoint(start, fb),
-        mode: "orbit",
-      } as typeof a.startBinding
-      a.endBinding = {
-        elementId: to!.id,
-        fixedPoint: fixedPoint(end, tb),
-        mode: "orbit",
-      } as typeof a.endBinding
       const label = labelOf(a)
-      if (label) {
-        const fit = fitLabel(label, measure, ARROW_LABEL_W)
+      const fit = label && fitLabel(label, measure, ARROW_LABEL_W)
+      setRoute(a, lines.route(end(from!), end(to!), fit))
+      if (label && fit) {
+        const mid = middle(
+          a.points.map(([x, y]) => ({ x: a.x + x, y: a.y + y }))
+        )
         label.text = fit.text
         label.width = fit.w
         label.height = fit.h
-        const lx = e.x !== undefined ? e.x + ox : (start.x + end.x) / 2
-        const ly = e.y !== undefined ? e.y + oy : (start.y + end.y) / 2
-        label.x = lx - fit.w / 2
-        label.y = ly - fit.h / 2
+        label.x = mid.x - fit.w / 2
+        label.y = mid.y - fit.h / 2
         moved.add(label.id)
       }
       moved.add(a.id)
@@ -351,7 +318,6 @@ function isNode(e: ExcalidrawElement): boolean {
 
 const cx = (b: Box) => b.x + b.w / 2
 const cy = (b: Box) => b.y + b.h / 2
-const centre = (b: Box) => ({ x: cx(b), y: cy(b) })
 
 function union(boxes: Box[]): Box {
   const x = Math.min(...boxes.map((b) => b.x))
@@ -369,85 +335,4 @@ function contains(outer: Box, inner: Box): boolean {
   const y2 = Math.min(outer.y + outer.h, inner.y + inner.h)
   const overlap = Math.max(0, x2 - x1) * Math.max(0, y2 - y1)
   return inner.w * inner.h > 0 && overlap / (inner.w * inner.h) >= 0.5
-}
-
-/** Drop interior points that sit (nearly) on the line between their neighbours. */
-function simplify(pts: { x: number; y: number }[]): { x: number; y: number }[] {
-  const out = [pts[0]]
-  for (let i = 1; i + 1 < pts.length; i++) {
-    const a = out[out.length - 1]
-    const b = pts[i]
-    const c = pts[i + 1]
-    const cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
-    const len = Math.hypot(c.x - a.x, c.y - a.y) || 1
-    if (Math.abs(cross) / len > 6) out.push(b)
-  }
-  out.push(pts[pts.length - 1])
-  return out
-}
-
-/**
- * A route that reaches a box from above or below should arrive straight,
- * not on a slant: add a corner so the last (and first) leg is vertical
- * (horizontal for sideways entries).
- */
-function squareEnds(
-  pts: { x: number; y: number }[],
-  fb: Box,
-  tb: Box
-): { x: number; y: number }[] {
-  if (pts.length < 3) return pts
-  const out = [...pts]
-  const fix = (i: number, j: number, b: Box) => {
-    const p = out[i] // on the border
-    const q = out[j] // the leg before it
-    const vertical = p.y <= b.y + 0.5 || p.y >= b.y + b.h - 0.5
-    if (vertical ? Math.abs(q.x - p.x) > 8 : Math.abs(q.y - p.y) > 8) {
-      const corner = vertical ? { x: p.x, y: q.y } : { x: q.x, y: p.y }
-      out.splice(i < j ? j : i, 0, corner)
-    }
-  }
-  fix(out.length - 1, out.length - 2, tb)
-  fix(0, 1, fb)
-  return out
-}
-
-/**
- * dagre ends an edge on the node's rectangle; snap to the nearest border
- * precisely. A diamond or ellipse only touches that rectangle at the side
- * midpoints, so those take the midpoint.
- */
-function clampToBorder(
-  p: { x: number; y: number },
-  /** The other box's centre: a diamond picks the side facing it. */
-  q: { x: number; y: number },
-  b: Box,
-  type: string
-) {
-  if (type === "diamond" || type === "ellipse") {
-    const dx = q.x - cx(b)
-    const dy = q.y - cy(b)
-    if (Math.abs(dx) > Math.abs(dy)) {
-      return { x: dx > 0 ? b.x + b.w : b.x, y: cy(b) }
-    }
-    return { x: cx(b), y: dy > 0 ? b.y + b.h : b.y }
-  }
-  const x = Math.min(Math.max(p.x, b.x), b.x + b.w)
-  const y = Math.min(Math.max(p.y, b.y), b.y + b.h)
-  const dl = p.x - b.x
-  const dr = b.x + b.w - p.x
-  const dt = p.y - b.y
-  const db = b.y + b.h - p.y
-  const m = Math.min(dl, dr, dt, db)
-  if (m === dl) return { x: b.x, y }
-  if (m === dr) return { x: b.x + b.w, y }
-  if (m === dt) return { x, y: b.y }
-  return { x, y: b.y + b.h }
-}
-
-function fixedPoint(p: { x: number; y: number }, b: Box): [number, number] {
-  return [
-    Math.min(1, Math.max(0, (p.x - b.x) / b.w)),
-    Math.min(1, Math.max(0, (p.y - b.y) / b.h)),
-  ]
 }

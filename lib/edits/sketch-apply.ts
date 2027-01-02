@@ -5,6 +5,7 @@ import type { Sketch } from "@/lib/llm/sketch"
 import type { Box } from "@/lib/serializer"
 
 import { buildArrow, randomElementId } from "./apply"
+import { router, type End } from "./route"
 
 type Convert = typeof convertToExcalidrawElements
 type Skeleton = Parameters<Convert>[0] extends (infer S)[] | null ? S : never
@@ -28,7 +29,7 @@ export function applySketch(
   convert: Convert
 ): { elements: Mutable<ExcalidrawElement>[]; ids: string[] } {
   const boxes = layout(sketch, placement)
-  const byRef = new Map<string, { id: string; box: Box }>()
+  const byRef = new Map<string, End>()
   const elements: Mutable<ExcalidrawElement>[] = []
 
   for (const n of sketch.nodes) {
@@ -55,32 +56,29 @@ export function applySketch(
     byRef.set(n.ref, {
       id: main.id,
       box: { x: main.x, y: main.y, w: main.width, h: main.height },
+      type: main.type,
     })
     elements.push(...created)
   }
 
-  // Arrows that share a pair of boxes (usually one each way) run side by side.
-  const pairKey = (a: Sketch["arrows"][number]) =>
-    [a.from, a.to].sort().join("|")
-  const perPair = new Map<string, number>()
-  for (const a of sketch.arrows)
-    perPair.set(pairKey(a), (perPair.get(pairKey(a)) ?? 0) + 1)
-  const seenPair = new Map<string, number>()
-
+  const nodes = sketch.nodes.flatMap((n) => byRef.get(n.ref) ?? [])
+  const lines = router(
+    nodes.filter(
+      (n) => !nodes.some((m) => m !== n && containerish(n.box, m.box))
+    ),
+    sketch.arrows.flatMap((a) => {
+      const [from, to] = [byRef.get(a.from), byRef.get(a.to)]
+      return from && to ? { from, to } : []
+    })
+  )
   for (const a of sketch.arrows) {
     const from = byRef.get(a.from)
     const to = byRef.get(a.to)
     if (!from || !to) continue
-    const key = pairKey(a)
-    const n = perPair.get(key) ?? 1
-    const i = seenPair.get(key) ?? 0
-    seenPair.set(key, i + 1)
-    // Spread n arrows across the middle 40 % of the facing edges; a lone arrow stays centred.
-    const offset = n === 1 ? 0.5 : 0.3 + (0.4 * i) / (n - 1)
     const { arrow, created } = buildArrow(convert, from, to, {
       label: a.label,
       bidirectional: a.bidirectional,
-      offset,
+      lines,
     })
     if (!arrow) continue
     for (const end of [from, to]) {

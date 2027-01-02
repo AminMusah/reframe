@@ -38,6 +38,7 @@ import { api } from "@/convex/_generated/api"
 import type { Id } from "@/convex/_generated/dataModel"
 import { layoutScene } from "@/lib/edits/layout"
 import { measureText } from "@/lib/edits/apply"
+import { NEW_ARROWS } from "@/lib/edits/route"
 import { useNavigation } from "@/hooks/use-navigation"
 import { PANEL, requestGenerate } from "@/lib/panel"
 import { discardDrawing } from "@/lib/open-drawings"
@@ -309,6 +310,7 @@ export function Chrome({
               variant="destructive"
               onClick={() => {
                 excalidraw.current?.resetScene()
+                excalidraw.current?.updateScene({ appState: NEW_ARROWS })
                 close()
               }}
             >

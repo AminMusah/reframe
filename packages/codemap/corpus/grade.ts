@@ -9,12 +9,15 @@ export type Grade = {
   silent: string[]
   /** Drawn, but the project has no such table, or it is drawn twice. */
   invented: string[]
+  /** The scan threw this, so there is no map to judge. */
+  crashed?: string
 }
 
 const DOCUMENTS = new Set(["database:mongodb"])
 
 /** Gaps that tell a reader tables may be missing. */
 const TABLES_MISSING = new Set(["not-read", "not-understood", "nothing-found"])
+const warns = (map: ArchMap) => map.gaps.some((g) => TABLES_MISSING.has(g.kind))
 
 /** Case, underscores and a plural `s` are spelling, not a different table. */
 const fold = (s: string) => s.toLowerCase().replace(/_/g, "").replace(/s$/, "")
@@ -52,15 +55,37 @@ export function grade(map: ArchMap, truth: Truth): Grade {
   const hits = wanted.map((w) => ({ ...w, hit: take(w.any, w.documents) }))
   for (const n of names(truth.also)) take(n.any, false)
   const missed = hits.filter((h) => !h.hit).map(label)
-  const warned = map.gaps.some((g) => TABLES_MISSING.has(g.kind))
   return {
     found: Object.fromEntries(
       hits.flatMap((h) => (h.hit ? [[label(h), h.hit.fields]] : []))
     ),
     missed,
-    silent: warned ? [] : missed,
+    silent: warns(map) ? [] : missed,
     invented: drawn.filter((d) => !d.used).map((d) => d.name),
   }
+}
+
+/**
+ * Against a list the project's tools wrote, where a name is right only when it
+ * is the same. The list can be older than the code, so a table that is not on
+ * it is `extra`: worth a look, but not proof that it was invented.
+ */
+export function gradeGenerated(map: ArchMap, tables: string[]) {
+  const drawn = new Map(
+    map.nodes
+      .filter((n) => n.kind === "table" && !DOCUMENTS.has(n.parent ?? ""))
+      .map((n) => [n.name, n.fields?.length ?? 0])
+  )
+  const missed = tables.filter((t) => !drawn.has(t))
+  const score: Grade = {
+    found: Object.fromEntries(
+      tables.flatMap((t) => (drawn.has(t) ? [[t, drawn.get(t)!]] : []))
+    ),
+    missed,
+    silent: warns(map) ? [] : missed,
+    invented: [],
+  }
+  return { score, extra: [...drawn.keys()].filter((t) => !tables.includes(t)) }
 }
 
 type Grades = Record<string, Grade>
@@ -78,6 +103,10 @@ export function regressions(before: Grades, now: Grades): string[] {
     const b = now[name]
     if (!b) {
       say("no longer scanned")
+      continue
+    }
+    if (b.crashed) {
+      say(`the scan crashed with ${b.crashed}`)
       continue
     }
     if (b.silent.length) {

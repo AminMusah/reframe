@@ -4,6 +4,7 @@ import type { convertToExcalidrawElements } from "@excalidraw/excalidraw"
 import type { EditOp } from "@/lib/llm/turn"
 import type { Box } from "@/lib/serializer"
 
+import { middle, setRoute, slanted, type End, type router } from "./route"
 import { audit, layoutScene } from "./layout"
 import { tidy, type Measure } from "./tidy"
 
@@ -391,42 +392,6 @@ function placeNextTo(
   }
 }
 
-/** Edge midpoints facing each other, plus the matching fixedPoint for each binding. */
-/**
- * `t` slides the attachment along the facing edges (0.5 = centre), so two
- * arrows between the same boxes can run side by side instead of on top of
- * each other.
- */
-function anchors(
-  a: Box,
-  b: Box,
-  t = 0.5
-): [
-  { x: number; y: number },
-  { x: number; y: number },
-  [number, number],
-  [number, number],
-] {
-  const dx = b.x + b.w / 2 - (a.x + a.w / 2)
-  const dy = b.y + b.h / 2 - (a.y + a.h / 2)
-  if (Math.abs(dx) >= Math.abs(dy)) {
-    const right = dx >= 0
-    return [
-      { x: right ? a.x + a.w : a.x, y: a.y + a.h * t },
-      { x: right ? b.x : b.x + b.w, y: b.y + b.h * t },
-      [right ? 1 : 0, t],
-      [right ? 0 : 1, t],
-    ]
-  }
-  const down = dy >= 0
-  return [
-    { x: a.x + a.w * t, y: down ? a.y + a.h : a.y },
-    { x: b.x + b.w * t, y: down ? b.y : b.y + b.h },
-    [t, down ? 1 : 0],
-    [t, down ? 0 : 1],
-  ]
-}
-
 /**
  * A bound arrow between two boxes, made by hand because the converter only
  * binds to elements created in the same call. Callers add the arrow to the
@@ -434,18 +399,20 @@ function anchors(
  */
 export function buildArrow(
   convert: Convert,
-  from: { id: string; box: Box },
-  to: { id: string; box: Box },
-  opts: { label: string | null; bidirectional: boolean; offset?: number }
+  from: End,
+  to: End,
+  opts: {
+    label: string | null
+    bidirectional: boolean
+    /** Knows what is in the way; without one the tidy pass routes it later. */
+    lines?: ReturnType<typeof router>
+  }
 ): {
   arrow: Mutable<Extract<ExcalidrawElement, { type: "arrow" }>> | undefined
   created: Mutable<ExcalidrawElement>[]
 } {
-  const [start, end, startPoint, endPoint] = anchors(
-    from.box,
-    to.box,
-    opts.offset ?? 0.5
-  )
+  const direct = slanted(from.box, to.box)
+  const [start, end] = direct.points
   const id = randomId()
   const created = convert(
     [
@@ -470,10 +437,25 @@ export function buildArrow(
   if (arrow) {
     arrow.startBinding = {
       elementId: from.id,
-      fixedPoint: startPoint,
+      fixedPoint: direct.start,
       mode: "orbit",
     }
-    arrow.endBinding = { elementId: to.id, fixedPoint: endPoint, mode: "orbit" }
+    arrow.endBinding = {
+      elementId: to.id,
+      fixedPoint: direct.end,
+      mode: "orbit",
+    }
+    const text = created.find((el) => el.type === "text")
+    const size = text && { w: text.width, h: text.height }
+    const route = opts.lines?.route(from, to, size)
+    if (route) {
+      setRoute(arrow, route)
+      const mid = middle(route.points)
+      if (text) {
+        text.x = mid.x - text.width / 2
+        text.y = mid.y - text.height / 2
+      }
+    }
   }
   return { arrow, created }
 }

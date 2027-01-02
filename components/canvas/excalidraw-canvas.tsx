@@ -19,6 +19,7 @@ import { Logo } from "@/components/logo"
 import { PANEL } from "@/lib/panel"
 import { DrawingsList } from "@/components/project-menu"
 import { applyEdit } from "@/lib/edits/apply"
+import { NEW_ARROWS } from "@/lib/edits/route"
 import { serializeScene } from "@/lib/serializer"
 
 import { Chrome, type ChromeDialog } from "./chrome"
@@ -109,6 +110,7 @@ export default function ExcalidrawCanvas({
         appState: {
           ...data?.appState,
           defaultSidebarDockedPreference: false,
+          ...NEW_ARROWS,
           viewBackgroundColor: CANVAS_BG,
         },
       }

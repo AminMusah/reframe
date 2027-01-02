@@ -1,6 +1,6 @@
 import { describe, expect, test } from "vitest"
 
-import { grade, regressions } from "../corpus/grade"
+import { grade, gradeGenerated, regressions } from "../corpus/grade"
 import type { ArchMap } from "../src"
 
 const drawn = (...tables: [string, string, number?][]): ArchMap => ({
@@ -91,5 +91,39 @@ describe("a worse result cannot be recorded", () => {
     const more = { ...t, sql: "users orders refunds" }
     const now = { x: grade(warned(["postgres", "users", 3]), more) }
     expect(regressions(before, now)).toEqual([])
+  })
+})
+
+describe("against a list the project's tools wrote", () => {
+  const map = warned(["postgres", "Activity", 3], ["postgres", "orders", 2])
+
+  test("a table under another name is missing, and one more is no mistake", () => {
+    const { score, extra } = gradeGenerated(map, ["Log_Activity", "orders"])
+    expect(score).toMatchObject({ found: { orders: 2 }, invented: [] })
+    expect(score.missed).toEqual(["Log_Activity"])
+    expect(extra).toEqual(["Activity"])
+    expect(gradeGenerated(map, ["order"]).score.missed).toEqual(["order"])
+  })
+
+  test("a better scanner may be recorded, and then not lost again", () => {
+    const now = { x: gradeGenerated(map, ["Log_Activity", "orders"]).score }
+    const fixed = warned(
+      ["postgres", "Log_Activity"],
+      ["postgres", "orders", 2]
+    )
+    const later = {
+      x: gradeGenerated(fixed, ["Log_Activity", "orders"]).score,
+    }
+    expect(regressions(now, later)).toEqual([])
+    expect(regressions(later, now)).toEqual([
+      "x: Log_Activity is no longer found",
+    ])
+  })
+
+  test("a crash is one line that names the project", () => {
+    const now = { x: { ...grade(drawn(), truth), crashed: "RangeError" } }
+    expect(regressions({}, now)).toEqual([
+      "x: the scan crashed with RangeError",
+    ])
   })
 })
