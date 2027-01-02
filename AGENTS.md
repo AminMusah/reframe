@@ -33,6 +33,7 @@ Each rule here has something that fails when it is broken. Add a rule only toget
 | Rule | Enforced by |
 | --- | --- |
 | What the interviewer can say, drawing edits included, is defined in `lib/llm/turn.ts` and derived everywhere else | ESLint in `convex/`; types |
+| What a model answers in is made with `answerAs()` and has nothing a provider refused before: one object at the top, no `oneOf`, no key that may be left out | `lib/llm/portable.test.ts`; ESLint, `Output` import in `lib/` and `convex/` |
 | Unsaved work has one owner, `lib/autosave.ts`; React only subscribes | `lib/autosave.test.ts` |
 | Pages change through `useNavigation()` or `leaveTo()` only | ESLint, `next/navigation` and `location`; `lib/navigation.test.ts` |
 | The scanner reads meaning, not spelling: the same code written another way gives the same map | `packages/codemap/test/spellings.test.ts` |
