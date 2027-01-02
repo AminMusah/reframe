@@ -66,6 +66,8 @@ export const briefStatus = v.union(
 
 export const errorCode = zodToConvex(errorCodeSchema)
 
+// What the author sees as a drawing and a prompt is called a project and a
+// brief in the code.
 export default defineSchema({
   projects: defineTable({
     // Better Auth user id (the component's user document _id).

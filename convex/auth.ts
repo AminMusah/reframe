@@ -34,7 +34,7 @@ function socialProviders() {
 }
 
 // Static-export client, so the handler lives on Convex HTTP actions and the
-// browser talks to it cross-origin: crossDomain on both sides (see DESIGN.md).
+// browser talks to it cross-origin: crossDomain on both sides.
 export const createAuth = (ctx: GenericCtx<DataModel>) =>
   betterAuth({
     baseURL: process.env.CONVEX_SITE_URL,

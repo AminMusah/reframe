@@ -16,7 +16,11 @@ const FLUSH_MS = 250
 /**
  * Stream a brief for a finished interview into a briefs doc. The client
  * calls this as soon as it sees the interview reach `done`; the key is used
- * for this call only.
+ * for this call only. Do not start it with `ctx.scheduler`: Convex stores the
+ * arguments of scheduled functions, and the author's key is one of them.
+ *
+ * The text goes through the document and not through an HTTP action, because
+ * those run outside Node, where the AI SDK is not sure to load.
  */
 export const generate = action({
   args: {

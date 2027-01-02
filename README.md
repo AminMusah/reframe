@@ -1,6 +1,6 @@
 # Reframe
 
-Draw what you're building, answer a short interview about it, get a prompt your coding agent (Claude Code, Codex, Cursor…) can build from. Live at [reframe-liard.vercel.app](https://reframe-liard.vercel.app). Design and decisions: [`docs/DESIGN.md`](docs/DESIGN.md).
+Draw what you're building, answer a short interview about it, get a prompt your coding agent (Claude Code, Codex, Cursor…) can build from. Live at [reframe-liard.vercel.app](https://reframe-liard.vercel.app).
 
 The canvas is the whole window (Excalidraw, themed with the app's own tokens). Everything else floats over it: ☰ for the drawing (drawings, rename, duplicate, delete, Mermaid import, the shape library, tidy-up, export, find, clear, shortcuts); an avatar bottom-left for you (sign in, model & key, theme, privacy, sign out, delete account); the drawing's name and **✦ Generate prompt** top-right; the interview panel, the drawings list, search and the shape library as floating cards. Works on phones (the panel goes full-screen, options are tap-sized).
 
