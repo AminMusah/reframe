@@ -1,7 +1,8 @@
-import { generateText, Output, type ModelMessage } from "ai"
+import { generateText, type ModelMessage } from "ai"
 
 import { classifyError, LlmError } from "./errors"
 import type { ModelId } from "./models"
+import { answerAs } from "./portable"
 import { languageModel, supportsVision } from "./provider"
 import {
   flatTurnSchema,
@@ -14,6 +15,8 @@ import {
 // Pure: no Convex imports. The action and the eval runner both call this.
 
 export { LlmError as InterviewError, type ErrorCode } from "./errors"
+
+const TURN = answerAs("interview_turn", flatTurnSchema)
 
 export const SYSTEM_PROMPT = `You are interviewing the author of a diagram so that a coding agent (Claude Code, Cursor) can build what they drew without guessing.
 
@@ -124,7 +127,7 @@ export async function interviewTurn(
       model,
       instructions: SYSTEM_PROMPT,
       messages,
-      output: Output.object({ schema: flatTurnSchema, name: "interview_turn" }),
+      output: TURN,
       maxRetries: 2,
       // A turn is a few hundred tokens; a cap keeps pay-per-request providers happy.
       maxOutputTokens: 4096,

@@ -2,6 +2,36 @@ import { defineConfig, globalIgnores } from "eslint/config"
 import nextVitals from "eslint-config-next/core-web-vitals"
 import nextTs from "eslint-config-next/typescript"
 
+// What a model answers in goes through answerAs(), so the test sees every format.
+const answerFormats = {
+  imports: {
+    name: "ai",
+    importNames: ["Output", "generateObject", "streamObject"],
+    message:
+      "Providers refuse different formats. Make this one with answerAs(name, schema) from lib/llm/portable.ts, at the top of the file, and pass it as `output`; portable.test.ts then checks it.",
+  },
+  syntax: {
+    selector: ":function CallExpression[callee.name='answerAs']",
+    message:
+      "Call answerAs() at the top of the file, not inside a function: lib/llm/portable.test.ts only sees the formats that exist once the file is loaded.",
+  },
+}
+
+// Going to another page has one owner; see lib/navigation.ts.
+const navigation = {
+  name: "next/navigation",
+  importNames: ["useRouter", "redirect"],
+  message:
+    'Going to another page has one owner: useNavigation() in hooks/use-navigation.ts. On the static export a plain replace("/") leaves the page blank. Add a way to go there in lib/navigation.ts.',
+}
+
+// view, protocol and types are all of the scanner that the browser gets.
+const scanner = {
+  regex: "packages/codemap(?!/src/(view|protocol|types)$)",
+  message:
+    "This brings the TypeScript compiler into the browser. The app reads the map through packages/codemap/src/view, protocol and types; move what you need there.",
+}
+
 const eslintConfig = defineConfig([
   ...nextVitals,
   ...nextTs,
@@ -18,23 +48,17 @@ const eslintConfig = defineConfig([
   {
     files: [
       "app/**/*.{ts,tsx}",
-      "components/**/*.tsx",
-      "hooks/**/*.ts",
-      "lib/**/*.ts",
+      "components/**/*.{ts,tsx}",
+      "hooks/**/*.{ts,tsx}",
+      "lib/**/*.{ts,tsx}",
     ],
     ignores: ["hooks/use-navigation.ts", "lib/leave.ts"],
     rules: {
       "no-restricted-imports": [
         "error",
         {
-          paths: [
-            {
-              name: "next/navigation",
-              importNames: ["useRouter", "redirect"],
-              message:
-                'Going to another page has one owner: useNavigation() in hooks/use-navigation.ts. On the static export a plain replace("/") leaves the page blank. Add a way to go there in lib/navigation.ts.',
-            },
-          ],
+          paths: [navigation, answerFormats.imports],
+          patterns: [scanner],
         },
       ],
       "no-restricted-syntax": [
@@ -45,6 +69,22 @@ const eslintConfig = defineConfig([
           message:
             'Leaving the page has one owner: leaveTo() in lib/leave.ts. It keeps the "Leave site?" prompt away and forgets the old session.',
         },
+        answerFormats.syntax,
+        {
+          selector:
+            "ImportExpression[source.value=/packages.codemap(?!.src.(view|protocol|types)$)/]",
+          message: scanner.message,
+        },
+      ],
+    },
+  },
+  // Tests do not reach the browser, so they may run the scanner itself.
+  {
+    files: ["{app,components,hooks,lib}/**/*.test.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        { paths: [navigation, answerFormats.imports] },
       ],
     },
   },
@@ -53,6 +93,7 @@ const eslintConfig = defineConfig([
     files: ["convex/**/*.ts"],
     ignores: ["convex/_generated/**"],
     rules: {
+      "no-restricted-imports": ["error", { paths: [answerFormats.imports] }],
       "no-restricted-syntax": [
         "error",
         {
@@ -61,6 +102,7 @@ const eslintConfig = defineConfig([
           message:
             "This is a second copy of what the interviewer can say, and the two drift apart. Define it in lib/llm/turn.ts and derive the validator with zodToConvex() as convex/schema.ts does.",
         },
+        answerFormats.syntax,
       ],
     },
   },
@@ -77,6 +119,23 @@ const eslintConfig = defineConfig([
               regex: "^typescript$|tree-sitter",
               message:
                 "Reading syntax here means every new spelling needs a fix here. Turn it into a Value in packages/codemap/src/syntax/ and ask the Linker (link.ts) about that.",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ["packages/codemap/src/{view,protocol,types}.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              regex: "^(?!\\./(view|protocol|types)$)",
+              message:
+                "The browser loads this file, so it may use only view, protocol and types. Anything else can bring the TypeScript compiler along.",
             },
           ],
         },

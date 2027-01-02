@@ -5,6 +5,9 @@ import { z } from "zod"
  * shapes, the app's types come from them, and `convex/schema.ts` derives what
  * the database accepts. Only the sdk-free parts live here, so the database
  * functions can load it.
+ *
+ * Old interviews stay in the database as they are. A field added to a stored
+ * turn has to be optional in `convex/schema.ts`, or the deploy is refused.
  */
 
 export const errorCodeSchema = z.enum([

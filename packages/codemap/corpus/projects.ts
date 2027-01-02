@@ -1,3 +1,5 @@
+export type Source = { name: string; repo: string; commit: string }
+
 /**
  * Public projects with known tables. The tables were written from each
  * project's own schema, models and migrations; never edit them to match what
@@ -7,10 +9,7 @@
  * a framework makes for itself are in `also`: showing one is right, leaving it
  * out is not a miss.
  */
-export type Truth = {
-  name: string
-  repo: string
-  commit: string
+export type Truth = Source & {
   sql?: TableNames
   documents?: TableNames
   also?: TableNames
@@ -150,5 +149,73 @@ export const PROJECTS: Truth[] = [
     commit: "5ccf74835e2101802cb4ab1d4469111674ff9f56",
     sql: "owners pets types|PetType visits specialties vets users roles",
     also: "vet_specialties",
+  },
+]
+
+/**
+ * Larger projects whose own tools wrote their tables down in a file. The answer
+ * is that file (generated.ts), so nobody here can get it wrong or soften it.
+ * `differs` says why the map and the file do not agree; a missing table without
+ * that reason is refused. It excuses nothing that was found before.
+ */
+export const EXAMINED: (Source & { differs?: string })[] = [
+  {
+    name: "SimplCommerce",
+    repo: "simplcommerce/SimplCommerce",
+    commit: "30d5b789993e1e57a02ca7d4b1077bf814c290e2",
+    differs:
+      "A known fault of the scanner. All 70 missing tables are on the map, under the name of their class: Activity for ActivityLog_Activity. SimplDbContext.cs puts the module in front of each name in a loop, which the scanner does not follow and does not say. The other 4 belong to the Notifications module, which modules.json leaves out.",
+  },
+  {
+    name: "dokploy",
+    repo: "Dokploy/dokploy",
+    commit: "f6a79b92773473b09a22d6b1d4f6fd913f39797e",
+  },
+  {
+    name: "openstatus",
+    repo: "openstatusHQ/openstatus",
+    commit: "4c9c2c466140f0a8dde711446163702c37c0f4ee",
+  },
+  {
+    name: "eShop",
+    repo: "dotnet/eShop",
+    commit: "f75cb1d7f56b6a65dbe0eb578a3e8317a542d6bd",
+  },
+  {
+    name: "BookCave",
+    repo: "DStrik/BookCave",
+    commit: "e2540285be8bf395b97b503166599ebd38a8646d",
+  },
+  {
+    name: "PropTrac-backend",
+    repo: "elizabeth-trotter/PropTrac-backend",
+    commit: "3cc24c36a1b6e4b9026809ca8adcddc67e38b742",
+  },
+  {
+    name: "discohook",
+    repo: "discohook/discohook",
+    commit: "4b93b2f5476222a91332ddef293acf0d4953b757",
+  },
+  {
+    name: "humantryx",
+    repo: "adarshaacharya/humantryx",
+    commit: "3c7b8798fb80486b9c8dcc485864878260da789a",
+  },
+  {
+    name: "real-estate-api-demo",
+    repo: "catarizea/real-estate-api-demo",
+    commit: "bd55753b7eb7f0f347c37b6c6aa3a981b72a0f35",
+    differs:
+      "The table `all` is real: sql/createAllTableFromView.sql makes it by hand, so Drizzle does not know it.",
+  },
+  {
+    name: "Mafia",
+    repo: "acajic/Mafia",
+    commit: "f7eddf1a4ae27b6ba5f0b765194e44e205f8a869",
+  },
+  {
+    name: "smartvpn-billing",
+    repo: "Mehonoshin/smartvpn-billing",
+    commit: "44ac32aaf542ef17c042ef5d44c20b5f636480b1",
   },
 ]
