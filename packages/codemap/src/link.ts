@@ -1,6 +1,14 @@
 import type { Resolver } from "./resolve"
 import { MODULE, type FileFacts } from "./syntax/javascript"
-import type { Call, Entry, Value } from "./syntax/value"
+import {
+  clip,
+  show,
+  type Call,
+  type Entry,
+  type Member,
+  type Shape,
+  type Value,
+} from "./syntax/value"
 
 /**
  * The one place that follows a name to where it comes from: through variables,
@@ -23,10 +31,17 @@ export class Linker {
   /** Calls that somebody followed a value to, so none is left unexplained. */
   readonly reached = new Set<Call>()
 
+  /** What a parameter must be, by file and name; see `Library.handed`. */
+  private handed = new Map<string, Origin>()
+
   constructor(
     private facts: ReadonlyMap<string, FileFacts>,
     private resolver: Resolver
   ) {}
+
+  suppose(name: string, file: string, is: Origin) {
+    this.handed.set(`${file}\0${name}`, is)
+  }
 
   /** What a value really is once every name in the way is followed. */
   values(value: Value, file: string, depth = 0): Found[] {
@@ -35,7 +50,9 @@ export class Linker {
       case "either":
         return value.options.flatMap((o) => this.values(o, file, depth + 1))
       case "name": {
-        if (value.local) return []
+        if (value.local) {
+          return value.means ? this.values(value.means, file, depth + 1) : []
+        }
         return this.named(value.name, file, depth)
       }
       case "module": {
@@ -76,6 +93,9 @@ export class Linker {
   /** The library something comes from, or null when it is the project's own. */
   origin(value: Value, file: string, depth = 0): Origin | null {
     if (depth > DEEP) return null
+    if (value.is === "name" && value.local && !value.means) {
+      return this.handed.get(`${file}\0${value.name}`) ?? null
+    }
     if (value.is === "call") {
       const o = this.origin(value.callee, file, depth + 1)
       if (!o) return null
@@ -97,6 +117,12 @@ export class Linker {
       } else if (f.value.is === "call") {
         const o = this.origin(f.value, f.file, depth + 1)
         if (o) return o
+      } else if (f.value.is === "class") {
+        // `class Order extends Model`: `Order.init` is `Model.init`.
+        for (const b of f.value.shape.bases) {
+          const o = this.origin(b, f.file, depth + 1)
+          if (o) return o
+        }
       }
     }
     return null
@@ -136,8 +162,66 @@ export class Linker {
     return null
   }
 
+  classOf(
+    value: Value | undefined,
+    file: string
+  ): { shape: Shape; file: string } | null {
+    if (!value) return null
+    for (const f of this.values(value, file)) {
+      if (f.value.is === "class") return { shape: f.value.shape, file: f.file }
+    }
+    return null
+  }
+
+  /**
+   * The functions behind what is written on a class or a field, also when the
+   * project wraps them: `@Money()` may be a `Column("decimal")`.
+   */
+  marks(marks: Value[], file: string): { origin: Origin; call: Call | null }[] {
+    return marks.flatMap((mark) =>
+      this.values(mark, file).flatMap(({ value, file }) => {
+        const call = value.is === "call" ? value : null
+        const origin = this.origin(call ? call.callee : value, file)
+        return origin ? [{ origin, call }] : []
+      })
+    )
+  }
+
+  /** What a class has, its parents' part first, and whether any is lost. */
+  members(
+    shape: Shape,
+    file: string,
+    depth = 0
+  ): { members: (Member & { file: string })[]; whole: boolean } {
+    let whole = depth < DEEP
+    const found = new Map<string, Member & { file: string }>()
+    for (const b of whole ? shape.bases : []) {
+      const parent = this.classOf(b, file)
+      if (parent) {
+        const up = this.members(parent.shape, parent.file, depth + 1)
+        whole &&= up.whole
+        for (const m of up.members) found.set(m.name, m)
+      } else if (!this.origin(b, file)) whole = false
+    }
+    for (const m of shape.members) found.set(m.name, { ...m, file })
+    return { members: [...found.values()], whole }
+  }
+
+  /** One word for the kind of thing a field holds: `Types.ObjectId` → ObjectId. */
+  word(value: Value, file: string): string {
+    if (value.is === "function" && value.gives)
+      return this.word(value.gives, file)
+    if (value.is === "member") return value.name
+    if (value.is === "call") return this.word(value.callee, file)
+    return this.text(value, file) ?? clip(show(value))
+  }
+
   text(value: Value | undefined, file: string): string | null {
     if (!value) return null
+    if (value.is === "member" && value.name === "name") {
+      const named = this.classOf(value.of, file)
+      if (named) return named.shape.name
+    }
     for (const f of this.values(value, file)) {
       if (f.value.is === "text") return f.value.text
       if (f.value.is === "joined") {

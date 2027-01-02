@@ -34,6 +34,18 @@ export default mongoose.model("Order", new mongoose.Schema(fields()))`,
 export default mongoose.model("Order", make())`,
   "another connection": `${ESM}const other = mongoose.createConnection(url)
 export default other.model("Order", new mongoose.Schema(${FIELDS}))`,
+  "a connection handed in": `${ESM}export default (db) => db.model("Order", new mongoose.Schema(${FIELDS}))`,
+  "the library handed in": `module.exports = (mongoose) => mongoose.model("Order", new mongoose.Schema(${FIELDS}))`,
+  "a Nest class": `import { Prop, Schema, SchemaFactory, MongooseModule } from "@nestjs/mongoose"
+class Dated { @Prop() total: number }
+@Schema() class Order extends Dated { @Prop({ required: true }) name: string }
+const OrderSchema = SchemaFactory.createForClass(Order)
+export default MongooseModule.forFeature([{ name: Order.name, schema: OrderSchema }])`,
+  "made inside a function": `${ESM}export default function make() {
+  const fields = ${FIELDS}
+  const s = new mongoose.Schema(fields)
+  return mongoose.model("Order", s)
+}`,
   "assigned later": `${ESM}let Order
 Order = mongoose.model("Order", new mongoose.Schema(${FIELDS}))
 export default Order`,
@@ -80,11 +92,6 @@ function collection(source: string) {
 /** Not readable yet. Each must say so, next to a collection that is readable. */
 const NOT_YET: Record<string, string> = {
   "a name worked out": `${ESM}for (const n of names) mongoose.model(n, new mongoose.Schema(${FIELDS}))`,
-  "a connection handed in": `${ESM}export default (db) => db.model("Order", new mongoose.Schema(${FIELDS}))`,
-  "made inside a function": `${ESM}export function make() {
-  const s = new mongoose.Schema(${FIELDS})
-  return mongoose.model("Order", s)
-}`,
   discriminator: `${ESM}export default Base.discriminator("Order", new mongoose.Schema(${FIELDS}))`,
   "fields added later": `${ESM}const s = new mongoose.Schema(${FIELDS})
 s.add({ paid: Boolean })

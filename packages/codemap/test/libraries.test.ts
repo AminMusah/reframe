@@ -43,6 +43,30 @@ export const users = ${n("pgTable")}("users", { email: ${n("text")}("email"), ..
 export const orders = prefixed("orders", { buyer: ${n("text")}("buyer").references(() => users.email) })`,
     tables: { users: ["created", "email"], orders: ["buyer"] },
   },
+  Sequelize: {
+    module: "sequelize",
+    deps: ["sequelize", "pg"],
+    client: `import { Sequelize } from "sequelize"\nexport const db = new Sequelize("postgres://localhost/shop")`,
+    names: ["DataTypes", "Model"],
+    body: (n) => `
+import { db } from "../src/db"
+export const users = db.define("users", { email: { type: ${n("DataTypes")}.STRING(255) } })
+export class Order extends ${n("Model")} {}
+Order.init({ buyer: { type: ${n("DataTypes")}.INTEGER, references: { model: "users" } } }, { sequelize: db, tableName: "orders" })`,
+    tables: { users: ["email"], orders: ["buyer"] },
+  },
+  TypeORM: {
+    module: "typeorm",
+    deps: ["typeorm", "pg"],
+    client: `import { DataSource } from "typeorm"\nexport const db = new DataSource({ type: "postgres" })`,
+    names: ["Entity", "Column", "ManyToOne", "PrimaryGeneratedColumn"],
+    body: (n) => `
+const Mail = () => ${n("Column")}("varchar")
+abstract class Base { @${n("PrimaryGeneratedColumn")}() id: number }
+@${n("Entity")}("users") export class User extends Base { @Mail() email: string; notStored: string }
+@${n("Entity")}({ name: "orders" }) export class Order { @${n("ManyToOne")}(() => User) buyer: User }`,
+    tables: { users: ["id", "email"], orders: ["buyer"] },
+  },
   Convex: {
     module: "convex/server",
     deps: ["convex"],
@@ -168,5 +192,113 @@ describe.each(Object.keys(EXAMPLES))("%s", (library) => {
     const m = map(e, "named", others)
     expect(tablesOf(m)).toEqual({})
     expect(m.gaps.map((g) => g.says).join()).toContain(`Uses ${library}`)
+  })
+})
+
+describe("SQL tables as projects write them", () => {
+  const tables = (deps: string[], source: string) => {
+    const m = scan(
+      new Map([
+        [
+          "package.json",
+          JSON.stringify({
+            name: "shop",
+            dependencies: Object.fromEntries(deps.map((d) => [d, "1"])),
+            scripts: { start: "node src/main.ts" },
+          }),
+        ],
+        ["src/main.ts", `import "./model"`],
+        ["src/model.ts", source],
+      ]),
+      "shop"
+    )
+    return m.nodes
+      .filter((n) => n.kind === "table")
+      .map((n) => `${n.id.slice(6)}: ${n.fields?.map((f) => f.name)}`)
+  }
+
+  test.each<[string, string[], string, string[]]>([
+    [
+      "what sequelize-cli generates",
+      ["sequelize", "mysql2"],
+      `const { Model } = require("sequelize")
+module.exports = (sequelize, DataTypes) => {
+  class User extends Model { static associate(models) { User.hasMany(models.Post) } }
+  User.init({ email: DataTypes.STRING }, { sequelize, modelName: "User" })
+  return User
+}`,
+      ["mysql/User: email"],
+    ],
+    [
+      "what older sequelize-cli generated",
+      ["sequelize", "pg"],
+      `module.exports = function (sequelize, DataTypes) {
+  var User = sequelize.define("User", { email: { type: DataTypes.STRING } }, { tableName: "people" })
+  return User
+}`,
+      ["postgres/people: email"],
+    ],
+    [
+      "sequelize-typescript",
+      ["sequelize-typescript", "sqlite3"],
+      `import { Table, Column, Model, ForeignKey, HasMany } from "sequelize-typescript"
+@Table export class Team extends Model { @Column name: string; @HasMany(() => Player) players: Player[] }
+@Table({ tableName: "players" }) export class Player extends Model<Player> { @ForeignKey(() => Team) @Column teamId: number }`,
+      ["sqlite/Team: name", "sqlite/players: teamId"],
+    ],
+    [
+      "TypeORM without names, and a driver nobody can tell",
+      ["typeorm"],
+      `import { Entity, Column, OneToMany } from "typeorm"
+@Entity() export class OrderItem { @Column() amount: number; @OneToMany(() => OrderItem, (o) => o) parts: OrderItem[] }`,
+      ["sql/order_item: amount"],
+    ],
+    [
+      "a TypeORM EntitySchema",
+      ["typeorm", "pg"],
+      `import { EntitySchema } from "typeorm"
+export const User = new EntitySchema({ name: "user", columns: { id: { type: Number }, email: { type: "varchar" } } })`,
+      ["postgres/user: id,email"],
+    ],
+    [
+      "an entity made inside a function",
+      ["typeorm", "pg"],
+      `import { Entity, Column } from "typeorm"
+export function make() { @Entity("log") class Log { @Column() text: string } return Log }`,
+      ["postgres/log: text"],
+    ],
+  ])("%s", (_, deps, source, expected) => {
+    expect(tables(deps, source)).toEqual(expected)
+  })
+
+  test("a Prisma schema in several files is one database", () => {
+    const m = scan(
+      new Map([
+        [
+          "package.json",
+          `{ "name": "shop", "dependencies": { "@prisma/client": "1" } }`,
+        ],
+        [
+          "prisma/schema.prisma",
+          `datasource db {\n  provider = "postgresql"\n}`,
+        ],
+        [
+          "prisma/user.prisma",
+          "model User {\n  id Int @id // the key\n  posts Post[]\n}",
+        ],
+        [
+          "prisma/post.prisma",
+          "model Post {\n  author User @relation(fields: [authorId], references: [id])\n  authorId Int\n}",
+        ],
+        [
+          "src/main.ts",
+          `import prisma from "@prisma/client"\nexport const db = new prisma.PrismaClient()`,
+        ],
+      ]),
+      "shop"
+    )
+    expect(tablesOf(m)).toEqual({ User: ["id"], Post: ["authorId"] })
+    expect(m.edges.filter((e) => e.kind === "ref")).toHaveLength(1)
+    expect(m.gaps).toEqual([])
   })
 })
