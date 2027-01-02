@@ -17,6 +17,21 @@ const answerFormats = {
   },
 }
 
+// Going to another page has one owner; see lib/navigation.ts.
+const navigation = {
+  name: "next/navigation",
+  importNames: ["useRouter", "redirect"],
+  message:
+    'Going to another page has one owner: useNavigation() in hooks/use-navigation.ts. On the static export a plain replace("/") leaves the page blank. Add a way to go there in lib/navigation.ts.',
+}
+
+// view, protocol and types are all of the scanner that the browser gets.
+const scanner = {
+  regex: "packages/codemap(?!/src/(view|protocol|types)$)",
+  message:
+    "This brings the TypeScript compiler into the browser. The app reads the map through packages/codemap/src/view, protocol and types; move what you need there.",
+}
+
 const eslintConfig = defineConfig([
   ...nextVitals,
   ...nextTs,
@@ -33,24 +48,17 @@ const eslintConfig = defineConfig([
   {
     files: [
       "app/**/*.{ts,tsx}",
-      "components/**/*.tsx",
-      "hooks/**/*.ts",
-      "lib/**/*.ts",
+      "components/**/*.{ts,tsx}",
+      "hooks/**/*.{ts,tsx}",
+      "lib/**/*.{ts,tsx}",
     ],
     ignores: ["hooks/use-navigation.ts", "lib/leave.ts"],
     rules: {
       "no-restricted-imports": [
         "error",
         {
-          paths: [
-            {
-              name: "next/navigation",
-              importNames: ["useRouter", "redirect"],
-              message:
-                'Going to another page has one owner: useNavigation() in hooks/use-navigation.ts. On the static export a plain replace("/") leaves the page blank. Add a way to go there in lib/navigation.ts.',
-            },
-            answerFormats.imports,
-          ],
+          paths: [navigation, answerFormats.imports],
+          patterns: [scanner],
         },
       ],
       "no-restricted-syntax": [
@@ -62,6 +70,21 @@ const eslintConfig = defineConfig([
             'Leaving the page has one owner: leaveTo() in lib/leave.ts. It keeps the "Leave site?" prompt away and forgets the old session.',
         },
         answerFormats.syntax,
+        {
+          selector:
+            "ImportExpression[source.value=/packages.codemap(?!.src.(view|protocol|types)$)/]",
+          message: scanner.message,
+        },
+      ],
+    },
+  },
+  // Tests do not reach the browser, so they may run the scanner itself.
+  {
+    files: ["{app,components,hooks,lib}/**/*.test.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        { paths: [navigation, answerFormats.imports] },
       ],
     },
   },
@@ -96,6 +119,23 @@ const eslintConfig = defineConfig([
               regex: "^typescript$|tree-sitter",
               message:
                 "Reading syntax here means every new spelling needs a fix here. Turn it into a Value in packages/codemap/src/syntax/ and ask the Linker (link.ts) about that.",
+            },
+          ],
+        },
+      ],
+    },
+  },
+  {
+    files: ["packages/codemap/src/{view,protocol,types}.ts"],
+    rules: {
+      "no-restricted-imports": [
+        "error",
+        {
+          patterns: [
+            {
+              regex: "^(?!\\./(view|protocol|types)$)",
+              message:
+                "The browser loads this file, so it may use only view, protocol and types. Anything else can bring the TypeScript compiler along.",
             },
           ],
         },

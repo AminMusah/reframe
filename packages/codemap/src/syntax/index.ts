@@ -8,7 +8,11 @@ import { python } from "./python"
 import { ruby } from "./ruby"
 import { loadParser, readTree, type Grammar } from "./tree"
 
-/** Every language that is read. A new one is one file and one line here. */
+/**
+ * Every language that is read. A new one is one file and one line here, and
+ * goes in once it does well on projects it was not written with. Until then the
+ * map says that its files were not read.
+ */
 type Language = { files: RegExp; grammar?: Grammar }
 
 export const JAVASCRIPT = /\.[cm]?[jt]sx?$/
