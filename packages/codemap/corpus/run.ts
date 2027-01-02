@@ -117,7 +117,7 @@ if (worse.length) {
   console.error(
     `\nWorse than scores.json:\n  ${worse.join("\n  ")}\n` +
       "Find the general rule that stopped holding and fix it there. Do not edit " +
-      "projects.ts or scores.json, and do not add a case for one project."
+      "the answers or scores.json, and do not add a case for one project."
   )
   process.exitCode = 1
 } else if (process.argv.includes("--save")) {

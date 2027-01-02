@@ -1,3 +1,5 @@
+export type Source = { name: string; repo: string; commit: string }
+
 /**
  * Public projects with known tables. The tables were written from each
  * project's own schema, models and migrations; never edit them to match what
@@ -7,8 +9,6 @@
  * a framework makes for itself are in `also`: showing one is right, leaving it
  * out is not a miss.
  */
-export type Source = { name: string; repo: string; commit: string }
-
 export type Truth = Source & {
   sql?: TableNames
   documents?: TableNames
